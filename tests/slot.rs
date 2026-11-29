@@ -2181,6 +2181,30 @@ fn a_coverage_limited_slot_reads_no_cut_history() {
     assert!(first_call(&rough, &op) > first_call(&fresh, &op));
 }
 
+/// A slot shorter than one closed-form step has no advance to lengthen: over
+/// a rough it does not read the earlier cuts either.
+#[test]
+fn a_slot_shorter_than_a_step_reads_no_cut_history() {
+    let mut op = operation();
+    let [x, y] = op.start_mm.unwrap();
+    op.end_mm = Some([x + 0.1, y]);
+    let mut rough = op.clone();
+    rough.id = "rough".into();
+    rough.width_mm = 4.5;
+    let fresh = Stock::new(fixture().stock.height().unwrap().clone()).unwrap();
+    let mut roughed = fresh.clone();
+    drive(&rough, &mut roughed);
+    let first_call = |stock: &Stock| {
+        let c = counted(usize::MAX);
+        plan(op.clone()).next_motion_with_stock(stock, &c).unwrap();
+        c.calls.get()
+    };
+    assert_eq!(first_call(&roughed), first_call(&fresh));
+    let (_, _, p, _) = drive(&op, &mut roughed);
+    assert_eq!(p.report().measured_steps, 0);
+    assert_eq!(p.report().step_proof_work, 0);
+}
+
 /// An engagement check cancelled inside a measured advance is charged to
 /// the step budget before the error returns.
 #[test]

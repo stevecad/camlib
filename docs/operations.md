@@ -1365,8 +1365,8 @@ TrochoidalSlot("s", tool, None, None, 6, 10, 8, 1, 12,
   the new station are both proven within `max_engagement_deg` against every
   committed cut (an upper bound, not a sample). Otherwise the advance is the
   closed-form step, as on fresh stock. A slot whose every piece is limited by
-  coverage, not engagement, has no longer advance to try and does not read
-  the earlier cuts. On fresh stock nothing changes. One work budget across the
+  coverage, not engagement, or is shorter than one step has no longer advance
+  to try and does not read the earlier cuts. On fresh stock nothing changes. One work budget across the
   slot bounds the proofs (`step_proof_work`; `step_proof_work_exhausted` says
   when it ran out and the remaining advances took the closed-form step). The
   report counts the measured advances (`measured_steps`) and the length they

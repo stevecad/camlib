@@ -1243,13 +1243,17 @@ impl SlotPlan {
         // closed-form step).
         if !self.exact_checked {
             // Only where the wall coverage allows more than the closed-form
-            // step can a measured advance be longer: otherwise the history is
-            // not collected at all.
+            // step, within the piece's length (the bound measured_advance
+            // uses), can a measured advance be longer: otherwise the history
+            // is not collected at all.
             let room = self
-                .ceilings
+                .pieces
                 .iter()
-                .zip(&self.steps)
-                .any(|(ceiling, step)| *ceiling > step * (1. + 1e-6));
+                .zip(self.ceilings.iter().zip(&self.steps))
+                .any(|(piece, (ceiling, step))| {
+                    let extent = piece.extent();
+                    ceiling.min(extent) > step.min(extent) * (1. + 1e-6)
+                });
             if room && !stock.heightfield_unproven() {
                 let mut cursor = crate::stock::ClearanceCursor::default();
                 let (_, sweeps) =
