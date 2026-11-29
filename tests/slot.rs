@@ -2058,3 +2058,53 @@ fn a_cancelled_plunge_proof_reports_its_work() {
     }
     assert!(in_proof > 0, "no cancellation landed inside the cover proof");
 }
+
+// ---- Exact engagement step over stock cut earlier (#34) ----
+
+/// Over a slot an earlier operation already roughed (a 4.5 mm slot on the
+/// same centreline), the 6 mm slot meets material only beside the walls:
+/// its advances measure longer than the closed-form step, it needs fewer
+/// orbits than on fresh stock, every controlled move still measures within
+/// max_engagement_deg, and the slot is cut to its width.
+#[test]
+fn slot_over_a_rough_takes_longer_measured_advances_within_the_limit() {
+    let mut rough = operation();
+    rough.id = "rough".into();
+    rough.width_mm = 4.5;
+    let op = operation();
+    // Fresh stock: the closed-form step, no measuring.
+    let mut fresh = Stock::new(fixture().stock.height().unwrap().clone()).unwrap();
+    let (_, _, fresh_plan, _) = drive(&op, &mut fresh);
+    assert_eq!(fresh_plan.report().measured_steps, 0);
+    assert_eq!(fresh_plan.report().step_proof_work, 0);
+    // Over the rough.
+    let mut stock = Stock::new(fixture().stock.height().unwrap().clone()).unwrap();
+    drive(&rough, &mut stock);
+    let (_, _, p, uncertainty) = drive(&op, &mut stock);
+    let report = p.report();
+    assert!(report.measured_steps > 0, "no measured advance");
+    assert!(report.measured_extra_mm > 0.);
+    assert!(
+        report.controlled_orbits < fresh_plan.report().controlled_orbits,
+        "{} orbits over the rough, {} on fresh stock",
+        report.controlled_orbits,
+        fresh_plan.report().controlled_orbits
+    );
+    // The bound the planner proved for each advance (the measured angle for
+    // a measured one); bench/test_engagement.py measures the same scene
+    // independently of the planner and of src/engagement.
+    assert!(report.max_bounded_engagement_deg <= op.max_engagement_deg);
+    // Cut to its width: interior at the floor, exterior untouched.
+    let guard = stock.spec().cell_size_mm * 2.;
+    for i in 0..stock.cells().len() {
+        let q = stock.cell_center(i).unwrap();
+        let d = axis_distance([q[0], q[1], 0.], op.start_mm.unwrap(), op.end_mm.unwrap());
+        let h = stock.cells()[i];
+        if d < op.width_mm / 2. - guard {
+            assert!(h.upper_mm <= op.floor_z_mm + uncertainty + 1e-9, "{q:?}: {h:?}");
+        }
+        if d > op.width_mm / 2. + guard {
+            assert_eq!(h.lower_mm, 10., "{q:?}");
+        }
+    }
+}
