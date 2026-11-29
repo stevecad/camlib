@@ -2108,3 +2108,172 @@ fn slot_over_a_rough_takes_longer_measured_advances_within_the_limit() {
         }
     }
 }
+
+struct Counted {
+    calls: Cell<usize>,
+    limit: usize,
+}
+impl CancelSignal for Counted {
+    fn is_cancelled(&self) -> bool {
+        self.calls.set(self.calls.get() + 1);
+        self.calls.get() > self.limit
+    }
+}
+fn counted(limit: usize) -> Counted {
+    Counted {
+        calls: Cell::new(0),
+        limit,
+    }
+}
+/// Fresh stock with the fixture slot's centre roughed 4.5 mm wide.
+fn roughed() -> Stock {
+    let mut rough = operation();
+    rough.id = "rough".into();
+    rough.width_mm = 4.5;
+    let mut stock = Stock::new(fixture().stock.height().unwrap().clone()).unwrap();
+    drive(&rough, &mut stock);
+    stock
+}
+/// A plan for `op` driven over `stock` up to (not including) the call that
+/// returns its first measured advance; that call's motion count.
+fn to_first_measured(op: &TrochoidalSlotOperation, stock: &mut Stock) -> (SlotPlan, usize) {
+    let mut p = plan(op.clone());
+    let cancel = AtomicBool::new(false);
+    let mut probe = plan(op.clone());
+    let mut scratch = stock.clone();
+    let mut n = 0;
+    loop {
+        let before = probe.report().measured_steps;
+        let m = probe.next_motion_with_stock(&scratch, &cancel).unwrap().unwrap();
+        if probe.report().measured_steps > before {
+            break;
+        }
+        commit(&mut scratch, &m);
+        n += 1;
+    }
+    for _ in 0..n {
+        let m = p.next_motion_with_stock(stock, &cancel).unwrap().unwrap();
+        commit(stock, &m);
+    }
+    (p, n)
+}
+
+/// Where the wall coverage, not engagement, limits every advance, the slot
+/// does not read the earlier cuts at all: its first call over a rough polls
+/// for cancellation as often as over fresh stock.
+#[test]
+fn a_coverage_limited_slot_reads_no_cut_history() {
+    let mut op = operation();
+    op.max_engagement_deg = 150.;
+    let first_call = |stock: &Stock, op: &TrochoidalSlotOperation| {
+        let c = counted(usize::MAX);
+        plan(op.clone()).next_motion_with_stock(stock, &c).unwrap();
+        c.calls.get()
+    };
+    let fresh = Stock::new(fixture().stock.height().unwrap().clone()).unwrap();
+    let rough = roughed();
+    assert_eq!(first_call(&rough, &op), first_call(&fresh, &op));
+    let mut stock = rough.clone();
+    let (_, _, p, _) = drive(&op, &mut stock);
+    assert_eq!(p.report().measured_steps, 0);
+    // The check can tell: with room for a longer advance, the history is read.
+    let op = operation();
+    assert!(first_call(&rough, &op) > first_call(&fresh, &op));
+}
+
+/// An engagement check cancelled inside a measured advance is charged to
+/// the step budget before the error returns.
+#[test]
+fn a_cancelled_step_check_charges_its_work() {
+    let op = operation();
+    let stock = roughed();
+    let (_, n) = to_first_measured(&op, &mut stock.clone());
+    let replay = |limit: usize| {
+        let mut s = stock.clone();
+        let (mut p, _) = to_first_measured(&op, &mut s);
+        let before = p.report().step_proof_work;
+        let c = counted(limit);
+        let result = p.next_motion_with_stock(&s, &c);
+        (result, before, p.report().step_proof_work, c.calls.get())
+    };
+    let (_, _, _, total) = replay(usize::MAX);
+    // Charged only when a check completes, a cancelled call could report at
+    // most one total per completed check: at most four (two candidates, a
+    // link and an orbit each). Charged as spent, the total grows with the
+    // point of cancellation.
+    let mut totals = std::collections::BTreeSet::new();
+    for limit in (0..total).step_by((total / 60).max(1)) {
+        let (result, before, after, _) = replay(limit);
+        let error = result.unwrap_err();
+        assert!(after >= before);
+        if error.contains("engagement query cancelled") {
+            totals.insert(after);
+        }
+    }
+    assert!(totals.len() > 4, "cancelled checks report {totals:?} ({n} motions in)");
+}
+
+/// A cancelled rebuild of the step scene, over stock whose history diverged
+/// from the one the scene was built from, keeps the old cursor: the retry
+/// rebuilds and plans the motion an uncancelled call plans.
+#[test]
+fn a_cancelled_step_scene_rebuild_is_redone() {
+    let op = operation();
+    let base = roughed();
+    let (_, n) = to_first_measured(&op, &mut base.clone());
+    // The same generation, a different history: fresh stock and rapids.
+    let diverged = |generation: u64| {
+        let mut s = Stock::new(fixture().stock.height().unwrap().clone()).unwrap();
+        let p = fixture().initial_position_mm;
+        while s.generation() < generation {
+            let g = s.generation();
+            commit(
+                &mut s,
+                &Motion {
+                    id: 0,
+                    operation: "pad".into(),
+                    tool: "t1".into(),
+                    kind: MoveKind::Rapid,
+                    curve: Curve::Line {
+                        start: p,
+                        end: [p[0] + 1., p[1], p[2]],
+                    },
+                    feed_mm_min: None,
+                },
+            );
+            assert!(s.generation() > g);
+        }
+        s
+    };
+    let at = |limit: usize| {
+        let mut s = base.clone();
+        let (mut p, _) = to_first_measured(&op, &mut s);
+        let other = diverged(s.generation());
+        assert_eq!(other.generation(), s.generation());
+        let c = counted(limit);
+        let result = p.next_motion_with_stock(&other, &c);
+        (p, other, result)
+    };
+    let (_, _, reference) = at(usize::MAX);
+    let reference = reference.unwrap().unwrap();
+    let mut redone = 0;
+    for limit in 0.. {
+        let (mut p, other, result) = at(limit);
+        match result {
+            Ok(_) => break,
+            Err(e) if e.contains("engagement scene cancelled") => {
+                let retry = p
+                    .next_motion_with_stock(&other, &AtomicBool::new(false))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(retry.curve, reference.curve, "retry after cancel at {limit}");
+                redone += 1;
+            }
+            Err(_) => {}
+        }
+        if redone >= 8 {
+            break;
+        }
+    }
+    assert!(redone > 0, "no cancellation landed in the rebuild ({n} motions in)");
+}

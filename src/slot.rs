@@ -1111,8 +1111,11 @@ impl SlotPlan {
             if exact.work_left == 0 || ceiling <= floor * (1. + 1e-6) {
                 return Ok(None);
             }
+            // The cursor moves only with the scene: a rebuild that fails or is
+            // cancelled keeps both as they were, so a retry rebuilds again.
+            let mut cursor = exact.cursor.clone();
             let (rebuild, sweeps) =
-                stock.committed_clearance_since(&mut exact.cursor, self.op.tolerance_mm, cancel)?;
+                stock.committed_clearance_since(&mut cursor, self.op.tolerance_mm, cancel)?;
             if rebuild {
                 exact.scene = crate::engagement::EngagementScene::new_with_cancel(
                     stock.spec().clone(),
@@ -1124,6 +1127,7 @@ impl SlotPlan {
                     exact.scene.append(sweep)?;
                 }
             }
+            exact.cursor = cursor;
             let extent = piece.extent();
             for candidate in [ceiling, (floor + ceiling) / 2.] {
                 let next = if candidate >= self.pieces[self.piece].extent() - self.distance {
@@ -1161,16 +1165,21 @@ impl SlotPlan {
                         curve,
                         feed_mm_min: Some(self.op.feed_mm_min),
                     };
-                    let report = exact.scene.check_leading(
+                    // Charged before a cancelled check returns: the budget is
+                    // spent either way.
+                    let mut spent = 0;
+                    let report = exact.scene.check_leading_charged(
                         &motion,
                         self.cutter_radius,
                         self.op.max_engagement_deg,
                         options,
+                        &mut spent,
                         cancel,
-                    )?;
-                    let spent = (report.index_visits + report.support_tests).min(exact.work_left);
+                    );
+                    let spent = spent.min(exact.work_left);
                     exact.work_left -= spent;
                     self.report.step_proof_work += spent as usize;
+                    let report = report?;
                     if report.status != crate::engagement::EngagementStatus::Bounded
                         || report.upper_angle_deg > self.op.max_engagement_deg
                     {
@@ -1230,24 +1239,35 @@ impl SlotPlan {
             return Err("commit preceding slot motion to matching stock before planning".into());
         }
         // Earlier operations' cuts, once, before this plan's first motion:
-        // only over such stock can a measured advance beat the closed-form
-        // step (on fresh stock that step is already exact).
+        // only over such stock is an advance measured (fresh stock keeps the
+        // closed-form step).
         if !self.exact_checked {
-            self.exact_checked = true;
-            let mut cursor = crate::stock::ClearanceCursor::default();
-            let (_, sweeps) =
-                stock.committed_clearance_since(&mut cursor, self.op.tolerance_mm, cancel)?;
-            if !sweeps.is_empty() && !stock.heightfield_unproven() {
-                self.exact = Some(ExactStep {
-                    scene: crate::engagement::EngagementScene::new_with_cancel(
-                        stock.spec().clone(),
-                        sweeps,
-                        cancel,
-                    )?,
-                    cursor,
-                    work_left: STEP_PROOF_WORK,
-                });
+            // Only where the wall coverage allows more than the closed-form
+            // step can a measured advance be longer: otherwise the history is
+            // not collected at all.
+            let room = self
+                .ceilings
+                .iter()
+                .zip(&self.steps)
+                .any(|(ceiling, step)| *ceiling > step * (1. + 1e-6));
+            if room && !stock.heightfield_unproven() {
+                let mut cursor = crate::stock::ClearanceCursor::default();
+                let (_, sweeps) =
+                    stock.committed_clearance_since(&mut cursor, self.op.tolerance_mm, cancel)?;
+                if !sweeps.is_empty() {
+                    self.exact = Some(ExactStep {
+                        scene: crate::engagement::EngagementScene::new_with_cancel(
+                            stock.spec().clone(),
+                            sweeps,
+                            cancel,
+                        )?,
+                        cursor,
+                        work_left: STEP_PROOF_WORK,
+                    });
+                }
             }
+            // Set once the scene is built: a cancelled build is retried.
+            self.exact_checked = true;
         }
         loop {
             if cancel.is_cancelled() {
