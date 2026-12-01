@@ -3386,7 +3386,8 @@ roughing setup its allowance.
   move checks take it in a bore (its radial image). The bore under a bridge
   is left for another tool (a grooving tool) and listed in
   `left_for_another_tool_z_mm`; a bore the insert follows wholly is planned
-  as before. The report includes only the portion of a relief reached
+  as before. The planner keeps the original bore path when the installed
+  tool passes the move checks along it. The report includes only the portion of a relief reached
   before `z_end_mm`. Every move still passes the insert and holder checks.
 - `TurnFinish(allowance_mm)`: the profile from the front face, the nose
   center a nose radius (plus allowance) outside it: rounded at convex

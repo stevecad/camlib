@@ -3177,8 +3177,8 @@ fn across_the_axis(path: &[Seg]) -> Vec<Seg> {
 /// where that line meets it; what lies under that line is left for another
 /// tool. A bore the insert follows wholly keeps its path, segment for
 /// segment.
-fn bore_finish_reach(path: Vec<Seg>, d: f64, limits: [f64; 2], window: [f64; 2]) -> Reach {
-    let Reach { path, left } = finish_reach(across_the_axis(&path), d, limits, window);
+fn bore_finish_reach(path: &[Seg], d: f64, limits: [f64; 2], window: [f64; 2]) -> Reach {
+    let Reach { path, left } = finish_reach(across_the_axis(path), d, limits, window);
     Reach {
         path: across_the_axis(&path),
         left,
@@ -4657,75 +4657,99 @@ impl<'a> TurnSession<'a> {
                 // is followed (to z_end).
                 let least = follow_bore(&id, &path, *z_end_mm, tol / 4., &geom, |_| Ok(()))?;
                 let reach = bore_finish_reach(
-                    path,
+                    &path,
                     rn + allowance_mm,
                     bore_follow_limits(&geom, least),
                     [*z_end_mm, f64::INFINITY],
                 );
-                report.left_for_another_tool_z_mm = chucking::joined(
-                    reach
-                        .left
-                        .into_iter()
-                        .chain(left.into_iter().filter_map(|[lo, hi]| {
-                            let lo = lo.max(*z_end_mm);
-                            (hi > lo).then_some([lo, hi])
-                        }))
-                        .collect(),
-                );
-                let path = reach.path;
-                if path.is_empty() {
-                    return Err(format!(
-                        "{id}: the insert can follow none of the bore's nose-centre path: check the insert's angles against the bore"
-                    ));
-                }
-                let first = path[0].start();
-                approach(&mut *planner, &mut report, [z_start, first[1]])?;
-                // Wear compensation: inside, the tool is on the left of the
-                // path cutting toward the chuck (G41).
-                let wear = *compensation == crate::contour::Compensation::Wear;
-                if wear {
-                    planner.events.push(Event::CutterCompensation {
-                        side: CompensationSide::Left,
-                        plane: crate::motion::Plane::Xz,
-                        amount_mm: None,
-                    });
-                }
-                planner.emit(&geom, &id, first, MoveKind::Plunge, feed, &mut report)?;
-                let low = follow_bore(&id, &path, *z_end_mm, tol / 4., &geom, |seg| match seg {
-                    Seg::Line { b, .. } => {
-                        planner.emit(&geom, &id, b, MoveKind::Cut, feed, &mut report)
+                let finish = |planner: &mut Planner<'_>,
+                              report: &mut TurnReport,
+                              path: &[Seg]|
+                 -> Result<(), String> {
+                    if path.is_empty() {
+                        return Err(format!(
+                            "{id}: the insert can follow none of the bore's nose-centre path: check the insert's angles against the bore"
+                        ));
                     }
-                    Seg::Arc { b, c, sweep, .. } => {
-                        planner.emit_arc(&geom, &id, c, sweep, b, MoveKind::Cut, feed, &mut report)
+                    let first = path[0].start();
+                    approach(planner, report, [z_start, first[1]])?;
+                    // Wear compensation: inside, the tool is on the left of the
+                    // path cutting toward the chuck (G41).
+                    let wear = *compensation == crate::contour::Compensation::Wear;
+                    if wear {
+                        planner.events.push(Event::CutterCompensation {
+                            side: CompensationSide::Left,
+                            plane: crate::motion::Plane::Xz,
+                            amount_mm: None,
+                        });
                     }
-                })?;
-                let pos = planner.position;
-                if wear {
-                    planner.events.push(Event::CutterCompensation {
-                        side: CompensationSide::Off,
-                        plane: crate::motion::Plane::Xz,
-                        amount_mm: None,
-                    });
+                    planner.emit(&geom, &id, first, MoveKind::Plunge, feed, report)?;
+                    let low =
+                        follow_bore(&id, path, *z_end_mm, tol / 4., &geom, |seg| match seg {
+                            Seg::Line { b, .. } => {
+                                planner.emit(&geom, &id, b, MoveKind::Cut, feed, report)
+                            }
+                            Seg::Arc { b, c, sweep, .. } => planner.emit_arc(
+                                &geom,
+                                &id,
+                                c,
+                                sweep,
+                                b,
+                                MoveKind::Cut,
+                                feed,
+                                report,
+                            ),
+                        })?;
+                    let pos = planner.position;
+                    if wear {
+                        planner.events.push(Event::CutterCompensation {
+                            side: CompensationSide::Off,
+                            plane: crate::motion::Plane::Xz,
+                            amount_mm: None,
+                        });
+                    }
+                    let back = (low - job.clearance_mm).max(0.);
+                    // At 45 degrees toward the axis and the front, off the wall
+                    // and any step or bottom the cut ended at.
+                    planner.emit(
+                        &geom,
+                        &id,
+                        [pos[0] + (pos[1] - back), back],
+                        MoveKind::Retract,
+                        feed,
+                        report,
+                    )?;
+                    planner.emit(&geom, &id, [z_start, back], MoveKind::Rapid, None, report)?;
+                    Ok(())
+                };
+                // The angular bound includes the insert's reach at the
+                // smallest bore radius. On a tilted seat the original path
+                // can clear at the actual radius. Keep it whenever the move
+                // kernel verifies it, including the approach and retract.
+                let mut left: Vec<_> = left
+                    .into_iter()
+                    .filter_map(|[lo, hi]| {
+                        let lo = lo.max(*z_end_mm);
+                        (hi > lo).then_some([lo, hi])
+                    })
+                    .collect();
+                if reach.path == path {
+                    finish(planner, &mut report, &path)?;
+                } else {
+                    let mark = planner.mark();
+                    let before = report.clone();
+                    match finish(planner, &mut report, &path) {
+                        Ok(()) => {}
+                        Err(error) if error == CANCELLED => return Err(error),
+                        Err(_) => {
+                            planner.back_to(mark);
+                            report = before;
+                            finish(planner, &mut report, &reach.path)?;
+                            left.extend(reach.left);
+                        }
+                    }
                 }
-                let back = (low - job.clearance_mm).max(0.);
-                // At 45 degrees toward the axis and the front, off the wall
-                // and any step or bottom the cut ended at.
-                planner.emit(
-                    &geom,
-                    &id,
-                    [pos[0] + (pos[1] - back), back],
-                    MoveKind::Retract,
-                    feed,
-                    &mut report,
-                )?;
-                planner.emit(
-                    &geom,
-                    &id,
-                    [z_start, back],
-                    MoveKind::Rapid,
-                    None,
-                    &mut report,
-                )?;
+                report.left_for_another_tool_z_mm = chucking::joined(left);
                 report.passes += 1;
             }
             TurnOperation::FaceGroove {

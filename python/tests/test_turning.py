@@ -669,6 +669,14 @@ class TurningTest(unittest.TestCase):
         self.assertEqual(tilted_plan.reports[-1]["left_for_another_tool_z_mm"], left)
         self.assertGreaterEqual(tilted_plan.reports[-1]["min_part_clearance_mm"], -tilted_plan.program.tolerance_mm)
 
+        # The tilted body clears this 5.1-degree taper, even though the
+        # insert's nominal trailing edge is at 5 degrees. It follows the
+        # original bore all the way to the shoulder.
+        taper = (*bore[:2], (9.2 + 4 * math.tan(math.radians(5.1)), -19, 0), *bore[4:])
+        reachable = finish(taper, -34, camlib.TurningSeat(1.05, -11.95))
+        self.assertNotIn("left_for_another_tool_z_mm", reachable.reports[-1])
+        self.assertGreater(reachable.reports[-1]["min_part_clearance_mm"], 0.0)
+
         # A relief narrower than the nose starts at -15. A finish that stops
         # in front of it leaves no inaccessible feature inside its own cut.
         narrow = (*bore[:3], (10.5, -15.5, 0), (9.2, -15.5, 0), (9.2, -35, 0))
