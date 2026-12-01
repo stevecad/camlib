@@ -629,24 +629,24 @@ class TurningTest(unittest.TestCase):
         # #475: a thread relief (r 9.2 to z -15, square out to r 10.5 to
         # z -19, r 8 behind). An 80 degree insert at 95 degrees trails its
         # nose at 5 degrees: it bridges the relief and reports it.
-        bar = tool(
-            "bar",
-            camlib.TurningInsert.iso(
-                included_angle_deg=80, approach_angle_deg=95, edge_length_mm=6, nose_radius_mm=0.4
-            ),
-            nose_radius_mm=0.4,
-            width_mm=10,
-            length_mm=80,
-            offset_mm=1,
-            side="inner",
-        )
-
-        def finish(bore, z_end, cutter=bar):
+        def finish(bore, z_end, seat=camlib.TurningSeat(0, 0)):
+            bar = tool(
+                "bar",
+                camlib.TurningInsert.iso(
+                    included_angle_deg=80, approach_angle_deg=95, edge_length_mm=6, nose_radius_mm=0.4
+                ),
+                nose_radius_mm=0.4,
+                width_mm=10,
+                length_mm=80,
+                offset_mm=1,
+                side="inner",
+                seat=seat,
+            )
             return job(
                 stock=camlib.TurnStockSpec(-60, 0, 20, bore_radius_mm=7.9),
                 profile=((0, 0, 0), (18, 0, 0), (18, -40, 0)),
                 bore=bore,
-                tools=(camlib.TurnToolSetting(cutter, 1, 1),),
+                tools=(camlib.TurnToolSetting(bar, 1, 1),),
                 operations=(camlib.TurnBoreFinish("bore_finish", "bar", z_end, feed_mm_rev=0.08, rpm=1200),),
             ).plan()
 
@@ -665,8 +665,7 @@ class TurningTest(unittest.TestCase):
 
         # The setup from #475 uses a tilted seat. Its insert body must
         # clear the bore along the bridge as well as at either shoulder.
-        tilted = replace(bar, seat=camlib.TurningSeat(1.05, -11.95))
-        tilted_plan = finish(bore, -34, tilted)
+        tilted_plan = finish(bore, -34, camlib.TurningSeat(1.05, -11.95))
         self.assertEqual(tilted_plan.reports[-1]["left_for_another_tool_z_mm"], left)
         self.assertGreaterEqual(tilted_plan.reports[-1]["min_part_clearance_mm"], -tilted_plan.program.tolerance_mm)
 
