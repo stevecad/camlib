@@ -3185,6 +3185,59 @@ fn bore_finish_reach(path: Vec<Seg>, d: f64, limits: [f64; 2], window: [f64; 2])
     }
 }
 
+/// Visit the moves of a bore finish up to its first arrival at z_end and
+/// return the least nose-centre radius on those moves. Both insert reach
+/// and the retract use that same geometry. A whole native arc can have its
+/// least radius between its endpoints; a cut-off arc follows its chords.
+fn follow_bore(
+    id: &str,
+    path: &[Seg],
+    z_end: f64,
+    sag: f64,
+    tool: &ToolGeom,
+    mut cut: impl FnMut(Seg) -> Result<(), String>,
+) -> Result<f64, String> {
+    let mut at = path
+        .first()
+        .ok_or_else(|| format!("{id}: the bore has no nose-centre path"))?
+        .start();
+    if at[0] < z_end {
+        return Err(format!("{id}: z_end_mm is in front of the bore"));
+    }
+    let mut low = at[1];
+    for seg in path {
+        let start = seg.start();
+        if at != start {
+            cut(Seg::Line { a: at, b: start })?;
+            low = low.min(start[1]);
+        }
+        if native_arc(tool, seg, sag) && seg_low(seg, 0) > z_end {
+            cut(*seg)?;
+            low = low.min(seg_low(seg, 1));
+            at = seg.end();
+            continue;
+        }
+        for w in chain(std::slice::from_ref(seg), sag).windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let p = if b[0] < z_end {
+                let t = (a[0] - z_end) / (a[0] - b[0]);
+                [z_end, a[1] + t * (b[1] - a[1])]
+            } else {
+                b
+            };
+            if p != a {
+                cut(Seg::Line { a, b: p })?;
+            }
+            low = low.min(p[1]);
+            if b[0] <= z_end {
+                return Ok(low);
+            }
+        }
+        at = seg.end();
+    }
+    Ok(low)
+}
+
 /// The refusal of a roughing pass behind a front bound that cannot be
 /// reached (#427): the move kernel refused the rapid down to the pass at
 /// `v` (the nose centre's radius), a clearance in front of the bound `hi`
@@ -4602,28 +4655,23 @@ impl<'a> TurnSession<'a> {
                 // for another tool. A bore it follows wholly is unchanged.
                 // The nose centre's least radius on the path as far as it
                 // is followed (to z_end).
-                let least = chain(&path, tol / 4.)
-                    .windows(2)
-                    .filter(|w| w[0][0] > *z_end_mm)
-                    .flat_map(|w| {
-                        let (a, b) = (w[0], w[1]);
-                        let end = if b[0] < *z_end_mm {
-                            let t = (a[0] - z_end_mm) / (a[0] - b[0]);
-                            a[1] + t * (b[1] - a[1])
-                        } else {
-                            b[1]
-                        };
-                        [a[1], end]
-                    })
-                    .fold(path[0].start()[1], f64::min);
+                let least = follow_bore(&id, &path, *z_end_mm, tol / 4., &geom, |_| Ok(()))?;
                 let reach = bore_finish_reach(
                     path,
                     rn + allowance_mm,
                     bore_follow_limits(&geom, least),
                     [*z_end_mm, f64::INFINITY],
                 );
-                report.left_for_another_tool_z_mm =
-                    chucking::joined(reach.left.into_iter().chain(left).collect());
+                report.left_for_another_tool_z_mm = chucking::joined(
+                    reach
+                        .left
+                        .into_iter()
+                        .chain(left.into_iter().filter_map(|[lo, hi]| {
+                            let lo = lo.max(*z_end_mm);
+                            (hi > lo).then_some([lo, hi])
+                        }))
+                        .collect(),
+                );
                 let path = reach.path;
                 if path.is_empty() {
                     return Err(format!(
@@ -4643,55 +4691,14 @@ impl<'a> TurnSession<'a> {
                     });
                 }
                 planner.emit(&geom, &id, first, MoveKind::Plunge, feed, &mut report)?;
-                if first[0] < *z_end_mm {
-                    return Err(format!("{id}: z_end_mm is in front of the bore"));
-                }
-                // Along the bore to z_end (the last segment cut short there);
-                // out again inside the least radius passed.
-                // An arc of the path wholly before z_end is one arc move
-                // (G2/G3, #14); any other as its chords.
-                let mut low = first[1];
-                'path: for seg in &path {
-                    let start = seg.start();
-                    if planner.position != start {
-                        planner.emit(&geom, &id, start, MoveKind::Cut, feed, &mut report)?;
-                        low = low.min(start[1]);
+                let low = follow_bore(&id, &path, *z_end_mm, tol / 4., &geom, |seg| match seg {
+                    Seg::Line { b, .. } => {
+                        planner.emit(&geom, &id, b, MoveKind::Cut, feed, &mut report)
                     }
-                    if let Seg::Arc { b, c, sweep, .. } = *seg
-                        && native_arc(&geom, seg, tol / 4.)
-                        && seg_low(seg, 0) > *z_end_mm
-                    {
-                        planner.emit_arc(
-                            &geom,
-                            &id,
-                            c,
-                            sweep,
-                            b,
-                            MoveKind::Cut,
-                            feed,
-                            &mut report,
-                        )?;
-                        low = low.min(seg_low(seg, 1));
-                        continue;
+                    Seg::Arc { b, c, sweep, .. } => {
+                        planner.emit_arc(&geom, &id, c, sweep, b, MoveKind::Cut, feed, &mut report)
                     }
-                    let points = chain(std::slice::from_ref(seg), tol / 4.);
-                    for w in points.windows(2) {
-                        let (a, b) = (w[0], w[1]);
-                        let p = if b[0] < *z_end_mm {
-                            let t = (a[0] - z_end_mm) / (a[0] - b[0]);
-                            [*z_end_mm, a[1] + t * (b[1] - a[1])]
-                        } else {
-                            b
-                        };
-                        if p != a {
-                            planner.emit(&geom, &id, p, MoveKind::Cut, feed, &mut report)?;
-                        }
-                        low = low.min(p[1]);
-                        if b[0] <= *z_end_mm {
-                            break 'path;
-                        }
-                    }
-                }
+                })?;
                 let pos = planner.position;
                 if wear {
                     planner.events.push(Event::CutterCompensation {
@@ -7002,6 +7009,42 @@ test_tool("bar".into(), Insert::iso_turning(55., 95., 6., 0.4).unwrap(), 0.4, Tu
             1.,
         );
         j
+    }
+
+    #[test]
+    fn bore_follow_uses_the_minimum_of_the_moves_actually_cut() {
+        let j = relief_bore_job();
+        let tool = tool_geometry(&j.tools.last().unwrap().tool, j.controlled_point).unwrap();
+        // Lower semicircle, from right to left. Its radial minimum is 8,
+        // even though the two ends are at 9 and chord corners can be lower.
+        let arc = Seg::Arc {
+            a: [1., 9.],
+            b: [-1., 9.],
+            c: [0., 9.],
+            sweep: -std::f64::consts::PI,
+        };
+        let line = Seg::Line {
+            a: [-1., 9.],
+            b: [-10., 2.],
+        };
+        let mut moves = vec![];
+        let low = follow_bore("finish", &[arc, line], -2., 0.02, &tool, |s| {
+            moves.push(s);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(moves[0], arc);
+        assert_eq!(low, 8.);
+        assert_eq!(moves.last().unwrap().end()[0], -2.);
+        // Ending inside the arc cuts it as chords. Only their prefix is
+        // traversed: for this quarter, the radius decreases to the last tip.
+        let low = follow_bore("finish", &[arc, line], 0.5, 0.02, &tool, |s| {
+            moves.push(s);
+            Ok(())
+        })
+        .unwrap();
+        assert!(low > 8.);
+        assert_eq!(moves.last().unwrap().end(), [0.5, low]);
     }
 
     #[test]

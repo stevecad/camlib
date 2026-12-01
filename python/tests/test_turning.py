@@ -640,13 +640,18 @@ class TurningTest(unittest.TestCase):
             offset_mm=1,
             side="inner",
         )
-        plan = job(
-            stock=camlib.TurnStockSpec(-60, 0, 20, bore_radius_mm=7.9),
-            profile=((0, 0, 0), (18, 0, 0), (18, -40, 0)),
-            bore=((9.2, 0, 0), (9.2, -15, 0), (10.5, -15, 0), (10.5, -19, 0), (8, -19, 0), (8, -35, 0)),
-            tools=(camlib.TurnToolSetting(bar, 1, 1),),
-            operations=(camlib.TurnBoreFinish("bore_finish", "bar", -34, feed_mm_rev=0.08, rpm=1200),),
-        ).plan()
+
+        def finish(bore, z_end, cutter=bar):
+            return job(
+                stock=camlib.TurnStockSpec(-60, 0, 20, bore_radius_mm=7.9),
+                profile=((0, 0, 0), (18, 0, 0), (18, -40, 0)),
+                bore=bore,
+                tools=(camlib.TurnToolSetting(cutter, 1, 1),),
+                operations=(camlib.TurnBoreFinish("bore_finish", "bar", z_end, feed_mm_rev=0.08, rpm=1200),),
+            ).plan()
+
+        bore = ((9.2, 0, 0), (9.2, -15, 0), (10.5, -15, 0), (10.5, -19, 0), (8, -19, 0), (8, -35, 0))
+        plan = finish(bore, -34)
         left = plan.reports[-1]["left_for_another_tool_z_mm"]
         self.assertEqual(len(left), 1)
         self.assertAlmostEqual(left[0][0], -19)
@@ -657,6 +662,20 @@ class TurningTest(unittest.TestCase):
         # In the relief the bore is opened no further than the 5 degree line.
         cell = plan.stock["cells"][int((-17 - -60) / 0.25)]
         self.assertLess(cell["inner"]["upper_mm"], 9.2 + 2.25 * math.tan(math.radians(5)) + 1e-6)
+
+        # The setup from #475 uses a tilted seat. Its insert body must
+        # clear the bore along the bridge as well as at either shoulder.
+        tilted = replace(bar, seat=camlib.TurningSeat(1.05, -11.95))
+        tilted_plan = finish(bore, -34, tilted)
+        self.assertEqual(tilted_plan.reports[-1]["left_for_another_tool_z_mm"], left)
+        self.assertGreaterEqual(tilted_plan.reports[-1]["min_part_clearance_mm"], -tilted_plan.program.tolerance_mm)
+
+        # A relief narrower than the nose starts at -15. A finish that stops
+        # in front of it leaves no inaccessible feature inside its own cut.
+        narrow = (*bore[:3], (10.5, -15.5, 0), (9.2, -15.5, 0), (9.2, -35, 0))
+        self.assertNotIn("left_for_another_tool_z_mm", finish(narrow, -12).reports[-1])
+        partial = finish(narrow, -15.25).reports[-1]["left_for_another_tool_z_mm"]
+        self.assertEqual(partial, [[-15.25, -15.0]])
 
     def test_drill_bore_and_thread_inside(self):
         import math
