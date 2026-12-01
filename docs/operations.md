@@ -3357,7 +3357,18 @@ roughing setup its allowance.
   bore leaves that diameter (a step, or the start of a taper or fillet).
   `TurnBoreFinish(z_end_mm, allowance_mm=0)`: along the
   bore from the front face to `z_end_mm` (arcs as arcs, like `TurnFinish`),
-  then out at 45 degrees and along the axis. Posted as `G33 Z… K<lead>` (LinuxCNC)
+  then out at 45 degrees and along the axis. Where the insert cannot follow
+  the bore (#475: a relief groove behind an internal thread, an undercut,
+  any stretch that opens out toward the chuck more steeply than the insert
+  trails its nose, or closes in more steeply than it leads), the path is
+  bridged as `TurnFinish` bridges an outside profile (#458): the nose
+  leaves the wall along the steepest line the insert follows and comes back
+  to the bore where that line meets it, never outside the path. The angles
+  are the insert's own, with its body below the cutting face taken as the
+  move checks take it in a bore (its radial image). The bore under a bridge
+  is left for another tool (a grooving tool) and listed in
+  `left_for_another_tool_z_mm`; a bore the insert follows wholly is planned
+  as before, and every move is still checked. Posted as `G33 Z… K<lead>` (LinuxCNC)
   or `G32 Z… F<lead>` where the dialect declares `thread_synchronized` and
   `thread_lead_word`; dialects without them refuse it.
 - `TurnFinish(allowance_mm)`: the profile from the front face, the nose

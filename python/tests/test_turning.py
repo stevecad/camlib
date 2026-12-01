@@ -601,6 +601,39 @@ class TurningTest(unittest.TestCase):
         self.assertAlmostEqual(cell["inner"]["lower_mm"], 5)
         self.assertAlmostEqual(cell["inner"]["upper_mm"], 5)
 
+    def test_a_bore_finish_bridges_a_relief_its_insert_cannot_follow(self):
+        # #475: a thread relief (r 9.2 to z -15, square out to r 10.5 to
+        # z -19, r 8 behind). An 80 degree insert at 95 degrees trails its
+        # nose at 5 degrees: it bridges the relief and reports it.
+        bar = tool(
+            "bar",
+            camlib.TurningInsert.iso(
+                included_angle_deg=80, approach_angle_deg=95, edge_length_mm=6, nose_radius_mm=0.4
+            ),
+            nose_radius_mm=0.4,
+            width_mm=10,
+            length_mm=80,
+            offset_mm=1,
+            side="inner",
+        )
+        plan = job(
+            stock=camlib.TurnStockSpec(-60, 0, 20, bore_radius_mm=7.9),
+            profile=((0, 0, 0), (18, 0, 0), (18, -40, 0)),
+            bore=((9.2, 0, 0), (9.2, -15, 0), (10.5, -15, 0), (10.5, -19, 0), (8, -19, 0), (8, -35, 0)),
+            tools=(camlib.TurnToolSetting(bar, 1, 1),),
+            operations=(camlib.TurnBoreFinish("bore_finish", "bar", -34, feed_mm_rev=0.08, rpm=1200),),
+        ).plan()
+        left = plan.reports[-1]["left_for_another_tool_z_mm"]
+        self.assertEqual(len(left), 1)
+        self.assertAlmostEqual(left[0][0], -19)
+        self.assertAlmostEqual(left[0][1], -15)
+        for z, radius in ((-10, 9.2), (-30, 8)):
+            cell = plan.stock["cells"][int((z - -60) / 0.25)]
+            self.assertAlmostEqual(cell["inner"]["upper_mm"], radius)
+        # In the relief the bore is opened no further than the 5 degree line.
+        cell = plan.stock["cells"][int((-17 - -60) / 0.25)]
+        self.assertLess(cell["inner"]["upper_mm"], 9.2 + 2.25 * math.tan(math.radians(5)) + 1e-6)
+
     def test_drill_bore_and_thread_inside(self):
         import math
 

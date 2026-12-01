@@ -2438,17 +2438,23 @@ fn first_reach(points: &[[f64; 2]], v: f64, inner: bool) -> Option<f64> {
 /// angles); rising, the one leading it. At most 90 degrees: a single-valued
 /// profile is never steeper.
 fn follow_limit(tool: &ToolGeom, down: bool) -> f64 {
-    use std::f64::consts::{FRAC_PI_2, TAU};
-    let rn = tool.rn;
-    // The nose's own vertices: its circumscribed polygon (`tool::circumscribed`,
-    // steps of at most 2 degrees), as `cutting_face` takes them.
-    let nose = rn / 1f64.to_radians().cos() * (1. + 1e-9) + 1e-12;
     let points = tool
         .insert
         .iter()
         .flatten()
         .copied()
         .chain(tool.insert_body.iter().flatten().map(|p| [p[0], p[1]]));
+    follow_limit_of(tool.rn, points, down)
+}
+
+/// `follow_limit` of an insert given by its points on the centre plane,
+/// (u, v) relative to the centre of its nose of radius `rn`, the profile
+/// below it (toward -v).
+fn follow_limit_of(rn: f64, points: impl Iterator<Item = [f64; 2]>, down: bool) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    // The nose's own vertices: its circumscribed polygon (`tool::circumscribed`,
+    // steps of at most 2 degrees), as `cutting_face` takes them.
+    let nose = rn / 1f64.to_radians().cos() * (1. + 1e-9) + 1e-12;
     let mut limit = FRAC_PI_2;
     for x in points {
         let rho = x[0].hypot(x[1]);
@@ -3116,6 +3122,66 @@ fn finish_reach(path: Vec<Seg>, d: f64, [fall, climb]: [f64; 2], [lo, hi]: [f64;
     Reach {
         path: both.into_iter().map(|s| s.seg).collect(),
         left: chucking::joined(left),
+    }
+}
+
+/// How steeply a boring tool's nose centre can follow a bore toward the
+/// chuck (#475), radians from the axis: [where the bore opens out toward the
+/// chuck, where it closes in]. `follow_limit` with the bore's wall in the
+/// place of an outside profile: the insert mirrored across the axis
+/// direction (the wall lies toward +v of a boring tool), its outline as it
+/// is and its body off the centre plane by the image the move checks take
+/// of it in a bore, the radial one (u, hypot(v, y)), with the nose centre at
+/// `least`, the least radius it has on the path. A body point's radial
+/// image lies no further out with the nose centre at any larger radius (the
+/// image's reach past the centre, hypot(c + v, y) - c, does not grow with
+/// c), so these are the points the insert has toward the wall at most.
+fn bore_follow_limits(tool: &ToolGeom, least: f64) -> [f64; 2] {
+    let points = || {
+        tool.insert.iter().flatten().map(|p| [p[0], -p[1]]).chain(
+            tool.insert_body
+                .iter()
+                .flatten()
+                .map(|p| [p[0], least - (least + p[1]).hypot(p[2])]),
+        )
+    };
+    [
+        follow_limit_of(tool.rn, points(), true),
+        follow_limit_of(tool.rn, points(), false),
+    ]
+}
+
+/// A bore's path mirrored across the axis direction (v to -v): the wall
+/// below it, as an outside profile is below its path. Its own inverse.
+fn across_the_axis(path: &[Seg]) -> Vec<Seg> {
+    let m = |p: [f64; 2]| [p[0], -p[1]];
+    path.iter()
+        .map(|seg| match *seg {
+            Seg::Line { a, b } => Seg::Line { a: m(a), b: m(b) },
+            Seg::Arc { a, b, c, sweep } => Seg::Arc {
+                a: m(a),
+                b: m(b),
+                c: m(c),
+                sweep: -sweep,
+            },
+        })
+        .collect()
+}
+
+/// The finishing path a boring insert can follow (#475): `finish_reach` of
+/// the bore's nose-centre path with the wall in the place of an outside
+/// profile (`across_the_axis`), at the angles of `bore_follow_limits`. Where
+/// the bore opens out toward the chuck more steeply than the insert's
+/// trailing side follows (a relief groove, an undercut), the path leaves
+/// the wall along the steepest line it follows and comes back to the bore
+/// where that line meets it; what lies under that line is left for another
+/// tool. A bore the insert follows wholly keeps its path, segment for
+/// segment.
+fn bore_finish_reach(path: Vec<Seg>, d: f64, limits: [f64; 2], window: [f64; 2]) -> Reach {
+    let Reach { path, left } = finish_reach(across_the_axis(&path), d, limits, window);
+    Reach {
+        path: across_the_axis(&path),
+        left,
     }
 }
 
@@ -4529,7 +4595,41 @@ impl<'a> TurnSession<'a> {
                 // What of the bore the nose cannot enter the path passes
                 // over, and is reported as left for another tool (#467).
                 let super::profile::Reach { path, left } = bore.bore_reach(rn + allowance_mm)?;
-                report.left_for_another_tool_z_mm = left;
+                // Where the insert cannot follow the bore (#475: a relief
+                // groove, an undercut opening toward the chuck): bridged at
+                // the steepest angles it follows, as the outside finish is
+                // (#458), and the bore under the bridge reported as left
+                // for another tool. A bore it follows wholly is unchanged.
+                // The nose centre's least radius on the path as far as it
+                // is followed (to z_end).
+                let least = chain(&path, tol / 4.)
+                    .windows(2)
+                    .filter(|w| w[0][0] > *z_end_mm)
+                    .flat_map(|w| {
+                        let (a, b) = (w[0], w[1]);
+                        let end = if b[0] < *z_end_mm {
+                            let t = (a[0] - z_end_mm) / (a[0] - b[0]);
+                            a[1] + t * (b[1] - a[1])
+                        } else {
+                            b[1]
+                        };
+                        [a[1], end]
+                    })
+                    .fold(path[0].start()[1], f64::min);
+                let reach = bore_finish_reach(
+                    path,
+                    rn + allowance_mm,
+                    bore_follow_limits(&geom, least),
+                    [*z_end_mm, f64::INFINITY],
+                );
+                report.left_for_another_tool_z_mm =
+                    chucking::joined(reach.left.into_iter().chain(left).collect());
+                let path = reach.path;
+                if path.is_empty() {
+                    return Err(format!(
+                        "{id}: the insert can follow none of the bore's nose-centre path: check the insert's angles against the bore"
+                    ));
+                }
                 let first = path[0].start();
                 approach(&mut *planner, &mut report, [z_start, first[1]])?;
                 // Wear compensation: inside, the tool is on the left of the
@@ -6872,6 +6972,95 @@ test_tool("bar".into(), Insert::iso_turning(55., 95., 6., 0.4).unwrap(), 0.4, Tu
                 );
             }
         }
+    }
+
+    /// #475: a bore with a thread relief (r 9.2 to z -15, a square relief
+    /// out to r 10.5 from z -15 to -19, r 8 behind it), bored with an 80
+    /// degree insert at 95 degrees: its trailing edge follows a bore that
+    /// opens out toward the chuck at 5 degrees at most.
+    fn relief_bore_job() -> TurningJob {
+        let mut j = bore_job();
+        j.stock.bore_radius_mm = 7.;
+        j.bore = Some(TurnProfile {
+            points: vec![
+                [9.2, 0., 0.],
+                [9.2, -15., 0.],
+                [10.5, -15., 0.],
+                [10.5, -19., 0.],
+                [8., -19., 0.],
+                [8., -35., 0.],
+            ],
+        });
+        j.tools.last_mut().unwrap().tool = test_tool(
+            "bar".into(),
+            Insert::iso_turning(80., 95., 6., 0.4).unwrap(),
+            0.4,
+            TurnSide::Inner,
+            Hand::Right,
+            10.,
+            80.,
+            1.,
+        );
+        j
+    }
+
+    #[test]
+    fn bore_finishing_bridges_a_relief_its_insert_cannot_follow() {
+        let j = relief_bore_job();
+        let plan = plan(&j).unwrap();
+        // Both walls finished to size, away from the relief.
+        inner_radius_is(&plan, -14., -1., 9.2);
+        inner_radius_is(&plan, -33.5, -20., 8.);
+        let report = plan.reports.last().unwrap();
+        assert!(report.min_part_clearance_mm >= -1e-3, "{report:?}");
+        // The relief is left for another tool, and said.
+        let left = &report.left_for_another_tool_z_mm;
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(
+            (left[0][0] + 19.).abs() < 1e-6 && (left[0][1] + 15.).abs() < 1e-6,
+            "{left:?}"
+        );
+        // Over it: the nose rolls round the wall's corner (r 9.2, z -15)
+        // until its path opens out at the trailing edge's 5 degrees, then
+        // one straight feed at that angle to the relief's back face (the
+        // tip is a nose radius outward and toward -z of the nose centre).
+        let cuts = tips(&plan, "bore_finish", MoveKind::Cut);
+        let bridge = cuts
+            .iter()
+            .find(|[a, b]| (b[1] + 19.).abs() < 1e-6 && a[1] > -16.)
+            .unwrap_or_else(|| panic!("{cuts:?}"));
+        let [a, b] = *bridge;
+        let five = 5f64.to_radians();
+        assert!(
+            (a[0] - (9.2 + 0.4 * (1. - five.cos()))).abs() < 1e-6,
+            "{bridge:?}"
+        );
+        assert!((a[1] + 15.4 + 0.4 * five.sin()).abs() < 1e-6, "{bridge:?}");
+        let slope = (b[0] - a[0]) / (a[1] - b[1]);
+        assert!((slope - five.tan()).abs() < 1e-6, "{bridge:?}");
+        // Nowhere in the relief is the bore opened beyond that line.
+        for (i, c) in plan.stock.cells().iter().enumerate() {
+            let [z0, z1] = plan.stock.bin(i);
+            if z0 >= -19. && z1 <= -15. {
+                assert!(
+                    c.inner.upper_mm <= 9.2 + (-15. - z0) * 5f64.to_radians().tan() + 1e-6,
+                    "{z0}: {c:?}"
+                );
+            }
+        }
+        // A relief the insert follows (opening out at 3 degrees) is cut as
+        // the path has it: nothing bridged, nothing left.
+        let mut gentle = relief_bore_job();
+        gentle.bore.as_mut().unwrap().points[2] = [9.2 + 4. * 3f64.to_radians().tan(), -19., 0.];
+        gentle.bore.as_mut().unwrap().points.remove(3);
+        let plan = self::plan(&gentle).unwrap();
+        assert!(
+            plan.reports
+                .last()
+                .unwrap()
+                .left_for_another_tool_z_mm
+                .is_empty()
+        );
     }
 
     #[test]
