@@ -203,9 +203,7 @@ class NativeOperationsTest(unittest.TestCase):
         )
         with Simulation(**config, operations=(replace(small(), stepover_mm=3),)) as sim:
             # The refusal names the operation of the run it stopped at (#480).
-            with self.assertRaisesRegex(
-                SimulationError, f"operation {small().id}: invalid pocket parameters"
-            ):
+            with self.assertRaisesRegex(SimulationError, f"operation {small().id}: invalid pocket parameters"):
                 list(sim.run_operations())
             self.assertFalse(sim.state.finished)
             self.assertEqual(sim.state.completed, 0)
