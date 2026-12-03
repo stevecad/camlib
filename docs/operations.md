@@ -934,7 +934,15 @@ Required: `region` (the part footprint to **keep**), `floor_z_mm`,
 `stepdown_mm`, `clearance_z_mm`. Cuts along the outside (`boundaries="outer"`),
 inside of holes (`"holes"`) or both (`"all"`). Optional tangent leads
 (`lead_in_mm`, `lead_out_mm`) and allowances. It cuts a band one tool wide
-next to the wall, not all the stock outside it. `cutting_sense` is `"climb"`
+next to the wall, not all the stock outside it.
+
+A lead is a straight line tangent to the path where the loop starts (in) or
+ends (out). Where the wall curves towards the cutter there (a round bore, a
+rounded pocket corner, a notch) a straight lead leaves it at once and would cut
+the part: the operation is then refused before any motion, naming the loop and
+the lead, where it would cut, and the longest straight lead that fits there (to
+the micrometre), or that none does and the lead should be 0. Arc leads,
+tangent to the wall, are not available yet (#510). `cutting_sense` is `"climb"`
 (default) or `"conventional"` for a clockwise spindle; `reverse` overrides it
 with an explicit loop direction.
 
