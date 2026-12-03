@@ -240,7 +240,11 @@ without a word:
   operation that opens a start there, or a region without that area.
 - **A region the cutter fits nowhere in refuses the operation**, since it
   can do nothing it was asked to. (This used to be an empty plan with a
-  `CamWarning`.)
+  `CamWarning`.) That includes a slot exactly the cutter's width (plus twice
+  the radial allowance): the tool centres have only its centre line, no area
+  to clear. Established CAM practice cuts a slot the tool's width as one pass
+  with the tool centre on the path: cut it with `Trace` along the centre line,
+  as the refusal says.
 - `Pocket` and `RestPocket` refuse before any
   motion. `AdaptivePocket` plans from the stock, so it
   refuses when a level starts, before that level's first motion: for the
