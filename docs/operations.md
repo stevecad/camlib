@@ -1110,8 +1110,8 @@ optimization remains separate work.
 
 Clearance travel and fixed pecks remain the defaults. `r_plane_travel=True`
 returns to `retract_z_mm` between holes. The first approach and final exit
-retain the original clearance pose. R remains strictly above the stock top,
-as before. The stream requires both `StreamChecks.scene` and `stock_contact`;
+retain the original clearance pose. R stays strictly above the material under
+the holes (see [the R plane](#the-r-plane) below). The stream requires both `StreamChecks.scene` and `stock_contact`;
 every XY rapid must have **Clear** reports from both before it is committed.
 Missing checks, obstruction, exhausted proof budgets and uncertain clearance
 refuse the run. There is no automatic clearance-route fallback. Correct the
@@ -1128,7 +1128,7 @@ new series. This follows [LinuxCNC 2.9, G98/G99](https://linuxcnc.org/docs/2.9/h
 For explicit pecks, use `peck_schedule=PeckSchedule(first_mm, decrement_mm,
 minimum_mm, max_pecks=10000)` and omit `peck_mm`. All dimensions are caller
 cutting data, not recommendations. The first increment is measured from the
-stock top; each later increment decreases to the declared minimum. The last
+stock top (from the R plane when it is over lower, cleared floors); each later increment decreases to the declared minimum. The last
 partial increment stops exactly at the original tip/full-diameter target.
 `peck_mode` still selects full retract or chip break, with the existing fed
 returns/reentry and declared distances. A budget counts pecks per hole;
@@ -1181,6 +1181,25 @@ controller settings (LinuxCNC: 0.254 mm, i.e. 0.010 in), so set
 refuses a mismatch. Posts without the cycle write the same moves explicitly.
 The stock checks prove each rapid inside a hole clear from the plunge that
 drilled it. Pecking with a dwell has no standard cycle and is refused.
+
+### The R plane
+
+`retract_z_mm` is the R plane: where the rapid down from the clearance height
+stops and feeding starts (LinuxCNC G-code reference, canned cycles G81-G89,
+"Preliminary and In-Between Motion"). It must be
+above the material where the drill comes down, and not above `clearance_z_mm`.
+Above the stock top it is always accepted. Below the original stock top (holes
+on floors already cleared beside a taller rib, say) it is accepted in a run,
+where the operation is planned against the stock the earlier operations left:
+the remaining stock under every hole's drill footprint (whole cells, so an
+overestimate) must be below it. Otherwise the operation is refused with the
+hole, the height of the stock there and the fix (raise `retract_z_mm` above it,
+or clear that stock first). Stock only loses material, so a top proven before
+the first hole holds for every hole. Pecks, the peck schedule and the flute
+length are then measured from the R plane, as the canned cycles measure their
+pecks; over the stock top they are measured from the stock top, as before.
+Planned against the stock box alone (`DrillingPlan::prepare`), R must be above
+the stock top.
 
 ## Bore milling: `Bore`
 
