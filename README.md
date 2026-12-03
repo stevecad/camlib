@@ -55,8 +55,8 @@ comparable only on the same machine; CI runs the same benchmark on every push.
 
 ## Environment
 
-- Measured at 2026-12-03T14:20:14.607623+00:00
-- Commit `c844cf7f59e1a67d192c74d83bbfbde4f0d769fb`
+- Measured at 2026-12-03T14:35:13.579825+00:00
+- Commit `e0f057efaee20303ad132a9c44f261543f7e2010`
 - AMD EPYC 9V74 80-Core Processor (4 threads), Linux-7.0.0-1020-azure-x86_64-with-glibc2.43
 - rustc 1.100.0 (0ef1bc386 2026-11-09), Python 3.12.16
 
@@ -64,26 +64,26 @@ comparable only on the same machine; CI runs the same benchmark on every push.
 
 | Toolpath | Issue | Workload | Moves | Cut mm | Air cut | Rapid mm | Plunges | Retracts | Removed mm³ | Cycle s (exact / tangent) | Engine s |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| ThermalCut common line | [#17](https://github.com/stevecad/camlib/issues/17) | `plasma-common-line` (plasma) | 34 | 518 | 0 (0%) | 355 | 4 | 4 | 3035 | 18.3 / 18.0 | 0.010 |
+| ThermalCut common line | [#17](https://github.com/stevecad/camlib/issues/17) | `plasma-common-line` (plasma) | 34 | 518 | 0 (0%) | 355 | 4 | 4 | 3035 | 18.3 / 18.0 | 0.009 |
 | Facing | [#24](https://github.com/stevecad/camlib/issues/24) | `facing` (face) | 20 | 442 | 42 (10%) | 31 | 2 | 2 | 1920 | 47.1 / 47.1 | 0.006 |
-| Facing | [#24](https://github.com/stevecad/camlib/issues/24) | `facing-axis-auto` (face) | 20 | 442 | 42 (10%) | 31 | 2 | 2 | 1920 | 47.1 / 47.1 | 0.007 |
-| Facing | [#24](https://github.com/stevecad/camlib/issues/24) | `facing-axis-x` (face) | 32 | 550 | 74 (13%) | 61 | 2 | 2 | 1920 | 58.4 / 58.4 | 0.007 |
-| Facing | [#24](https://github.com/stevecad/camlib/issues/24) | `facing-large` (face) | 140 | 21474 | 394 (2%) | 207 | 2 | 2 | 119999 | 2153.3 / 2153.3 | 0.116 |
-| Facing | [#24](https://github.com/stevecad/camlib/issues/24) | `indexable-facing` (face) | 60 | 969 | 153 (16%) | 68 | 6 | 6 | 960 | 140.3 / 140.3 | 0.081 |
-| Facing | [#24](https://github.com/stevecad/camlib/issues/24) | `rest-pocket` (face) | 18 | 256 | 16 (6%) | 6 | 1 | 1 | 384 | 26.9 / 26.9 | 0.002 |
-| AdaptivePocket | [#25](https://github.com/stevecad/camlib/issues/25) | `adaptive-pocket-corner-cap` (adaptive) | 270 | 587 | 265 (45%) | 24 | 3 | 6 | 472 | 80.5 / 80.3 | 0.123 |
-| Pocket | [#25](https://github.com/stevecad/camlib/issues/25) | `pocket` (clear-pocket) | 400 | 3652 | 240 (7%) | 897 | 48 | 96 | 8698 | 530.0 / 530.0 | 0.023 |
-| Pocket | [#25](https://github.com/stevecad/camlib/issues/25) | `pocket-dense` (clear-pocket) | 10304 | 84852 | 5308 (6%) | 21367 | 1216 | 2432 | 8699 | 12328.7 / 12328.4 | 0.468 |
-| Pocket | [#25](https://github.com/stevecad/camlib/issues/25) | `rest-pocket` (pocket) | 34 | 105 | 14 (13%) | 38 | 4 | 8 | 124 | 17.2 / 17.2 | 0.002 |
+| Facing | [#24](https://github.com/stevecad/camlib/issues/24) | `facing-axis-auto` (face) | 20 | 442 | 42 (10%) | 31 | 2 | 2 | 1920 | 47.1 / 47.1 | 0.006 |
+| Facing | [#24](https://github.com/stevecad/camlib/issues/24) | `facing-axis-x` (face) | 32 | 550 | 74 (13%) | 61 | 2 | 2 | 1920 | 58.4 / 58.4 | 0.006 |
+| Facing | [#24](https://github.com/stevecad/camlib/issues/24) | `facing-large` (face) | 140 | 21474 | 394 (2%) | 207 | 2 | 2 | 119999 | 2153.3 / 2153.3 | 0.112 |
+| Facing | [#24](https://github.com/stevecad/camlib/issues/24) | `indexable-facing` (face) | 60 | 969 | 153 (16%) | 68 | 6 | 6 | 960 | 140.3 / 140.3 | 0.080 |
+| Facing | [#24](https://github.com/stevecad/camlib/issues/24) | `rest-pocket` (face) | 18 | 256 | 16 (6%) | 6 | 1 | 1 | 384 | 26.9 / 26.9 | 0.001 |
+| AdaptivePocket | [#25](https://github.com/stevecad/camlib/issues/25) | `adaptive-pocket-corner-cap` (adaptive) | 270 | 587 | 265 (45%) | 24 | 3 | 6 | 472 | 80.5 / 80.3 | 0.118 |
+| Pocket | [#25](https://github.com/stevecad/camlib/issues/25) | `pocket` (clear-pocket) | 400 | 3652 | 240 (7%) | 897 | 48 | 96 | 8698 | 530.0 / 530.0 | 0.027 |
+| Pocket | [#25](https://github.com/stevecad/camlib/issues/25) | `pocket-dense` (clear-pocket) | 10304 | 84852 | 5308 (6%) | 21367 | 1216 | 2432 | 8699 | 12328.7 / 12328.4 | 0.463 |
+| Pocket | [#25](https://github.com/stevecad/camlib/issues/25) | `rest-pocket` (pocket) | 34 | 105 | 14 (13%) | 38 | 4 | 8 | 124 | 17.2 / 17.2 | 0.003 |
 | RestPocket | [#25](https://github.com/stevecad/camlib/issues/25) | `rest-pocket` (rest) | 76 | 109 | 43 (39%) | 92 | 10 | 30 | 2 | 23.8 / 23.8 | 0.003 |
-| AdaptivePocket | [#26](https://github.com/stevecad/camlib/issues/26) | `adaptive-pocket` (adaptive) | 534 | 1131 | 528 (47%) | 42 | 6 | 12 | 472 | 145.1 / 144.8 | 0.241 |
-| Roughing | [#27](https://github.com/stevecad/camlib/issues/27) | `indexable-roughing` (rough) | 918 | 28888 | 24107 (83%) | 313 | 6 | 6 | 829 | 8604.7 / 8604.2 | 3.762 |
-| Roughing | [#27](https://github.com/stevecad/camlib/issues/27) | `indexable-roughing-exterior-feed` (rough) | 918 | 28888 | 24107 (83%) | 313 | 6 | 6 | 829 | 4992.0 / 4991.3 | 3.828 |
-| Roughing | [#27](https://github.com/stevecad/camlib/issues/27) | `rough-parallel` (rough) | 2931 | 37876 | 33815 (89%) | 208 | 12 | 16 | 1984 | 8900.7 / 8899.3 | 0.048 |
-| Roughing | [#27](https://github.com/stevecad/camlib/issues/27) | `roughing-adaptive` (rough) | 5097 | 16482 | 3417 (21%) | 290 | 30 | 60 | 5803 | 1821.4 / 1820.5 | 4.678 |
-| Roughing | [#27](https://github.com/stevecad/camlib/issues/27) | `roughing-fine-mesh` (rough) | 3278 | 7855 | 6439 (82%) | 200 | 3 | 3 | 5423 | 550.2 / 527.3 | 0.058 |
-| Roughing | [#27](https://github.com/stevecad/camlib/issues/27) | `roughing-offset` (rough) | 929 | 10691 | 6115 (57%) | 225 | 5 | 13 | 5776 | 1442.1 / 1439.1 | 0.034 |
-| Roughing | [#27](https://github.com/stevecad/camlib/issues/27) | `roughing-raster` (rough) | 2193 | 27533 | 21360 (78%) | 495 | 13 | 48 | 5803 | 7942.7 / 7941.9 | 0.036 |
+| AdaptivePocket | [#26](https://github.com/stevecad/camlib/issues/26) | `adaptive-pocket` (adaptive) | 534 | 1131 | 528 (47%) | 42 | 6 | 12 | 472 | 145.1 / 144.8 | 0.234 |
+| Roughing | [#27](https://github.com/stevecad/camlib/issues/27) | `indexable-roughing` (rough) | 918 | 28888 | 24107 (83%) | 313 | 6 | 6 | 829 | 8604.7 / 8604.2 | 3.659 |
+| Roughing | [#27](https://github.com/stevecad/camlib/issues/27) | `indexable-roughing-exterior-feed` (rough) | 918 | 28888 | 24107 (83%) | 313 | 6 | 6 | 829 | 4992.0 / 4991.3 | 3.551 |
+| Roughing | [#27](https://github.com/stevecad/camlib/issues/27) | `rough-parallel` (rough) | 2931 | 37876 | 33815 (89%) | 208 | 12 | 16 | 1984 | 8900.7 / 8899.3 | 0.038 |
+| Roughing | [#27](https://github.com/stevecad/camlib/issues/27) | `roughing-adaptive` (rough) | 5097 | 16482 | 3417 (21%) | 290 | 30 | 60 | 5803 | 1821.4 / 1820.5 | 4.589 |
+| Roughing | [#27](https://github.com/stevecad/camlib/issues/27) | `roughing-fine-mesh` (rough) | 3278 | 7855 | 6439 (82%) | 200 | 3 | 3 | 5423 | 550.2 / 527.3 | 0.059 |
+| Roughing | [#27](https://github.com/stevecad/camlib/issues/27) | `roughing-offset` (rough) | 929 | 10691 | 6115 (57%) | 225 | 5 | 13 | 5776 | 1442.1 / 1439.1 | 0.027 |
+| Roughing | [#27](https://github.com/stevecad/camlib/issues/27) | `roughing-raster` (rough) | 2193 | 27533 | 21360 (78%) | 495 | 13 | 48 | 5803 | 7942.7 / 7941.9 | 0.033 |
 | Contour | [#28](https://github.com/stevecad/camlib/issues/28) | `chamfer` (rough-profile) | 48 | 398 | 40 (10%) | 108 | 8 | 16 | 2243 | 59.3 / 59.2 | 0.006 |
 | Contour | [#28](https://github.com/stevecad/camlib/issues/28) | `contour` (profile) | 48 | 398 | 40 (10%) | 108 | 8 | 16 | 2192 | 59.3 / 59.2 | 0.004 |
 | Drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-clearance-pecks` (holes) | 38 | 126 | 109 (87%) | 41 | 12 | 12 | 184 | 18.6 / 18.6 | 0.013 |
@@ -92,56 +92,56 @@ comparable only on the same machine; CI runs the same benchmark on every push.
 | Drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-decreasing-pecks` (holes) | 19 | 77 | 62 (80%) | 32 | 6 | 6 | 184 | 12.9 / 12.9 | 0.007 |
 | Drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-g98` (holes) | 44 | 17 | 0 (0%) | 154 | 14 | 14 | 184 | 10.9 / 10.9 | 0.009 |
 | Drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-g99` (holes) | 44 | 17 | 0 (0%) | 136 | 14 | 15 | 184 | 10.7 / 10.7 | 0.009 |
-| Drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-given-order` (holes) | 60 | 186 | 141 (76%) | 164 | 18 | 18 | 525 | 35.0 / 35.0 | 0.004 |
+| Drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-given-order` (holes) | 60 | 186 | 141 (76%) | 164 | 18 | 18 | 525 | 35.0 / 35.0 | 0.005 |
 | Drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-multistart-baseline` (holes) | 90 | 279 | 211 (76%) | 223 | 27 | 27 | 582 | 52.3 / 52.2 | 0.003 |
 | Drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-multistart-nearest` (holes) | 90 | 279 | 211 (76%) | 204 | 27 | 27 | 582 | 52.1 / 52.1 | 0.003 |
-| Drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-ordered` (holes) | 60 | 186 | 141 (76%) | 85 | 18 | 18 | 525 | 34.2 / 34.2 | 0.005 |
+| Drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-ordered` (holes) | 60 | 186 | 141 (76%) | 85 | 18 | 18 | 525 | 34.2 / 34.2 | 0.004 |
 | drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-preparation-bound` (holes) | 8 | 30 | 16 (53%) | 26 | 2 | 2 | 175 | 7.8 / 7.8 | 0.003 |
 | drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-preparation-bound` (pilot) | 8 | 13 | 8 (57%) | 26 | 2 | 2 | 8 | 3.7 / 3.7 | 0.001 |
-| drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-preparation-bound` (spot) | 8 | 7 | 5 (64%) | 25 | 2 | 2 | 0 | 2.1 / 2.1 | 0.002 |
+| drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-preparation-bound` (spot) | 8 | 7 | 5 (64%) | 25 | 2 | 2 | 0 | 2.1 / 2.1 | 0.001 |
 | drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-preparation-manual` (holes) | 8 | 30 | 16 (53%) | 26 | 2 | 2 | 175 | 7.8 / 7.8 | 0.003 |
 | drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-preparation-manual` (pilot) | 8 | 13 | 8 (57%) | 26 | 2 | 2 | 8 | 3.7 / 3.7 | 0.001 |
 | drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-preparation-manual` (spot) | 8 | 7 | 5 (64%) | 25 | 2 | 2 | 0 | 2.1 / 2.1 | 0.001 |
-| Drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-r-plane-pecks` (holes) | 37 | 117 | 100 (86%) | 32 | 12 | 12 | 184 | 17.5 / 17.5 | 0.014 |
+| Drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `drilling-r-plane-pecks` (holes) | 37 | 117 | 100 (86%) | 32 | 12 | 12 | 184 | 17.5 / 17.5 | 0.013 |
 | Drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `holes` (pilot) | 20 | 62 | 46 (74%) | 36 | 6 | 6 | 111 | 11.8 / 11.8 | 0.001 |
 | Drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `reaming` (drill) | 8 | 44 | 23 (52%) | 25 | 2 | 2 | 313 | 11.3 / 11.3 | 0.003 |
 | Drilling | [#29](https://github.com/stevecad/camlib/issues/29) | `tapping` (drill) | 8 | 44 | 23 (52%) | 25 | 2 | 2 | 313 | 11.3 / 11.3 | 0.003 |
-| Bore | [#30](https://github.com/stevecad/camlib/issues/30) | `holes` (finish-holes) | 42 | 370 | 44 (12%) | 36 | 2 | 2 | 1177 | 39.2 / 39.2 | 0.012 |
-| Bore | [#30](https://github.com/stevecad/camlib/issues/30) | `thread-milling` (bore) | 21 | 185 | 12 (6%) | 16 | 1 | 1 | 661 | 19.6 / 19.6 | 0.026 |
+| Bore | [#30](https://github.com/stevecad/camlib/issues/30) | `holes` (finish-holes) | 42 | 370 | 44 (12%) | 36 | 2 | 2 | 1177 | 39.2 / 39.2 | 0.011 |
+| Bore | [#30](https://github.com/stevecad/camlib/issues/30) | `thread-milling` (bore) | 21 | 185 | 12 (6%) | 16 | 1 | 1 | 661 | 19.6 / 19.6 | 0.024 |
 | Reaming | [#31](https://github.com/stevecad/camlib/issues/31) | `reaming` (bore) | 8 | 28 | 14 (50%) | 26 | 2 | 3 | 19 | 17.4 / 17.4 | 0.001 |
 | Tapping | [#32](https://github.com/stevecad/camlib/issues/32) | `tapping` (tap) | 10 | 28 | 28 (100%) | 28 | 0 | 2 | 0 | 3.5 / 3.5 | 0.001 |
-| ThreadMilling | [#33](https://github.com/stevecad/camlib/issues/33) | `thread-milling` (thread) | 14 | 140 | 97 (69%) | 0 | 2 | 2 | 23 | 28.1 / 28.1 | 0.157 |
+| ThreadMilling | [#33](https://github.com/stevecad/camlib/issues/33) | `thread-milling` (thread) | 14 | 140 | 97 (69%) | 0 | 2 | 2 | 23 | 28.1 / 28.1 | 0.154 |
 | TrochoidalSlot | [#34](https://github.com/stevecad/camlib/issues/34) | `trochoidal-slot` (slot) | 1062 | 1059 | 406 (38%) | 39 | 10 | 4 | 269 | 137.5 / 127.1 | 0.032 |
-| TrochoidalSlot | [#34](https://github.com/stevecad/camlib/issues/34) | `trochoidal-slot-over-rough` (rough) | 2844 | 740 | 289 (39%) | 39 | 28 | 4 | 187 | 115.5 / 98.0 | 0.100 |
-| TrochoidalSlot | [#34](https://github.com/stevecad/camlib/issues/34) | `trochoidal-slot-over-rough` (slot) | 522 | 584 | 195 (33%) | 44 | 10 | 4 | 82 | 84.7 / 79.7 | 0.392 |
+| TrochoidalSlot | [#34](https://github.com/stevecad/camlib/issues/34) | `trochoidal-slot-over-rough` (rough) | 2844 | 740 | 289 (39%) | 39 | 28 | 4 | 187 | 115.5 / 98.0 | 0.095 |
+| TrochoidalSlot | [#34](https://github.com/stevecad/camlib/issues/34) | `trochoidal-slot-over-rough` (slot) | 522 | 584 | 195 (33%) | 44 | 10 | 4 | 82 | 84.7 / 79.7 | 0.393 |
 | Chamfer | [#35](https://github.com/stevecad/camlib/issues/35) | `chamfer` (top-bevel) | 12 | 85 | 3 (4%) | 16 | 2 | 4 | 37 | 11.2 / 11.2 | 0.013 |
 | Trace | [#36](https://github.com/stevecad/camlib/issues/36) | `trace` (engrave) | 28 | 111 | 3 (3%) | 57 | 4 | 8 | 170 | 15.8 / 15.8 | 0.003 |
-| VCarve | [#37](https://github.com/stevecad/camlib/issues/37) | `vcarve` (carve) | 1986 | 97 | 21 (22%) | 17 | 1 | 1 | 107 | 28.8 / 20.5 | 1.586 |
-| Flat | [#38](https://github.com/stevecad/camlib/issues/38) | `flat` (flats) | 197 | 329 | 39 (12%) | 55 | 3 | 3 | 38 | 40.4 / 38.9 | 0.005 |
-| Parallel | [#39](https://github.com/stevecad/camlib/issues/39) | `parallel` (finish-roof) | 3321 | 1723 | 543 (32%) | 427 | 41 | 41 | 1508 | 334.8 / 316.9 | 0.087 |
-| Parallel | [#39](https://github.com/stevecad/camlib/issues/39) | `parallel-dense` (finish-roof) | 14023 | 8457 | 3170 (37%) | 2005 | 201 | 201 | 1511 | 1618.0 / 1555.8 | 0.401 |
+| VCarve | [#37](https://github.com/stevecad/camlib/issues/37) | `vcarve` (carve) | 1986 | 97 | 21 (22%) | 17 | 1 | 1 | 107 | 28.8 / 20.5 | 1.515 |
+| Flat | [#38](https://github.com/stevecad/camlib/issues/38) | `flat` (flats) | 197 | 329 | 39 (12%) | 55 | 3 | 3 | 38 | 40.4 / 38.9 | 0.004 |
+| Parallel | [#39](https://github.com/stevecad/camlib/issues/39) | `parallel` (finish-roof) | 3321 | 1723 | 543 (32%) | 427 | 41 | 41 | 1508 | 334.8 / 316.9 | 0.083 |
+| Parallel | [#39](https://github.com/stevecad/camlib/issues/39) | `parallel-dense` (finish-roof) | 14023 | 8457 | 3170 (37%) | 2005 | 201 | 201 | 1511 | 1618.0 / 1555.8 | 0.390 |
 | Parallel | [#39](https://github.com/stevecad/camlib/issues/39) | `rough-parallel` (parallel) | 3321 | 1805 | 625 (35%) | 508 | 41 | 41 | 292 | 368.4 / 350.5 | 0.087 |
-| Spiral | [#40](https://github.com/stevecad/camlib/issues/40) | `spiral` (spiral) | 2572 | 1117 | 180 (16%) | 683 | 30 | 51 | 23 | 231.2 / 230.8 | 0.064 |
-| Spiral | [#40](https://github.com/stevecad/camlib/issues/40) | `spiral-dense` (spiral) | 12872 | 5601 | 1363 (24%) | 3292 | 152 | 257 | 29 | 1154.3 / 1152.3 | 0.276 |
-| Radial | [#41](https://github.com/stevecad/camlib/issues/41) | `radial` (radial) | 765 | 528 | 101 (19%) | 191 | 159 | 44 | 10 | 118.0 / 117.0 | 0.031 |
+| Spiral | [#40](https://github.com/stevecad/camlib/issues/40) | `spiral` (spiral) | 2572 | 1117 | 180 (16%) | 683 | 30 | 51 | 23 | 231.2 / 230.8 | 0.059 |
+| Spiral | [#40](https://github.com/stevecad/camlib/issues/40) | `spiral-dense` (spiral) | 12872 | 5601 | 1363 (24%) | 3292 | 152 | 257 | 29 | 1154.3 / 1152.3 | 0.264 |
+| Radial | [#41](https://github.com/stevecad/camlib/issues/41) | `radial` (radial) | 765 | 528 | 101 (19%) | 191 | 159 | 44 | 10 | 118.0 / 117.0 | 0.029 |
 | Project | [#42](https://github.com/stevecad/camlib/issues/42) | `project` (project) | 186 | 80 | 26 (33%) | 21 | 88 | 4 | 2 | 18.2 / 18.1 | 0.009 |
-| Morph | [#43](https://github.com/stevecad/camlib/issues/43) | `morph` (morph) | 491 | 978 | 181 (19%) | 119 | 25 | 50 | 1239 | 163.5 / 161.8 | 0.065 |
-| Scallop | [#44](https://github.com/stevecad/camlib/issues/44) | `scallop` (scallop) | 3502 | 1209 | 427 (35%) | 413 | 606 | 55 | 23 | 247.4 / 228.1 | 0.113 |
-| Scallop | [#44](https://github.com/stevecad/camlib/issues/44) | `scallop-dense` (scallop) | 35081 | 7761 | 4365 (56%) | 4087 | 8437 | 720 | 29 | 1930.1 / 1807.1 | 1.503 |
-| Pencil | [#45](https://github.com/stevecad/camlib/issues/45) | `pencil` (pencil) | 69 | 62 | 3 (5%) | 18 | 1 | 2 | 3 | 9.7 / 9.6 | 0.100 |
-| Waterline | [#46](https://github.com/stevecad/camlib/issues/46) | `waterline` (finish-levels) | 252 | 417 | 30 (7%) | 23 | 73 | 2 | 58 | 78.5 / 78.4 | 0.250 |
-| Waterline | [#46](https://github.com/stevecad/camlib/issues/46) | `waterline-dense` (finish-levels) | 1968 | 2938 | 41 (1%) | 22 | 120 | 2 | 63 | 347.3 / 346.7 | 1.657 |
-| Steep-and-shallow | [#47](https://github.com/stevecad/camlib/issues/47) | `steep-and-shallow` (finish-shallow) | 828 | 890 | 269 (30%) | 210 | 24 | 48 | 23 | 161.3 / 157.6 | 0.050 |
-| Steep-and-shallow | [#47](https://github.com/stevecad/camlib/issues/47) | `steep-and-shallow` (finish-steep) | 2543 | 1684 | 652 (39%) | 320 | 1051 | 24 | 0 | 345.6 / 337.7 | 1.082 |
-| ThermalCut | [#48](https://github.com/stevecad/camlib/issues/48) | `plasma` (plasma) | 66 | 757 | 0 (0%) | 397 | 6 | 6 | 4689 | 26.5 / 25.5 | 0.012 |
+| Morph | [#43](https://github.com/stevecad/camlib/issues/43) | `morph` (morph) | 491 | 978 | 181 (19%) | 119 | 25 | 50 | 1239 | 163.5 / 161.8 | 0.061 |
+| Scallop | [#44](https://github.com/stevecad/camlib/issues/44) | `scallop` (scallop) | 3502 | 1209 | 427 (35%) | 413 | 606 | 55 | 23 | 247.4 / 228.1 | 0.109 |
+| Scallop | [#44](https://github.com/stevecad/camlib/issues/44) | `scallop-dense` (scallop) | 35081 | 7761 | 4365 (56%) | 4087 | 8437 | 720 | 29 | 1930.1 / 1807.1 | 1.456 |
+| Pencil | [#45](https://github.com/stevecad/camlib/issues/45) | `pencil` (pencil) | 69 | 62 | 3 (5%) | 18 | 1 | 2 | 3 | 9.7 / 9.6 | 0.098 |
+| Waterline | [#46](https://github.com/stevecad/camlib/issues/46) | `waterline` (finish-levels) | 252 | 417 | 30 (7%) | 23 | 73 | 2 | 58 | 78.5 / 78.4 | 0.247 |
+| Waterline | [#46](https://github.com/stevecad/camlib/issues/46) | `waterline-dense` (finish-levels) | 1968 | 2938 | 41 (1%) | 22 | 120 | 2 | 63 | 347.3 / 346.7 | 1.542 |
+| Steep-and-shallow | [#47](https://github.com/stevecad/camlib/issues/47) | `steep-and-shallow` (finish-shallow) | 828 | 890 | 269 (30%) | 210 | 24 | 48 | 23 | 161.3 / 157.6 | 0.048 |
+| Steep-and-shallow | [#47](https://github.com/stevecad/camlib/issues/47) | `steep-and-shallow` (finish-steep) | 2543 | 1684 | 652 (39%) | 320 | 1051 | 24 | 0 | 345.6 / 337.7 | 1.035 |
+| ThermalCut | [#48](https://github.com/stevecad/camlib/issues/48) | `plasma` (plasma) | 66 | 757 | 0 (0%) | 397 | 6 | 6 | 4689 | 26.5 / 25.5 | 0.013 |
 | TurnFace | [#49](https://github.com/stevecad/camlib/issues/49) | `lathe-bar-over-size` (face) | 8 | 55 | 4 (7%) | 53 | 0 | 2 | 3181 | 22.8 / 22.8 | 0.005 |
-| TurnFace | [#49](https://github.com/stevecad/camlib/issues/49) | `lathe-face-groove` (face) | 6 | 18 | 2 (11%) | 84 | 0 | 2 | 531 | 8.4 / 8.4 | 0.005 |
-| TurnFace | [#49](https://github.com/stevecad/camlib/issues/49) | `lathe-groove` (face) | 8 | 50 | 4 (8%) | 53 | 0 | 2 | 2513 | 20.8 / 20.8 | 0.005 |
-| TurnFace | [#49](https://github.com/stevecad/camlib/issues/49) | `lathe-second-chucking` (face) | 8 | 42 | 4 (10%) | 53 | 0 | 2 | 1608 | 17.6 / 17.6 | 0.002 |
-| TurnFace | [#49](https://github.com/stevecad/camlib/issues/49) | `lathe-shaft` (face) | 8 | 50 | 4 (8%) | 53 | 0 | 2 | 2513 | 20.8 / 20.8 | 0.003 |
-| TurnFace | [#49](https://github.com/stevecad/camlib/issues/49) | `lathe-thread` (face) | 8 | 50 | 4 (8%) | 53 | 0 | 2 | 2513 | 20.8 / 20.8 | 0.004 |
-| TurnRough | [#50](https://github.com/stevecad/camlib/issues/50) | `lathe-bar-over-size` (rough) | 30 | 250 | 5 (2%) | 285 | 0 | 15 | 42660 | 64.2 / 64.2 | 0.005 |
-| TurnRough | [#50](https://github.com/stevecad/camlib/issues/50) | `lathe-groove` (rough) | 28 | 229 | 4 (2%) | 296 | 0 | 14 | 33227 | 59.4 / 59.4 | 0.006 |
+| TurnFace | [#49](https://github.com/stevecad/camlib/issues/49) | `lathe-face-groove` (face) | 6 | 18 | 2 (11%) | 84 | 0 | 2 | 531 | 8.4 / 8.4 | 0.003 |
+| TurnFace | [#49](https://github.com/stevecad/camlib/issues/49) | `lathe-groove` (face) | 8 | 50 | 4 (8%) | 53 | 0 | 2 | 2513 | 20.8 / 20.8 | 0.004 |
+| TurnFace | [#49](https://github.com/stevecad/camlib/issues/49) | `lathe-second-chucking` (face) | 8 | 42 | 4 (10%) | 53 | 0 | 2 | 1608 | 17.6 / 17.6 | 0.004 |
+| TurnFace | [#49](https://github.com/stevecad/camlib/issues/49) | `lathe-shaft` (face) | 8 | 50 | 4 (8%) | 53 | 0 | 2 | 2513 | 20.8 / 20.8 | 0.004 |
+| TurnFace | [#49](https://github.com/stevecad/camlib/issues/49) | `lathe-thread` (face) | 8 | 50 | 4 (8%) | 53 | 0 | 2 | 2513 | 20.8 / 20.8 | 0.003 |
+| TurnRough | [#50](https://github.com/stevecad/camlib/issues/50) | `lathe-bar-over-size` (rough) | 30 | 250 | 5 (2%) | 285 | 0 | 15 | 42660 | 64.2 / 64.2 | 0.007 |
+| TurnRough | [#50](https://github.com/stevecad/camlib/issues/50) | `lathe-groove` (rough) | 28 | 229 | 4 (2%) | 296 | 0 | 14 | 33227 | 59.4 / 59.4 | 0.005 |
 | TurnRough | [#50](https://github.com/stevecad/camlib/issues/50) | `lathe-second-chucking` (rough) | 14 | 72 | 2 (3%) | 95 | 0 | 7 | 6396 | 18.9 / 18.9 | 0.002 |
 | TurnRough | [#50](https://github.com/stevecad/camlib/issues/50) | `lathe-shaft` (rough) | 26 | 229 | 4 (2%) | 260 | 0 | 13 | 33227 | 58.8 / 58.8 | 0.006 |
 | TurnRough | [#50](https://github.com/stevecad/camlib/issues/50) | `lathe-thread` (rough) | 26 | 229 | 4 (2%) | 260 | 0 | 13 | 33227 | 58.8 / 58.8 | 0.006 |
@@ -156,10 +156,10 @@ comparable only on the same machine; CI runs the same benchmark on every push.
 | TurnBore | [#56](https://github.com/stevecad/camlib/issues/56) | `lathe-bore` (bore_finish) | 8 | 29 | 3 (10%) | 88 | 1 | 3 | 332 | 19.4 / 19.4 | 0.002 |
 | TurnBore | [#56](https://github.com/stevecad/camlib/issues/56) | `lathe-bore` (bore_rough) | 9 | 53 | 1 (3%) | 92 | 0 | 4 | 4009 | 22.8 / 22.8 | 0.003 |
 | TurnFaceGroove | [#57](https://github.com/stevecad/camlib/issues/57) | `lathe-face-groove` (fg) | 19 | 14 | 14 (100%) | 100 | 6 | 7 | 308 | 48.4 / 48.4 | 0.002 |
-| Geodesic | [#118](https://github.com/stevecad/camlib/issues/118) | `geodesic` (geodesic) | 5338 | 769 | 86 (11%) | 20 | 1 | 2 | 24 | 131.2 / 128.1 | 0.144 |
-| Geodesic | [#118](https://github.com/stevecad/camlib/issues/118) | `geodesic-boundary` (geodesic) | 804 | 731 | 38 (5%) | 48 | 90 | 6 | 23 | 90.5 / 87.3 | 0.062 |
-| Roughing | [#202](https://github.com/stevecad/camlib/issues/202) | `roughing-adaptive-large` (rough) | 4168 | 64820 | 8979 (14%) | 19944 | 174 | 348 | 2418061 | 4876.0 / 4873.7 | 5.712 |
-| ThermalCut edge starts | [#306](https://github.com/stevecad/camlib/issues/306) | `plasma-edge-starts` (plasma) | 26 | 247 | 0 (0%) | 117 | 0 | 0 | 1462 | 8.3 / 7.6 | 0.008 |
+| Geodesic | [#118](https://github.com/stevecad/camlib/issues/118) | `geodesic` (geodesic) | 5338 | 769 | 86 (11%) | 20 | 1 | 2 | 24 | 131.2 / 128.1 | 0.135 |
+| Geodesic | [#118](https://github.com/stevecad/camlib/issues/118) | `geodesic-boundary` (geodesic) | 804 | 731 | 38 (5%) | 48 | 90 | 6 | 23 | 90.5 / 87.3 | 0.055 |
+| Roughing | [#202](https://github.com/stevecad/camlib/issues/202) | `roughing-adaptive-large` (rough) | 4168 | 64820 | 8979 (14%) | 19944 | 174 | 348 | 2418061 | 4876.0 / 4873.7 | 5.562 |
+| ThermalCut edge starts | [#306](https://github.com/stevecad/camlib/issues/306) | `plasma-edge-starts` (plasma) | 26 | 247 | 0 (0%) | 117 | 0 | 0 | 1462 | 8.3 / 7.6 | 0.007 |
 | Flat | [#371](https://github.com/stevecad/camlib/issues/371) | `flat-cad-walls` (flats) | 102 | 273 | 43 (16%) | 105 | 9 | 7 | 35 | 37.3 / 37.2 | 0.005 |
 | Facing | [#422](https://github.com/stevecad/camlib/issues/422) | `facing-clamps` (face) | 68 | 1676 | 126 (8%) | 208 | 3 | 5 | 5727 | 91.0 / 90.7 | 0.007 |
 
@@ -204,72 +204,72 @@ limit the cutter actually runs, measured from the streamed moves alone
 
 | Workload | What | Moves | Cycle s (exact / tangent) | Blocks | Leftover mm³ | Over-cut mm³ | Run s | First move s | Post s | Peak memory MiB |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `indexable-facing` | Synthetic 45-degree face mill, six insert-depth layers | 60 | 140.3 / 140.3 | 83 | 0.0 / 53.3 | 0.0 / 0.0 | 0.084 | 0.005 | 0.006 | 53 |
-| `indexable-roughing` | Synthetic curved high-feed insert, layered raster roughing | 918 | 8604.7 / 8604.2 | 941 | 0.9 / 129.6 | 0.0 / 30.6 | 3.769 | 0.008 | 0.054 | 49 |
-| `indexable-roughing-exterior-feed` | Synthetic high-feed raster roughing with a declared exterior link feed | 918 | 4992.0 / 4991.3 | 941 | 0.9 / 129.6 | 0.0 / 30.6 | 3.833 | 0.008 | 0.056 | 49 |
-| `drilling-data-manual` | Synthetic declared drill rates written explicitly | 8 | 6.2 / 6.2 | 27 | – | – | 0.007 | 0.005 | 0.003 | 56 |
-| `drilling-data-recommended` | Same synthetic rates selected from declared tool/material data | 8 | 6.2 / 6.2 | 27 | – | – | 0.008 | 0.006 | 0.003 | 56 |
-| `drilling-preparation-manual` | Explicit spot, pilot and final stages without preparation metadata | 24 | 13.5 / 13.5 | 63 | – | – | 0.014 | 0.007 | 0.004 | 56 |
-| `drilling-preparation-bound` | The same stages with checked source-bound preparation | 24 | 13.5 / 13.5 | 63 | – | – | 0.014 | 0.008 | 0.004 | 56 |
-| `facing` | Face a 40 x 24 block 2 mm | 20 | 47.1 / 47.1 | 43 | 0.0 / 254.0 | 0.0 / 0.0 | 0.011 | 0.004 | 0.003 | 49 |
-| `facing-axis-x` | Face a 24 x 40 block along X | 32 | 58.4 / 58.4 | 55 | 0.0 / 0.0 | 0.0 / 63.5 | 0.011 | 0.004 | 0.004 | 48 |
-| `facing-axis-auto` | Face the same block with automatic axis selection | 20 | 47.1 / 47.1 | 43 | 0.0 / 0.0 | 0.0 / 63.5 | 0.012 | 0.004 | 0.003 | 48 |
-| `facing-clamps` | Face a 100 x 60 block 1 mm round two clamps over its X- and X+ edges | 68 | 91.0 / 90.7 | 91 | 190.0 / 273.1 | 0.0 / 140.1 | 0.019 | 0.011 | 0.105 | 49 |
-| `pocket` | Pocket around a round island (CAD region) | 400 | 530.0 / 530.0 | 423 | 3.8 / 537.6 | 0.0 / 489.6 | 0.029 | 0.006 | 0.016 | 54 |
-| `rest-pocket` | Face, 4 mm pocket, 2 mm rest pocket | 128 | 67.9 / 67.9 | 167 | 0.0 / 267.0 | 0.0 / 66.0 | 0.013 | 0.004 | 0.008 | 48 |
-| `adaptive-pocket` | Adaptive clearing of an L pocket | 534 | 145.1 / 144.8 | 557 | 0.0 / 481.6 | 0.0 / 56.0 | 0.244 | 0.021 | 2.532 | 580 |
-| `adaptive-pocket-corner-cap` | L pocket with a hard cap on confined corner strokes | 270 | 80.5 / 80.3 | 293 | 0.0 / 72.0 | 0.0 / 56.0 | 0.127 | 0.022 | 1.262 | 578 |
-| `roughing-raster` | 3D raster roughing around a frustum | 2193 | 7942.7 / 7941.9 | 2216 | 930.8 / 1468.4 | 0.0 / 83.1 | 0.043 | 0.006 | 0.122 | 584 |
-| `roughing-offset` | 3D offset roughing around a frustum | 929 | 1442.1 / 1439.1 | 952 | 930.8 / 1495.2 | 0.0 / 83.1 | 0.047 | 0.012 | 0.178 | 583 |
-| `roughing-adaptive` | 3D adaptive roughing around a frustum | 5097 | 1821.4 / 1820.5 | 5120 | 930.8 / 1468.4 | 0.0 / 83.1 | 4.685 | 0.956 | 28.220 | 604 |
-| `roughing-fine-mesh` | 3D offset roughing of a filleted boss from a fine mesh | 3278 | 550.2 / 527.3 | 3301 | 816.3 / 1380.1 | 0.0 / 0.4 | 0.229 | 0.163 | 7.577 | 600 |
-| `contour` | Outer and inner walls of an annulus | 48 | 59.3 / 59.2 | 71 | 0.0 / 825.6 | 0.0 / 430.2 | 0.009 | 0.003 | 0.007 | 579 |
+| `indexable-facing` | Synthetic 45-degree face mill, six insert-depth layers | 60 | 140.3 / 140.3 | 83 | 0.0 / 53.3 | 0.0 / 0.0 | 0.084 | 0.005 | 0.004 | 53 |
+| `indexable-roughing` | Synthetic curved high-feed insert, layered raster roughing | 918 | 8604.7 / 8604.2 | 941 | 0.9 / 129.6 | 0.0 / 30.6 | 3.665 | 0.007 | 0.053 | 49 |
+| `indexable-roughing-exterior-feed` | Synthetic high-feed raster roughing with a declared exterior link feed | 918 | 4992.0 / 4991.3 | 941 | 0.9 / 129.6 | 0.0 / 30.6 | 3.557 | 0.007 | 0.053 | 49 |
+| `drilling-data-manual` | Synthetic declared drill rates written explicitly | 8 | 6.2 / 6.2 | 27 | – | – | 0.008 | 0.005 | 0.003 | 57 |
+| `drilling-data-recommended` | Same synthetic rates selected from declared tool/material data | 8 | 6.2 / 6.2 | 27 | – | – | 0.007 | 0.005 | 0.003 | 56 |
+| `drilling-preparation-manual` | Explicit spot, pilot and final stages without preparation metadata | 24 | 13.5 / 13.5 | 63 | – | – | 0.013 | 0.006 | 0.004 | 56 |
+| `drilling-preparation-bound` | The same stages with checked source-bound preparation | 24 | 13.5 / 13.5 | 63 | – | – | 0.013 | 0.006 | 0.004 | 57 |
+| `facing` | Face a 40 x 24 block 2 mm | 20 | 47.1 / 47.1 | 43 | 0.0 / 254.0 | 0.0 / 0.0 | 0.010 | 0.004 | 0.003 | 48 |
+| `facing-axis-x` | Face a 24 x 40 block along X | 32 | 58.4 / 58.4 | 55 | 0.0 / 0.0 | 0.0 / 63.5 | 0.011 | 0.004 | 0.003 | 48 |
+| `facing-axis-auto` | Face the same block with automatic axis selection | 20 | 47.1 / 47.1 | 43 | 0.0 / 0.0 | 0.0 / 63.5 | 0.011 | 0.004 | 0.003 | 48 |
+| `facing-clamps` | Face a 100 x 60 block 1 mm round two clamps over its X- and X+ edges | 68 | 91.0 / 90.7 | 91 | 190.0 / 273.1 | 0.0 / 140.1 | 0.019 | 0.011 | 0.102 | 49 |
+| `pocket` | Pocket around a round island (CAD region) | 400 | 530.0 / 530.0 | 423 | 3.8 / 537.6 | 0.0 / 489.6 | 0.033 | 0.006 | 0.017 | 53 |
+| `rest-pocket` | Face, 4 mm pocket, 2 mm rest pocket | 128 | 67.9 / 67.9 | 167 | 0.0 / 267.0 | 0.0 / 66.0 | 0.011 | 0.003 | 0.009 | 48 |
+| `adaptive-pocket` | Adaptive clearing of an L pocket | 534 | 145.1 / 144.8 | 557 | 0.0 / 481.6 | 0.0 / 56.0 | 0.238 | 0.021 | 2.448 | 580 |
+| `adaptive-pocket-corner-cap` | L pocket with a hard cap on confined corner strokes | 270 | 80.5 / 80.3 | 293 | 0.0 / 72.0 | 0.0 / 56.0 | 0.123 | 0.021 | 1.228 | 578 |
+| `roughing-raster` | 3D raster roughing around a frustum | 2193 | 7942.7 / 7941.9 | 2216 | 930.8 / 1468.4 | 0.0 / 83.1 | 0.040 | 0.006 | 0.119 | 584 |
+| `roughing-offset` | 3D offset roughing around a frustum | 929 | 1442.1 / 1439.1 | 952 | 930.8 / 1495.2 | 0.0 / 83.1 | 0.039 | 0.011 | 0.173 | 584 |
+| `roughing-adaptive` | 3D adaptive roughing around a frustum | 5097 | 1821.4 / 1820.5 | 5120 | 930.8 / 1468.4 | 0.0 / 83.1 | 4.596 | 0.943 | 27.745 | 604 |
+| `roughing-fine-mesh` | 3D offset roughing of a filleted boss from a fine mesh | 3278 | 550.2 / 527.3 | 3301 | 816.3 / 1380.1 | 0.0 / 0.4 | 0.219 | 0.155 | 7.189 | 600 |
+| `contour` | Outer and inner walls of an annulus | 48 | 59.3 / 59.2 | 71 | 0.0 / 825.6 | 0.0 / 430.2 | 0.007 | 0.003 | 0.007 | 579 |
 | `holes` | Pilot drilling then helical bore milling | 62 | 51.0 / 50.9 | 93 | 0.0 / 413.1 | 0.0 / 125.1 | 0.015 | 0.003 | 0.008 | 582 |
 | `drilling-given-order` | Six-hole given-order control with fixed final hole | 60 | 35.0 / 35.0 | 83 | – | – | 0.010 | 0.004 | 0.004 | 50 |
 | `drilling-ordered` | Same six-hole pattern with bounded dynamics-aware 2-opt | 60 | 34.2 / 34.2 | 83 | – | – | 0.011 | 0.005 | 0.004 | 50 |
-| `drilling-multistart-baseline` | Nine-hole baseline 2-opt with fixed final hole | 90 | 52.3 / 52.2 | 113 | – | – | 0.009 | 0.005 | 0.006 | 50 |
-| `drilling-multistart-nearest` | Same nine-hole pattern with bounded nearest-neighbour multi-start | 90 | 52.1 / 52.1 | 113 | – | – | 0.009 | 0.005 | 0.006 | 50 |
-| `drilling-clearance-pecks` | Declared fixed explicit pecks, clearance travel with scene/stock checks | 38 | 18.6 / 18.6 | 61 | – | – | 0.020 | 0.007 | 0.003 | 56 |
-| `drilling-r-plane-pecks` | Same fixed explicit pecks with proven R-plane travel | 37 | 17.5 / 17.5 | 60 | – | – | 0.020 | 0.005 | 0.003 | 56 |
+| `drilling-multistart-baseline` | Nine-hole baseline 2-opt with fixed final hole | 90 | 52.3 / 52.2 | 113 | – | – | 0.008 | 0.004 | 0.006 | 51 |
+| `drilling-multistart-nearest` | Same nine-hole pattern with bounded nearest-neighbour multi-start | 90 | 52.1 / 52.1 | 113 | – | – | 0.008 | 0.004 | 0.006 | 50 |
+| `drilling-clearance-pecks` | Declared fixed explicit pecks, clearance travel with scene/stock checks | 38 | 18.6 / 18.6 | 61 | – | – | 0.019 | 0.006 | 0.003 | 56 |
+| `drilling-r-plane-pecks` | Same fixed explicit pecks with proven R-plane travel | 37 | 17.5 / 17.5 | 60 | – | – | 0.019 | 0.005 | 0.003 | 56 |
 | `drilling-decreasing-pecks` | Same R-plane pattern with caller-declared decreasing explicit pecks | 19 | 12.9 / 12.9 | 42 | – | – | 0.013 | 0.006 | 0.003 | 56 |
-| `drilling-g98` | Declared fixed canned pecks, G98 clearance return with scene/stock checks | 44 | 10.9 / 10.9 | 27 | – | – | 0.016 | 0.005 | 0.005 | 56 |
+| `drilling-g98` | Declared fixed canned pecks, G98 clearance return with scene/stock checks | 44 | 10.9 / 10.9 | 27 | – | – | 0.015 | 0.005 | 0.005 | 56 |
 | `drilling-g99` | Same fixed canned pecks with G99 and proven R-plane travel | 44 | 10.7 / 10.7 | 28 | – | – | 0.015 | 0.005 | 0.005 | 56 |
-| `reaming` | Drill then ream two holes | 16 | 28.7 / 28.7 | 46 | – | – | 0.009 | 0.004 | 0.004 | 51 |
-| `tapping` | Drill then rigid-tap two holes | 18 | 14.8 / 14.8 | 49 | – | – | 0.009 | 0.004 | 0.003 | 51 |
-| `thread-milling` | Bore then thread-mill M14 x 1.5 | 35 | 47.7 / 47.7 | 66 | – | – | 0.190 | 0.005 | 0.008 | 53 |
-| `trochoidal-slot` | Straight trochoidal slot | 1062 | 137.5 / 127.1 | 1085 | 0.0 / 407.8 | 0.0 / 53.7 | 0.035 | 0.003 | 8.796 | 50 |
-| `trochoidal-slot-over-rough` | Straight trochoidal slot over a narrower rough on its centreline | 3366 | 200.1 / 177.7 | 3397 | 0.0 / 407.8 | 0.0 / 53.7 | 0.495 | 0.003 | 12.097 | 54 |
-| `chamfer` | Chamfer the top edges of an annulus | 60 | 70.4 / 70.3 | 91 | 0.0 / 719.2 | 0.0 / 343.4 | 0.024 | 0.004 | 0.009 | 580 |
-| `trace` | Engrave a rectangle and a hook | 28 | 15.8 / 15.8 | 51 | – | – | 0.007 | 0.003 | 0.004 | 48 |
-| `vcarve` | V-carve an L-shaped letter | 1986 | 28.8 / 20.5 | 2009 | – | – | 1.596 | 0.010 | 0.072 | 55 |
-| `flat` | Flat areas of a stepped part | 197 | 40.4 / 38.9 | 224 | 0.0 / 103.1 | 0.0 / 48.0 | 0.060 | 0.052 | 0.521 | 582 |
-| `flat-cad-walls` | CAD floor trims and final wall contours of a stepped part | 102 | 37.3 / 37.2 | 134 | 1.3 / 105.8 | 0.0 / 37.3 | 0.020 | 0.013 | 0.080 | 582 |
-| `rough-parallel` | Rough then parallel ball finish a roof | 6252 | 9269.1 / 9249.9 | 6283 | 0.0 / 146.1 | 0.0 / 99.6 | 0.142 | 0.007 | 0.283 | 592 |
-| `parallel` | Parallel finishing of a roof | 3321 | 334.8 / 316.9 | 3344 | 0.0 / 146.1 | 0.0 / 99.6 | 0.090 | 0.003 | 0.116 | 587 |
-| `spiral` | Spiral finishing of a roof | 2572 | 231.2 / 230.8 | 2595 | 0.0 / 149.9 | 0.0 / 79.0 | 0.076 | 0.011 | 0.098 | 589 |
-| `radial` | Radial finishing of a roof | 765 | 118.0 / 117.0 | 788 | 1.1 / 162.7 | 0.0 / 67.3 | 0.043 | 0.011 | 0.030 | 585 |
-| `project` | Project curves onto a roof | 186 | 18.2 / 18.1 | 209 | 5.0 / 170.8 | 0.0 / 30.9 | 0.021 | 0.011 | 0.009 | 583 |
-| `morph` | Morph between two edges of a roof | 491 | 163.5 / 161.8 | 514 | 192.9 / 415.7 | 0.0 / 52.8 | 0.069 | 0.004 | 0.019 | 581 |
-| `scallop` | Scallop finishing of a roof | 3502 | 247.4 / 228.1 | 3525 | 0.0 / 149.9 | 0.0 / 79.1 | 0.139 | 0.025 | 0.124 | 590 |
-| `geodesic` | Geodesic finishing of a roof, rings from a point | 5338 | 131.2 / 128.1 | 5361 | 0.0 / 148.6 | 0.0 / 65.6 | 1.062 | 0.934 | 0.189 | 597 |
-| `geodesic-boundary` | Geodesic finishing of a roof, inward from its boundary | 804 | 90.5 / 87.3 | 827 | 0.0 / 150.2 | 0.0 / 81.9 | 0.190 | 0.129 | 0.029 | 585 |
-| `pencil` | Pencil the inside corner of a stepped part | 69 | 9.7 / 9.6 | 92 | 34.2 / 55.7 | 0.0 / 4.7 | 0.295 | 0.261 | 0.005 | 591 |
-| `waterline` | Waterline finishing of a tapered island | 252 | 78.5 / 78.4 | 275 | 33.2 / 250.0 | 0.0 / 95.1 | 0.258 | 0.252 | 0.011 | 584 |
-| `steep-and-shallow` | Steep-and-shallow finishing of a roof | 3371 | 506.9 / 495.3 | 3402 | 0.0 / 149.8 | 0.0 / 152.0 | 1.145 | 1.065 | 0.121 | 589 |
-| `facing-large` | Face a 300 x 200 block 2 mm (production size) | 140 | 2153.3 / 2153.3 | 163 | – | – | 0.142 | 0.026 | 0.006 | 95 |
-| `roughing-adaptive-large` | 3D adaptive roughing of a 420 x 300 mm plate with bosses (production size) | 4168 | 4876.0 / 4873.7 | 4325 | 87492.3 / 138763.0 | 0.0 / 17399.6 | 5.741 | 0.972 | 25.340 | 130 |
-| `pocket-dense` | Pocket around a round island, 0.4 mm stepover, 0.25 mm stepdown | 10304 | 12328.7 / 12328.4 | 10327 | 3.8 / 536.3 | 0.0 / 489.6 | 0.474 | 0.005 | 0.386 | 68 |
-| `parallel-dense` | Parallel finishing of a roof, 0.1 mm stepover | 14023 | 1618.0 / 1555.8 | 14046 | 0.0 / 143.9 | 0.0 / 101.0 | 0.404 | 0.003 | 0.492 | 612 |
-| `spiral-dense` | Spiral finishing of a roof, 0.15 mm stepover | 12872 | 1154.3 / 1152.3 | 12895 | 0.0 / 144.2 | 0.0 / 86.6 | 0.288 | 0.012 | 0.455 | 611 |
-| `scallop-dense` | Scallop finishing of a roof, 0.15 mm stepover | 35081 | 1930.1 / 1807.1 | 35104 | 0.0 / 143.6 | 0.0 / 81.0 | 2.082 | 0.579 | 1.261 | 647 |
-| `waterline-dense` | Waterline finishing of a tapered island, 0.1 mm stepdown | 1968 | 347.3 / 346.7 | 1991 | 33.2 / 244.7 | 0.0 / 102.5 | 1.667 | 1.596 | 0.073 | 588 |
-| `plasma` | Plasma-cut a plate with holes and a nested washer | 66 | 26.5 / 25.5 | 270 | – | – | 0.028 | 0.016 | 0.053 | 67 |
-| `plasma-common-line` | Plasma-cut a row of four flush rectangles with common lines | 34 | 18.3 / 18.0 | 73 | – | – | 0.025 | 0.016 | 0.005 | 67 |
-| `plasma-edge-starts` | Two squares with a sheet-edge start and an ordinary pierce, posted for WinCNC | 26 | 8.3 / 7.6 | 46 | – | – | 0.024 | 0.016 | 0.007 | 67 |
-| `lathe-shaft` | Face, rough and finish a stepped shaft | 46 | 111.6 / 111.6 | 71 | 0.9 / 194.2 | 0.0 / 0.0 | 0.031 | 0.006 | 0.005 | 53 |
-| `lathe-groove` | Rough, groove and part off a shaft | 63 | 134.4 / 134.4 | 94 | 857.3 / 1386.6 | 0.0 / 0.0 | 0.028 | 0.006 | 0.006 | 53 |
-| `lathe-thread` | Turn and single-point thread M30 x 2 | 77 | 124.5 / 124.5 | 109 | 0.9 / 194.2 | 0.0 / 0.0 | 0.031 | 0.008 | 0.007 | 53 |
-| `lathe-bore` | Drill on the axis, rough and finish bore | 29 | 63.8 / 63.8 | 61 | 9596.7 / 10035.8 | 0.0 / 0.0 | 0.021 | 0.008 | 0.004 | 53 |
-| `lathe-face-groove` | Face and cut a face groove | 25 | 56.8 / 56.8 | 56 | 3122.0 / 3254.7 | 0.0 / 0.0 | 0.016 | 0.008 | 0.004 | 53 |
-| `lathe-second-chucking` | Second chucking of a stepped shaft: turned around, held on its finished diameter, on the stock the first left | 33 | 58.2 / 58.2 | 58 | 2.1 / 361.3 | 0.0 / 0.0 | 0.018 | 0.005 | 0.004 | 53 |
-| `lathe-bar-over-size` | First chucking from a bar well over the largest diameter: the finish feeds out up the wall roughing left | 50 | 122.7 / 122.7 | 75 | 21832.2 / 22373.6 | 0.0 / 0.0 | 0.032 | 0.010 | 0.005 | 53 |
+| `reaming` | Drill then ream two holes | 16 | 28.7 / 28.7 | 46 | – | – | 0.011 | 0.004 | 0.004 | 51 |
+| `tapping` | Drill then rigid-tap two holes | 18 | 14.8 / 14.8 | 49 | – | – | 0.011 | 0.006 | 0.003 | 51 |
+| `thread-milling` | Bore then thread-mill M14 x 1.5 | 35 | 47.7 / 47.7 | 66 | – | – | 0.183 | 0.005 | 0.007 | 52 |
+| `trochoidal-slot` | Straight trochoidal slot | 1062 | 137.5 / 127.1 | 1085 | 0.0 / 407.8 | 0.0 / 53.7 | 0.035 | 0.003 | 8.683 | 50 |
+| `trochoidal-slot-over-rough` | Straight trochoidal slot over a narrower rough on its centreline | 3366 | 200.1 / 177.7 | 3397 | 0.0 / 407.8 | 0.0 / 53.7 | 0.492 | 0.003 | 11.822 | 54 |
+| `chamfer` | Chamfer the top edges of an annulus | 60 | 70.4 / 70.3 | 91 | 0.0 / 719.2 | 0.0 / 343.4 | 0.023 | 0.003 | 0.009 | 580 |
+| `trace` | Engrave a rectangle and a hook | 28 | 15.8 / 15.8 | 51 | – | – | 0.007 | 0.003 | 0.004 | 49 |
+| `vcarve` | V-carve an L-shaped letter | 1986 | 28.8 / 20.5 | 2009 | – | – | 1.525 | 0.009 | 0.069 | 55 |
+| `flat` | Flat areas of a stepped part | 197 | 40.4 / 38.9 | 224 | 0.0 / 103.1 | 0.0 / 48.0 | 0.056 | 0.049 | 0.491 | 582 |
+| `flat-cad-walls` | CAD floor trims and final wall contours of a stepped part | 102 | 37.3 / 37.2 | 134 | 1.3 / 105.8 | 0.0 / 37.3 | 0.019 | 0.013 | 0.074 | 582 |
+| `rough-parallel` | Rough then parallel ball finish a roof | 6252 | 9269.1 / 9249.9 | 6283 | 0.0 / 146.1 | 0.0 / 99.6 | 0.132 | 0.006 | 0.270 | 593 |
+| `parallel` | Parallel finishing of a roof | 3321 | 334.8 / 316.9 | 3344 | 0.0 / 146.1 | 0.0 / 99.6 | 0.085 | 0.003 | 0.110 | 587 |
+| `spiral` | Spiral finishing of a roof | 2572 | 231.2 / 230.8 | 2595 | 0.0 / 149.9 | 0.0 / 79.0 | 0.070 | 0.010 | 0.091 | 590 |
+| `radial` | Radial finishing of a roof | 765 | 118.0 / 117.0 | 788 | 1.1 / 162.7 | 0.0 / 67.3 | 0.040 | 0.010 | 0.028 | 585 |
+| `project` | Project curves onto a roof | 186 | 18.2 / 18.1 | 209 | 5.0 / 170.8 | 0.0 / 30.9 | 0.020 | 0.010 | 0.008 | 584 |
+| `morph` | Morph between two edges of a roof | 491 | 163.5 / 161.8 | 514 | 192.9 / 415.7 | 0.0 / 52.8 | 0.066 | 0.004 | 0.018 | 581 |
+| `scallop` | Scallop finishing of a roof | 3502 | 247.4 / 228.1 | 3525 | 0.0 / 149.9 | 0.0 / 79.1 | 0.134 | 0.024 | 0.124 | 590 |
+| `geodesic` | Geodesic finishing of a roof, rings from a point | 5338 | 131.2 / 128.1 | 5361 | 0.0 / 148.6 | 0.0 / 65.6 | 1.047 | 0.914 | 0.187 | 597 |
+| `geodesic-boundary` | Geodesic finishing of a roof, inward from its boundary | 804 | 90.5 / 87.3 | 827 | 0.0 / 150.2 | 0.0 / 81.9 | 0.182 | 0.127 | 0.029 | 586 |
+| `pencil` | Pencil the inside corner of a stepped part | 69 | 9.7 / 9.6 | 92 | 34.2 / 55.7 | 0.0 / 4.7 | 0.287 | 0.255 | 0.005 | 591 |
+| `waterline` | Waterline finishing of a tapered island | 252 | 78.5 / 78.4 | 275 | 33.2 / 250.0 | 0.0 / 95.1 | 0.254 | 0.248 | 0.011 | 584 |
+| `steep-and-shallow` | Steep-and-shallow finishing of a roof | 3371 | 506.9 / 495.3 | 3402 | 0.0 / 149.8 | 0.0 / 152.0 | 1.096 | 1.018 | 0.118 | 589 |
+| `facing-large` | Face a 300 x 200 block 2 mm (production size) | 140 | 2153.3 / 2153.3 | 163 | – | – | 0.137 | 0.025 | 0.006 | 96 |
+| `roughing-adaptive-large` | 3D adaptive roughing of a 420 x 300 mm plate with bosses (production size) | 4168 | 4876.0 / 4873.7 | 4325 | 87492.3 / 138763.0 | 0.0 / 17399.6 | 5.585 | 0.944 | 24.624 | 130 |
+| `pocket-dense` | Pocket around a round island, 0.4 mm stepover, 0.25 mm stepdown | 10304 | 12328.7 / 12328.4 | 10327 | 3.8 / 536.3 | 0.0 / 489.6 | 0.469 | 0.005 | 0.377 | 69 |
+| `parallel-dense` | Parallel finishing of a roof, 0.1 mm stepover | 14023 | 1618.0 / 1555.8 | 14046 | 0.0 / 143.9 | 0.0 / 101.0 | 0.392 | 0.003 | 0.475 | 612 |
+| `spiral-dense` | Spiral finishing of a roof, 0.15 mm stepover | 12872 | 1154.3 / 1152.3 | 12895 | 0.0 / 144.2 | 0.0 / 86.6 | 0.277 | 0.011 | 0.450 | 611 |
+| `scallop-dense` | Scallop finishing of a roof, 0.15 mm stepover | 35081 | 1930.1 / 1807.1 | 35104 | 0.0 / 143.6 | 0.0 / 81.0 | 2.019 | 0.563 | 1.215 | 647 |
+| `waterline-dense` | Waterline finishing of a tapered island, 0.1 mm stepdown | 1968 | 347.3 / 346.7 | 1991 | 33.2 / 244.7 | 0.0 / 102.5 | 1.550 | 1.519 | 0.069 | 588 |
+| `plasma` | Plasma-cut a plate with holes and a nested washer | 66 | 26.5 / 25.5 | 270 | – | – | 0.028 | 0.015 | 0.050 | 67 |
+| `plasma-common-line` | Plasma-cut a row of four flush rectangles with common lines | 34 | 18.3 / 18.0 | 73 | – | – | 0.023 | 0.014 | 0.005 | 67 |
+| `plasma-edge-starts` | Two squares with a sheet-edge start and an ordinary pierce, posted for WinCNC | 26 | 8.3 / 7.6 | 46 | – | – | 0.023 | 0.016 | 0.007 | 67 |
+| `lathe-shaft` | Face, rough and finish a stepped shaft | 46 | 111.6 / 111.6 | 71 | 0.9 / 194.2 | 0.0 / 0.0 | 0.031 | 0.008 | 0.005 | 53 |
+| `lathe-groove` | Rough, groove and part off a shaft | 63 | 134.4 / 134.4 | 94 | 857.3 / 1386.6 | 0.0 / 0.0 | 0.026 | 0.007 | 0.005 | 53 |
+| `lathe-thread` | Turn and single-point thread M30 x 2 | 77 | 124.5 / 124.5 | 109 | 0.9 / 194.2 | 0.0 / 0.0 | 0.034 | 0.007 | 0.007 | 53 |
+| `lathe-bore` | Drill on the axis, rough and finish bore | 29 | 63.8 / 63.8 | 61 | 9596.7 / 10035.8 | 0.0 / 0.0 | 0.019 | 0.007 | 0.003 | 53 |
+| `lathe-face-groove` | Face and cut a face groove | 25 | 56.8 / 56.8 | 56 | 3122.0 / 3254.7 | 0.0 / 0.0 | 0.015 | 0.008 | 0.004 | 53 |
+| `lathe-second-chucking` | Second chucking of a stepped shaft: turned around, held on its finished diameter, on the stock the first left | 33 | 58.2 / 58.2 | 58 | 2.1 / 361.3 | 0.0 / 0.0 | 0.019 | 0.007 | 0.004 | 53 |
+| `lathe-bar-over-size` | First chucking from a bar well over the largest diameter: the finish feeds out up the wall roughing left | 50 | 122.7 / 122.7 | 75 | 21832.2 / 22373.6 | 0.0 / 0.0 | 0.033 | 0.010 | 0.005 | 53 |
