@@ -1578,6 +1578,14 @@ cone from the tool's tip (radially), so the flank cuts, not the point. `lead_in_
 leads. A tool that does not cut at its center needs its entry proven cleared
 in the stock first.
 
+The tip must be within the flutes' reach of the stock top. In a run, planned
+against the stock the earlier operations left, a chamfer on an edge of a lower
+floor already cleared (deeper below the original stock top than the flutes
+reach, though the cutter meets only the stock at that floor) is instead checked
+move by move, as `Parallel` and `Waterline` are (#161): the parts above the
+flutes (neck, shank, holder) must stay above the committed stock within their
+reach, or the move is refused naming the part, the stock's top and the tip.
+
 ## Deburr: `Deburr`
 
 Required: `surface` (the finished part as a `SurfaceMesh`), `levels`, the
