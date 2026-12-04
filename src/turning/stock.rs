@@ -377,18 +377,16 @@ impl TurnStock {
             v[1] += area(c.outer.upper_mm, c.inner.lower_mm);
         }
         // Less the removed rings within each bound's material band (the
-        // stored rings are disjoint). Not the rings an outside nose cleared
-        // within a bin (`line_rings`, open to the stock's outer radius): they
-        // say where in the bin the surface is for the move checks, and the
-        // volume stays the bins', as the stock carried to the next setup
-        // (which keeps no rings) reports it. Leaving removal out of a bound
-        // only widens it.
+        // stored rings are disjoint), and for the upper bound only below the
+        // bin's outer lower bound, where material certainly stands: a face
+        // groove inside the material is taken off as it was, and the rings
+        // an outside nose cleared within a bin (`line_rings`, every piece of
+        // them at or above that bound) are not. They say where in the bin
+        // the surface is for the move checks; the volume stays the bins',
+        // as the stock carried to the next setup (which keeps no rings)
+        // reports it. Leaving removal out of a bound only widens it.
         for (k, bound) in v.iter_mut().enumerate() {
-            for ring in self
-                .rings
-                .iter()
-                .filter(|r| r[3] < self.spec.outer_radius_mm)
-            {
+            for ring in &self.rings {
                 for (i, c) in self.cells.iter().enumerate() {
                     let [z0, z1] = self.bin(i);
                     let h = z1.min(ring[1]) - z0.max(ring[0]);
@@ -398,7 +396,7 @@ impl TurnStock {
                     let (lo, hi) = if k == 0 {
                         (c.inner.upper_mm, c.outer.lower_mm)
                     } else {
-                        (c.inner.lower_mm, c.outer.upper_mm)
+                        (c.inner.lower_mm, c.outer.lower_mm)
                     };
                     let (a, b) = (ring[2].max(lo), ring[3].min(hi));
                     if b > a {
