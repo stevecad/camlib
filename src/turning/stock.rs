@@ -84,9 +84,11 @@ pub struct TurnStock {
     spec: TurnStockSpec,
     cells: Vec<TurnCell>,
     generation: u64,
-    /// Rings certainly removed inside the material (face grooves): [z0, z1,
-    /// r0, r1]. The per-z radius bounds cannot hold a ring, so they keep
-    /// counting it as possible material; the volume excludes it.
+    /// Rings certainly removed: [z0, z1, r0, r1]. Inside the material
+    /// (face grooves): the per-z radius bounds cannot hold a ring, so they
+    /// keep counting it as possible material; the volume excludes it. Open
+    /// to the outer radius (`is_surface`, #509): where within a bin an
+    /// outside nose cleared the surface, for the move checks only.
     rings: Vec<[f64; 4]>,
 }
 
@@ -377,16 +379,13 @@ impl TurnStock {
             v[1] += area(c.outer.upper_mm, c.inner.lower_mm);
         }
         // Less the removed rings within each bound's material band (the
-        // stored rings are disjoint), and for the upper bound only below the
-        // bin's outer lower bound, where material certainly stands: a face
-        // groove inside the material is taken off as it was, and the rings
-        // an outside nose cleared within a bin (`line_rings`, every piece of
-        // them at or above that bound) are not. They say where in the bin
-        // the surface is for the move checks; the volume stays the bins',
-        // as the stock carried to the next setup (which keeps no rings)
-        // reports it. Leaving removal out of a bound only widens it.
+        // stored rings inside the material are disjoint). Not the rings an
+        // outside nose cleared within a bin (`is_surface`): they say where
+        // in the bin the surface is for the move checks; the volume stays
+        // the bins', as the stock carried to the next setup (which keeps no
+        // rings) reports it. Leaving removal out of a bound only widens it.
         for (k, bound) in v.iter_mut().enumerate() {
-            for ring in &self.rings {
+            for ring in self.rings.iter().filter(|r| !self.is_surface(r)) {
                 for (i, c) in self.cells.iter().enumerate() {
                     let [z0, z1] = self.bin(i);
                     let h = z1.min(ring[1]) - z0.max(ring[0]);
@@ -396,7 +395,7 @@ impl TurnStock {
                     let (lo, hi) = if k == 0 {
                         (c.inner.upper_mm, c.outer.lower_mm)
                     } else {
-                        (c.inner.lower_mm, c.outer.lower_mm)
+                        (c.inner.lower_mm, c.outer.upper_mm)
                     };
                     let (a, b) = (ring[2].max(lo), ring[3].min(hi));
                     if b > a {
@@ -513,8 +512,14 @@ impl TurnStock {
         changes
     }
 
-    /// Record a ring certainly removed inside the material (a face groove):
-    /// z0..z1, r0..r1. Overlapping rings are merged into disjoint ones.
+    /// Record a ring certainly removed: z0..z1, r0..r1. A ring inside the
+    /// material (a face groove) is kept disjoint from the other such rings:
+    /// only its parts they do not cover are added. A ring open to the
+    /// stock's outer radius (`is_surface`: what an outside nose cleared
+    /// within a bin, `line_rings`) is added whole, unless one already holds
+    /// it; it takes part in the stock's outline for the move checks
+    /// (`outer_top`) only, never in its volume or in what a face groove is
+    /// credited with, so those are what they were without it.
     pub fn remove_ring(&mut self, z: [f64; 2], r: [f64; 2]) {
         // Within the stock's extent.
         let z = [z[0].max(self.spec.z_min_mm), z[1].min(self.spec.z_max_mm)];
@@ -522,9 +527,21 @@ impl TurnStock {
         if !(z[1] > z[0] && r[1] > r[0]) {
             return;
         }
-        // Keep the stored rings disjoint: add only the parts not covered.
-        let mut pieces = vec![[z[0], z[1], r[0], r[1]]];
-        for ring in &self.rings {
+        let ring = [z[0], z[1], r[0], r[1]];
+        if self.is_surface(&ring) {
+            let held = self.rings.iter().any(|h| {
+                self.is_surface(h) && h[0] <= ring[0] && h[1] >= ring[1] && h[2] <= ring[2]
+            });
+            if !held {
+                self.rings.push(ring);
+                self.generation += 1;
+            }
+            return;
+        }
+        // Keep the stored rings inside the material disjoint: add only the
+        // parts not covered.
+        let mut pieces = vec![ring];
+        for ring in self.rings.iter().filter(|h| !self.is_surface(h)) {
             let mut next = vec![];
             for p in pieces {
                 let (iz0, iz1) = (p[0].max(ring[0]), p[1].min(ring[1]));
@@ -552,6 +569,12 @@ impl TurnStock {
     }
     pub fn rings(&self) -> &[[f64; 4]] {
         &self.rings
+    }
+
+    /// A removed ring open to the stock's outer radius (#509): one an
+    /// outside nose cleared within a bin, not a groove inside the material.
+    pub fn is_surface(&self, ring: &[f64; 4]) -> bool {
+        ring[3] >= self.spec.outer_radius_mm
     }
 
     /// The rings an outside nose moving along a straight `curve` certainly

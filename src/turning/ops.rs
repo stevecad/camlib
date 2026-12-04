@@ -6178,9 +6178,12 @@ pub fn material_report(job: &TurningJob, stock: &TurnStock) -> Result<serde_json
     for (k, g) in job.face_grooves.iter().enumerate() {
         let rect = [g.bottom_z_mm, z_hi, g.inner_radius_mm, g.outer_radius_mm];
         let area = (rect[1] - rect[0]) * (rect[3] - rect[2]);
+        // The rings inside the material (disjoint); not the outside's
+        // (`is_surface`, #509), which may overlap them.
         let covered: f64 = stock
             .rings()
             .iter()
+            .filter(|r| !stock.is_surface(r))
             .map(|r| {
                 let dz = r[1].min(rect[1]) - r[0].max(rect[0]);
                 let dr = r[3].min(rect[3]) - r[2].max(rect[2]);
