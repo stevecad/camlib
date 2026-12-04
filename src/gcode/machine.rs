@@ -166,7 +166,7 @@ pub struct Machine {
     pub mist: bool,
     pub revision: String,
     pub tool_change_position_mode: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub tool_xy_offsets_mm: std::collections::BTreeMap<String, [f64; 2]>,
     #[serde(deserialize_with = "present")]
     pub tool_change_home_z_mm: Option<f64>,
