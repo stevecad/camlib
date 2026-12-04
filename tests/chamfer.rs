@@ -497,12 +497,14 @@ fn a_chamfer_on_a_lower_cleared_floor_is_held_to_the_stock_its_shank_meets() {
     // #515 it was refused on the move for the shank, of the same radius.)
     let error = prepare(&lower_annulus(true)).err().unwrap();
     assert!(error.contains("chamfer mill's cone") && error.contains("Z20.000"), "{error}");
-    // A ring the flutes do not reach (radius 12 to 12.6, more than 3 mm
+    // A ring the flutes provably do not reach (radius 12.3 to 12.9, more than 3 mm
     // from the axis) but an 8 mm shank (as wide as the holder) does:
     // refused on the move, naming the shank and the stock's top.
     let mut tool = tool.clone();
     tool.cutter.shank_diameter_mm = 8.;
-    let ring = || lower_annulus_ring(Some((12., 12.6)));
+    // At radius 12 the mixed-height cells still overlap the flutes.
+    let mixed = lower_annulus_ring(Some((12., 12.6)));
+    let ring = || lower_annulus_ring(Some((12.3, 12.9)));
     let prepare = |stock: &Stock| {
         OperationPlan::prepare_with_stock(
             Operation::Chamfer(op.clone()),
@@ -513,6 +515,7 @@ fn a_chamfer_on_a_lower_cleared_floor_is_held_to_the_stock_its_shank_meets() {
             &cancel,
         )
     };
+    assert!(prepare(&mixed).err().unwrap().contains("cannot prove"));
     let mut plan = prepare(&ring()).unwrap();
     let mut stock = ring();
     let error = loop {
@@ -628,12 +631,18 @@ fn named_depth(error: &str) -> f64 {
     head.rsplit(' ').next().unwrap().parse().unwrap()
 }
 
-/// Independently of the planner: the least XY distance from the cutter's
-/// axis to the box `(x0, y0, x1, y1)` over every fed move, sampled every
-/// 1/2048 of each move (a sampling error far below the margins asserted).
+/// Lower bound on continuous clearance. Distance to a box changes by at most
+/// the distance travelled along the curve to the nearest sample.
 fn nearest_to_box(moves: &[Motion], b: (f64, f64, f64, f64)) -> f64 {
     let mut least = f64::INFINITY;
     for m in moves.iter().filter(|m| !m.kind.is_rapid()) {
+        let xy_length = match m.curve {
+            Curve::Line { start, end } => (end[0] - start[0]).hypot(end[1] - start[1]),
+            Curve::Arc { start, center, sweep_rad, .. } | Curve::Helix { start, center, sweep_rad, .. } =>
+                (start[0] - center[0]).hypot(start[1] - center[1]) * sweep_rad.abs(),
+        };
+        // Include the geometry tolerance for the authored arc endpoint.
+        let margin = xy_length / 4096. + 2. * operation().tolerance_mm;
         for k in 0..=2048 {
             let f = k as f64 / 2048.;
             let p = match m.curve {
@@ -660,7 +669,7 @@ fn nearest_to_box(moves: &[Motion], b: (f64, f64, f64, f64)) -> f64 {
             };
             let dx = (b.0 - p[0]).max(p[0] - b.2).max(0.);
             let dy = (b.1 - p[1]).max(p[1] - b.3).max(0.);
-            least = least.min(dx.hypot(dy));
+            least = least.min(dx.hypot(dy) - margin);
         }
     }
     least
@@ -719,4 +728,39 @@ fn a_chamfer_round_an_outline_beside_a_boss_is_refused_saying_where_and_how_deep
     let stock = stepped(100., 60., 17., &[]);
     let error = plan_on(&op, &stock).err().unwrap();
     assert!(error.contains("stands to Z17.000, above top_z_mm 16"), "{error}");
+}
+
+#[test]
+fn standing_stock_at_the_edge_of_a_cell_prevents_the_cut() {
+    // The outer loop axis is at X-0.755 with a 3 mm radius. A cell from
+    // X2 to 2.5 therefore intersects the cutter, although its centre does not.
+    let op = chamfer_at_16((0., 0., 100., 60.), None);
+    let stock = stepped(100., 60., 16., &[(2., 20., 2.5, 40., 20.)]);
+    let err = plan_on(&op, &stock).err().expect("the near side of the wall meets the cone");
+    assert!(err.contains("chamfer") && err.contains("Z20.000"), "{err}");
+    // An upper bound alone is sufficient to withhold the path, but does
+    // not prove a gouge or a particular cutting depth.
+    let mut snapshot = stock.snapshot();
+    for cell in &mut snapshot.cells {
+        cell.lower_mm = 16.;
+    }
+    let unknown = Stock::from_snapshot(snapshot).unwrap();
+    let err = plan_on(&op, &unknown).err().expect("clearance is uncertain");
+    assert!(err.contains("cannot prove") && err.contains("Z20.000"), "{err}");
+    let clear = stepped(100., 60., 16., &[(2.5, 20., 3., 40., 20.)]);
+    assert!(!plan_on(&op, &clear).unwrap().is_empty());
+}
+
+#[test]
+fn a_restored_chamfer_stock_cannot_reuse_another_walls_clearance() {
+    let op = chamfer_at_16((0., 0., 100., 60.), None);
+    let clear = stepped(100., 60., 16., &[]);
+    let blocked = stepped(100., 60., 16., &[(1., 20., 21., 40., 20.)]);
+    let mut plan = ChamferPlan::prepare_with_stock(op, &fixture().tools[1], &clear, [0., 0., 22.], 1, &|| false).unwrap();
+    assert_eq!(blocked.generation(), clear.generation());
+    let err = plan.next_motion_with_stock(&blocked, &|| false).unwrap_err();
+    assert!(err.contains("cone would cut"), "{err}");
+    let restored = Stock::from_snapshot(clear.snapshot()).unwrap();
+    let first = plan.next_motion_with_stock(&restored, &|| false).unwrap().unwrap();
+    assert_eq!(first.id, 1);
 }

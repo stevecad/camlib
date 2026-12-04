@@ -84,6 +84,7 @@ pub struct ChamferPlan {
     /// (`prepare_with_stock`): each feed move's depth is checked against
     /// the committed stock instead (`reach::MoveDepth`).
     move_depth: Option<crate::reach::MoveDepth>,
+    admitted_stock: Option<(u64, ToolAssembly, Vec3)>,
 }
 fn region(source: &PlanarRegion, components: Vec<Component>) -> PlanarRegion {
     PlanarRegion {
@@ -184,13 +185,13 @@ fn scene(
 /// and runs into whatever stands there.
 #[derive(Debug)]
 struct Standing {
-    /// The point of the stock where it is cut deepest (a cell's centre).
+    /// Centre of the tested cell or sub-cell.
     at: [f64; 2],
-    /// The height the stock certainly stands to there (the cell's lower bound).
+    /// Lower stock bound for a witness, upper stock bound for possible contact.
     stands_mm: f64,
-    /// The lowest the cone reaches at that point.
+    /// Bound on the cone height at the corresponding axis distance.
     cone_mm: f64,
-    /// How far the cutter's axis passes from that point.
+    /// Distance bound to the swept axis.
     axis_mm: f64,
 }
 impl Standing {
@@ -205,18 +206,19 @@ impl Standing {
             self.at[1],
             self.stands_mm,
             self.axis_mm,
-            self.cone_mm.max(top)
+            self.cone_mm
         )
     }
 }
 
-/// The deepest place where the cutter, swept along `motion` (a horizontal
-/// line or XY arc at its tip height), certainly removes stock above `top`:
-/// a stock cell whose lower bound (material over the whole cell) is above
-/// both `top` and the cutter's lowest point at the cell's centre. Only
-/// certain cuts are named, so the planner refuses no chamfer the stock does
-/// not show to be in the way; a contact within one cell of the cone's reach
-/// is left to the run's stock and material checks, as before.
+/// Confirmed interference takes precedence over a cell where only the upper
+/// stock bound may meet the cone. Both prevent the operation from starting.
+#[derive(Default)]
+struct StandingCheck {
+    confirmed: Option<Standing>,
+    uncertain: Option<Standing>,
+}
+
 fn standing_above(
     stock: &Stock,
     cutter: &crate::tool::PreparedCutter,
@@ -224,7 +226,10 @@ fn standing_above(
     top: f64,
     tolerance: f64,
     cancel: &impl CancelSignal,
-) -> Result<Option<Standing>, String> {
+) -> Result<StandingCheck, String> {
+    if stock.spec().max_mm[2] <= top + tolerance {
+        return Ok(StandingCheck::default());
+    }
     let (start, end) = (motion.curve.start(), motion.curve.end());
     if start[2] != end[2] {
         return Err("chamfer standing-material query needs a move at one height".into());
@@ -237,50 +242,81 @@ fn standing_above(
     // the path's own error: adding it makes the distance (and so the cone's
     // height there) no smaller than the cutter's.
     let guard = verification::path_error(motion, tolerance) + 512. * f64::EPSILON * (1. + radius);
+    let axis = verification::AxisSpan::new(motion, &path, [0., 1.])
+        .ok_or("cannot certify the chamfer cone along this curve")?;
     let spec = stock.spec();
     let [nx, ny] = stock.dimensions();
     let [wx, wy] = stock.cell_widths_mm();
     let range = |lo: f64, hi: f64, min: f64, w: f64, n: usize| {
-        let a = ((lo - radius - min) / w).floor().max(0.) as usize;
-        let b = (((hi + radius - min) / w).ceil().max(0.) as usize).min(n);
+        let a = ((lo - radius - guard - min) / w).floor().max(0.) as usize;
+        let b = (((hi + radius + guard - min) / w).ceil().max(0.) as usize).min(n);
         a..b
     };
     let cells = stock.cells();
-    let mut worst: Option<Standing> = None;
+    let mut check = StandingCheck::default();
+    // Distance to the swept axis is 1-Lipschitz. Subtracting a box's
+    // half-diagonal from its centre distance bounds every point of the box.
+    // Its distance to the path's bounding box gives a second lower bound.
+    let nearest = |xy: [f64; 2], half: [f64; 2], distance: f64| {
+        let gap = |k: usize| {
+            (bounds.min[k] - xy[k] - half[k])
+                .max(xy[k] - half[k] - bounds.max[k])
+                .max(0.)
+        };
+        (distance - metallic::hypot(half[0], half[1])).max(metallic::hypot(gap(0), gap(1))) - guard
+    };
+    let contact = |at, distance: f64, height| {
+        let cone = tip + cutter.tip_height_at_radius(distance.max(0.))?;
+        let sample = Standing {
+            at,
+            stands_mm: height,
+            cone_mm: cone,
+            axis_mm: distance.max(0.),
+        };
+        (sample.depth(top) > tolerance).then_some(sample)
+    };
+    let remember = |slot: &mut Option<Standing>, hit: Standing| {
+        if slot
+            .as_ref()
+            .is_none_or(|old| hit.depth(top) > old.depth(top))
+        {
+            *slot = Some(hit);
+        }
+    };
     for y in range(bounds.min[1], bounds.max[1], spec.min_mm[1], wy, ny) {
         crate::stock::cancelled(cancel)?;
         for x in range(bounds.min[0], bounds.max[0], spec.min_mm[0], wx, nx) {
             let k = y * nx + x;
-            let stands = cells[k].lower_mm;
-            if stands <= top + 16. * tolerance {
+            let cell = cells[k];
+            if cell.upper_mm <= top + tolerance {
                 continue;
             }
             let at = stock.cell_center(k).unwrap();
-            let Some(axis) =
-                verification::circle_axis_distance(motion, &path, [0., 1.], at).map(|d| d + guard)
-            else {
+            let d = axis.distance(at);
+            if let Some(hit) = contact(at, d + guard, cell.lower_mm) {
+                remember(&mut check.confirmed, hit);
                 continue;
-            };
-            let Some(height) = cutter.tip_height_at_radius(axis) else {
-                // Beyond the cutter's radius: the flutes do not reach it.
+            }
+            if contact(at, nearest(at, [wx / 2., wy / 2.], d), cell.upper_mm).is_none() {
                 continue;
-            };
-            let found = Standing {
-                at,
-                stands_mm: stands,
-                cone_mm: tip + height,
-                axis_mm: axis,
-            };
-            if found.depth(top) > 16. * tolerance
-                && worst
-                    .as_ref()
-                    .is_none_or(|w| found.depth(top) > w.depth(top))
-            {
-                worst = Some(found);
+            }
+            // Refine only a candidate cell. Its sixteen closed sub-boxes
+            // cover the whole cell with the same lower/upper height bounds.
+            let half = [wx / 8., wy / 8.];
+            for j in [-3., -1., 1., 3.] {
+                for i in [-3., -1., 1., 3.] {
+                    let p = [at[0] + i * half[0], at[1] + j * half[1]];
+                    let d = axis.distance(p);
+                    if let Some(hit) = contact(p, d + guard, cell.lower_mm) {
+                        remember(&mut check.confirmed, hit);
+                    } else if let Some(hit) = contact(p, nearest(p, half, d), cell.upper_mm) {
+                        remember(&mut check.uncertain, hit);
+                    }
+                }
             }
         }
     }
-    Ok(worst)
+    Ok(check)
 }
 
 impl ChamferPlan {
@@ -568,6 +604,7 @@ impl ChamferPlan {
                 ..Default::default()
             },
         )?;
+        let mut uncertain = None;
         for (index, ring) in prepared.loops.iter().enumerate() {
             let own = &source.definition().components[ring.component];
             let reference = if let Some(h) = ring.hole {
@@ -638,19 +675,34 @@ impl ChamferPlan {
                         report.status
                     ));
                 }
-                if let Some(stock) = stock
-                    && let Some(found) = standing_above(
+                if let Some(stock) = stock {
+                    let check = standing_above(
                         stock,
                         actual.cutter(),
                         &motion,
                         op.top_z_mm,
                         op.tolerance_mm,
                         cancel,
-                    )?
-                {
-                    return Err(found.refusal(&op.id, index, op.top_z_mm));
+                    )?;
+                    if let Some(hit) = check.confirmed {
+                        return Err(hit.refusal(&op.id, index, op.top_z_mm));
+                    }
+                    if let Some(hit) = check.uncertain {
+                        uncertain.get_or_insert((index, hit));
+                    }
                 }
             }
+        }
+        if let Some((index, hit)) = uncertain {
+            return Err(format!(
+                "chamfer {}, loop {index}: cannot prove the cone clears standing material near X{:.3} Y{:.3}; the stock may reach Z{:.3} and the cone could cut up to {:.3} mm above top_z_mm {}. Clear the wall or boss, use a smaller cone, or provide finer stock bounds",
+                op.id,
+                hit.at[0],
+                hit.at[1],
+                hit.stands_mm,
+                hit.depth(op.top_z_mm),
+                op.top_z_mm
+            ));
         }
         let report = ChamferReport {
             strategy: "chamfer",
@@ -732,6 +784,7 @@ impl ChamferPlan {
             entries_checked: false,
             report,
             move_depth: None,
+            admitted_stock: stock.map(|s| (s.identity(), assembly.clone(), initial)),
         })
     }
     pub fn report(&self) -> &ChamferReport {
@@ -768,6 +821,20 @@ impl ChamferPlan {
         cancel: &impl CancelSignal,
     ) -> Result<Option<Motion>, String> {
         self.motion.check_stock(stock, cancel)?;
+        if let Some((identity, assembly, initial)) = &mut self.admitted_stock {
+            // The whole-loop clearance proof survives native removals. A
+            // replacement stock, even at the same generation, needs its own proof.
+            if stock.identity() != *identity
+                && !stock
+                    .last_sweep_receipt()
+                    .is_some_and(|r| r.base_identity == *identity)
+            {
+                Self::prepare_with_stock(self.op.clone(), assembly, stock, *initial, 1, cancel)?;
+                self.entries_checked = false;
+            }
+            *identity = stock.identity();
+            stock.request_sweep_receipts();
+        }
         if !self.entries_checked {
             if self.report.entry_requires_cleared_tip {
                 for &entry in &self.entries {
