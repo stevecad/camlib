@@ -177,6 +177,112 @@ fn scene(
         ..Default::default()
     })
 }
+/// Where a chamfer's cone would cut material standing above the chamfer's
+/// top (#515): a wall or boss beside the chamfered edge, or stock not yet
+/// cleared down to `top_z_mm`. A chamfer cuts the bevel below its top only;
+/// the cone's flank above the edge widens with height (`tip_height_at_radius`)
+/// and runs into whatever stands there.
+#[derive(Debug)]
+struct Standing {
+    /// The point of the stock where it is cut deepest (a cell's centre).
+    at: [f64; 2],
+    /// The height the stock certainly stands to there (the cell's lower bound).
+    stands_mm: f64,
+    /// The lowest the cone reaches at that point.
+    cone_mm: f64,
+    /// How far the cutter's axis passes from that point.
+    axis_mm: f64,
+}
+impl Standing {
+    fn depth(&self, top: f64) -> f64 {
+        self.stands_mm - self.cone_mm.max(top)
+    }
+    fn refusal(&self, id: &str, index: usize, top: f64) -> String {
+        format!(
+            "chamfer {id}, loop {index}: the chamfer mill's cone would cut {:.3} mm into material standing above the chamfer's top at X{:.3} Y{:.3}: the stock there stands to Z{:.3}, above top_z_mm {top}, and the cone, its axis {:.3} mm from that point, reaches down to Z{:.3} there. A chamfer cuts only below its top: first clear what stands beside the edge down to top_z_mm (a pocket or facing), or chamfer with a smaller chamfer mill whose cone stays clear of it",
+            self.depth(top),
+            self.at[0],
+            self.at[1],
+            self.stands_mm,
+            self.axis_mm,
+            self.cone_mm.max(top)
+        )
+    }
+}
+
+/// The deepest place where the cutter, swept along `motion` (a horizontal
+/// line or XY arc at its tip height), certainly removes stock above `top`:
+/// a stock cell whose lower bound (material over the whole cell) is above
+/// both `top` and the cutter's lowest point at the cell's centre. Only
+/// certain cuts are named, so the planner refuses no chamfer the stock does
+/// not show to be in the way; a contact within one cell of the cone's reach
+/// is left to the run's stock and material checks, as before.
+fn standing_above(
+    stock: &Stock,
+    cutter: &crate::tool::PreparedCutter,
+    motion: &Motion,
+    top: f64,
+    tolerance: f64,
+    cancel: &impl CancelSignal,
+) -> Result<Option<Standing>, String> {
+    let (start, end) = (motion.curve.start(), motion.curve.end());
+    if start[2] != end[2] {
+        return Err("chamfer standing-material query needs a move at one height".into());
+    }
+    let tip = start[2];
+    let radius = cutter.definition().diameter_mm / 2.;
+    let path = motion.curve.prepare(tolerance)?;
+    let bounds = path.bounds();
+    // The cutter is no nearer a point than the analytic axis distance less
+    // the path's own error: adding it makes the distance (and so the cone's
+    // height there) no smaller than the cutter's.
+    let guard = verification::path_error(motion, tolerance) + 512. * f64::EPSILON * (1. + radius);
+    let spec = stock.spec();
+    let [nx, ny] = stock.dimensions();
+    let [wx, wy] = stock.cell_widths_mm();
+    let range = |lo: f64, hi: f64, min: f64, w: f64, n: usize| {
+        let a = ((lo - radius - min) / w).floor().max(0.) as usize;
+        let b = (((hi + radius - min) / w).ceil().max(0.) as usize).min(n);
+        a..b
+    };
+    let cells = stock.cells();
+    let mut worst: Option<Standing> = None;
+    for y in range(bounds.min[1], bounds.max[1], spec.min_mm[1], wy, ny) {
+        crate::stock::cancelled(cancel)?;
+        for x in range(bounds.min[0], bounds.max[0], spec.min_mm[0], wx, nx) {
+            let k = y * nx + x;
+            let stands = cells[k].lower_mm;
+            if stands <= top + 16. * tolerance {
+                continue;
+            }
+            let at = stock.cell_center(k).unwrap();
+            let Some(axis) =
+                verification::circle_axis_distance(motion, &path, [0., 1.], at).map(|d| d + guard)
+            else {
+                continue;
+            };
+            let Some(height) = cutter.tip_height_at_radius(axis) else {
+                // Beyond the cutter's radius: the flutes do not reach it.
+                continue;
+            };
+            let found = Standing {
+                at,
+                stands_mm: stands,
+                cone_mm: tip + height,
+                axis_mm: axis,
+            };
+            if found.depth(top) > 16. * tolerance
+                && worst
+                    .as_ref()
+                    .is_none_or(|w| found.depth(top) > w.depth(top))
+            {
+                worst = Some(found);
+            }
+        }
+    }
+    Ok(worst)
+}
+
 impl ChamferPlan {
     pub fn prepare(
         op: ChamferOperation,
@@ -186,7 +292,7 @@ impl ChamferPlan {
         first_id: u64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
-        Self::prepare_depth(op, assembly, spec, initial, first_id, false, cancel)
+        Self::prepare_depth(op, assembly, spec, initial, first_id, None, cancel)
     }
     /// Plans against the stock the earlier operations left (#496). A chamfer
     /// on an edge of a lower floor, cleared already, puts the tip further
@@ -206,7 +312,8 @@ impl ChamferPlan {
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
         let spec = stock.spec();
-        let mut plan = Self::prepare_depth(op, assembly, spec, initial, first_id, true, cancel)?;
+        let mut plan =
+            Self::prepare_depth(op, assembly, spec, initial, first_id, Some(stock), cancel)?;
         let tip = plan.report.tool_tip_target_z_mm;
         if spec.max_mm[2] - tip > assembly.cutter.cutting_length_mm - 16. * plan.op.tolerance_mm {
             plan.move_depth = Some(crate::reach::MoveDepth::new(
@@ -217,17 +324,20 @@ impl ChamferPlan {
         }
         Ok(plan)
     }
-    /// `per_move_depth`: the depth below the stock top is checked on every
-    /// feed move against the committed stock (`move_depth`), not here.
+    /// With the committed `stock`: the depth below the stock top is checked
+    /// on every feed move against it (`move_depth`), not here, and the cone
+    /// is held off the material standing above the chamfer's top (#515,
+    /// `standing_above`).
     fn prepare_depth(
         op: ChamferOperation,
         assembly: &ToolAssembly,
         spec: &StockSpec,
         initial: Vec3,
         first_id: u64,
-        per_move_depth: bool,
+        stock: Option<&Stock>,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
+        let per_move_depth = stock.is_some();
         if cancel.is_cancelled() {
             return Err("chamfer planning cancelled".into());
         }
@@ -458,7 +568,7 @@ impl ChamferPlan {
                 ..Default::default()
             },
         )?;
-        for ring in &prepared.loops {
+        for (index, ring) in prepared.loops.iter().enumerate() {
             let own = &source.definition().components[ring.component];
             let reference = if let Some(h) = ring.hole {
                 region(
@@ -527,6 +637,18 @@ impl ChamferPlan {
                         "chamfer beveled-target admission {:?}; axis tube/neighbor part is not proven clear",
                         report.status
                     ));
+                }
+                if let Some(stock) = stock
+                    && let Some(found) = standing_above(
+                        stock,
+                        actual.cutter(),
+                        &motion,
+                        op.top_z_mm,
+                        op.tolerance_mm,
+                        cancel,
+                    )?
+                {
+                    return Err(found.refusal(&op.id, index, op.top_z_mm));
                 }
             }
         }

@@ -1594,6 +1594,20 @@ move by move, as `Parallel` and `Waterline` are (#161): the parts above the
 flutes (neck, shank, holder) must stay above the committed stock within their
 reach, or the move is refused naming the part, the stock's top and the tip.
 
+A chamfer cuts only below its top. Its cone widens above the edge, so a wall
+or boss standing beside the edge, or stock not yet cleared down to
+`top_z_mm`, is in the flank's way (#515). In a run, before any move, every
+planned cut (each loop at its final depth, and its leads) is checked against
+the stock the earlier operations left: where the cone certainly cuts stock
+standing above `top_z_mm` (a stock cell whose lower bound stands above both
+`top_z_mm` and the cone's lowest point at the cell's centre), the chamfer is
+refused, naming the loop, the point, how high the stock stands there, how low
+the cone reaches and how deep it would cut: clear what stands beside the edge
+down to `top_z_mm` first, or use a smaller chamfer mill. Only certain cuts are
+refused: a contact within one stock cell of the cone's reach is left to the
+run's stock and material checks, as before. Planned without the stock
+(`ChamferPlan.prepare`), nothing stands beside the edge to check.
+
 ## Deburr: `Deburr`
 
 Required: `surface` (the finished part as a `SurfaceMesh`), `levels`, the
