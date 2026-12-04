@@ -736,7 +736,7 @@ fn standing_stock_at_the_edge_of_a_cell_prevents_the_cut() {
     // X2 to 2.5 therefore intersects the cutter, although its centre does not.
     let op = chamfer_at_16((0., 0., 100., 60.), None);
     let stock = stepped(100., 60., 16., &[(2., 20., 2.5, 40., 20.)]);
-    let err = plan_on(&op, &stock).err().expect("the near side of the wall meets the cone");
+    let err = plan_on(&op, &stock).expect_err("the near side of the wall meets the cone");
     assert!(err.contains("chamfer") && err.contains("Z20.000"), "{err}");
     // An upper bound alone is sufficient to withhold the path, but does
     // not prove a gouge or a particular cutting depth.
@@ -745,7 +745,7 @@ fn standing_stock_at_the_edge_of_a_cell_prevents_the_cut() {
         cell.lower_mm = 16.;
     }
     let unknown = Stock::from_snapshot(snapshot).unwrap();
-    let err = plan_on(&op, &unknown).err().expect("clearance is uncertain");
+    let err = plan_on(&op, &unknown).expect_err("clearance is uncertain");
     assert!(err.contains("cannot prove") && err.contains("Z20.000"), "{err}");
     let clear = stepped(100., 60., 16., &[(2.5, 20., 3., 40., 20.)]);
     assert!(!plan_on(&op, &clear).unwrap().is_empty());
