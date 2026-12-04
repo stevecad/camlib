@@ -349,10 +349,22 @@ fn projection_covered(source: &[Vec<P2>], target: &[Vec<P2>], allowance: f64) ->
     }
     let mut budget = 2_000_000usize;
     for poly in source {
-        // A projection parallel to the sight line can be a segment or point.
-        let last = poly.len() - 1;
-        for i in 1..last.max(2) {
-            let mut pending = vec![([poly[0], poly[i.min(last)], poly[(i + 1).min(last)]], 0)];
+        // A convex polygon is the union of the triangles joining its centre
+        // to each edge. Narrow circular sectors then stay narrow rather than
+        // crossing every sector of a round model. A parallel projection may
+        // itself be just a point or a segment.
+        let centre =
+            std::array::from_fn(|k| poly.iter().map(|p| p[k]).sum::<f64>() / poly.len() as f64);
+        let mut triangles = Vec::new();
+        match poly.as_slice() {
+            [p] => triangles.push([*p, *p, *p]),
+            [p, q] => triangles.push([*p, *q, *q]),
+            [p, q, r] => triangles.push([*p, *q, *r]),
+            _ => triangles
+                .extend((0..poly.len()).map(|k| [centre, poly[k], poly[(k + 1) % poly.len()]])),
+        }
+        for triangle in triangles {
+            let mut pending = vec![(triangle, 0)];
             while let Some((cell, depth)) = pending.pop() {
                 let mut covered = [false; 3];
                 let mut common = false;
