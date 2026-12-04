@@ -4,7 +4,7 @@ Writes ``ThermalCut`` programs as QtPlasmaC expects them and reads its own
 output back for checking. Setup premises, declared here and in
 docs/qtplasmac-post.md:
 
-- The torch is QtPlasmaC tool 0 (``T0 M6``, ``G43 H0``); camlib's tool table
+- The torch is QtPlasmaC tool 0 (``T0 M6``); camlib's tool table
   entry for it is number 1, length register 1. Z belongs to QtPlasmaC, so
   the length offset does not move the cut.
 - QtPlasmaC owns Z: its loader removes Z motion, probes the plate and handles
@@ -151,7 +151,12 @@ class QtPlasmaCPost(GCodePost):
     def on_tool_change(self, event):
         self._selected = event.number - 1
         self.emit(f'T{self._selected} M6')
-        self.emit('G43 H0')
+        if self.machine.tool_xy_offsets_mm:
+            # LinuxCNC G43 H1 reads tool 1 explicitly. The torch is the
+            # zero-offset reference; G49 clears the prior scribe offset.
+            self.emit('G43 H1' if self._selected == 1 else 'G49')
+        else:
+            self.emit('G43 H0')
 
     def _select_material(self, number):
         """The material change, in the documented order, when the program
@@ -217,8 +222,17 @@ class QtPlasmaCDecoder(NativeGCodeDecoder):
 
     def read_line(self, line, context=None):
         text = line.strip()
-        if getattr(self, '_awaiting_offset', False) and text != 'G43 H0':
-            raise ValueError("apply the selected QtPlasmaC tool offset with G43 H0 before the next block")
+        if getattr(self, '_awaiting_offset', False):
+            if self.machine.tool_xy_offsets_mm:
+                expected = 'G49' if self._selected == 0 else 'G43 H1'
+            else:
+                expected = 'G43 H0'
+            if text != expected:
+                raise ValueError(f"the selected QtPlasmaC tool requires {expected} before the next block")
+            self._awaiting_offset = False
+            # The generic decoder completes M6 using camlib's register numbers.
+            # Here register 1 represents the torch's zero table offset.
+            return super().read_line(f'G43 H{self._selected + 1}', context)
         if text == 'M52 P1':
             return []
         m = self.machine
@@ -269,11 +283,8 @@ class QtPlasmaCDecoder(NativeGCodeDecoder):
             self._selected = int(text[1])
             self._awaiting_offset = True
             return [*super().read_line(f'T{self._selected + 1}', context), *super().read_line('M6', context)]
-        if text == 'G43 H0':
-            if not getattr(self, '_awaiting_offset', False):
-                raise ValueError("QtPlasmaC G43 H0 requires a selected tool")
-            self._awaiting_offset = False
-            return super().read_line(f'G43 H{self._selected + 1}', context)
+        if text.startswith('G43'):
+            raise ValueError("apply the QtPlasmaC offset only after selecting its tool")
         if text == 'M3 $0 S1':
             return super().read_line('M3 S1', context)
         if text == 'M5 $0':

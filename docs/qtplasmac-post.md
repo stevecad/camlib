@@ -34,7 +34,7 @@ program = job.post_nc("sheet", machine=machine, post=q.QtPlasmaCPost, decoder=q.
 | Item | Output | Premise |
 | --- | --- | --- |
 | Preamble | `G21 G90 G17 G94 G40 G49 G80 G92.1`, `G64 P<blend_mm>`, `M52 P1` | The documentation requires `M52 P1` (paused motion). `G64 P` is written explicitly (the loader would insert `G64 P0.1`); `blend_mm` must be at most half the machine tolerance |
-| Torch | `T0 M6`, `G43 H0` | QtPlasmaC tool 0 is the torch (T1 is the scribe); camlib's table entry is number 1, register 1 |
+| Torch | `T0 M6`, then `G43 H0` on a torch-only table or `G49` on a table with a scribe | QtPlasmaC tool 0 is the torch. Its camlib entry is number 1, register 1. |
 | Torch on / off | `M3 $0 S1` / `M5 $0` | |
 | Height control | `M62 P2` off, `M63 P2` on (synchronized with motion) | `ThermalCut(height_control=True)`: on over each loop, off over leads, small holes and the slowed stretches of a `CornerSlowdown` |
 | Z | One Z (the cut height) | QtPlasmaC removes Z motion and handles probing, pierce height, pierce delay and cut height from the material file: plan with `height_mode="fixed"`, `pierce_delay_s=0` |
@@ -96,8 +96,14 @@ the scribe and 1 for the torch. Give the marking operation
 `scribe_offset_mm=offset`, `height_mode="fixed"` and `power_percent=100`.
 The controller deploys and retracts the scribe. The planner checks the full
 mark width inside its part. The posted program selects the scribe with
-`T1 M6` and `G43 H0`, marks with `M3 $1 S1` and retracts with `M5 $1`.
-Returning to the torch selects `T0 M6` and reapplies `G43 H0`. The decoder
+`T1 M6` and `G43 H1`, marks with `M3 $1 S1` and retracts with `M5 $1`.
+Returning to the torch selects `T0 M6` and cancels the scribe offset with
+`G49` before any torch motion. The torch is the zero-offset reference. Naming
+the scribe register and cancelling it explicitly avoids depending on how the
+controller resolves register zero after unloading the scribe.
+[LinuxCNC G43 and G49](https://linuxcnc.org/docs/2.9/html/gcode/g-code.html#gcode:g43).
+
+The decoder
 checks the spindle selector and tool change against the plan.
 [LinuxCNC QtPlasmaC manual, Multiple Tools and Scribe](https://linuxcnc.org/docs/html/plasma/qtplasmac.html#_scribe).
 

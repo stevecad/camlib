@@ -122,6 +122,25 @@ DECLARED = dict(
 )
 
 
+def scribed_job_and_machine(offset):
+    q = example("qtplasmac_post")
+    torch = camlib.Torch("torch", kerf_width=1.5)
+    scribe = camlib.Torch("scribe", kerf_width=MARK_WIDTH)
+    stroke = replace(mark(scribe, scribe_offset_mm=offset), tool_number=2, length_register=2)
+    j = job((stroke, cut(torch)), torch)
+    change = camlib.ToolChangeInPlace(xy_offsets_mm={"torch": (0, 0), "scribe": offset})
+    setup = replace(j.setups[0], tools=(torch, scribe), tool_change=change)
+    j = replace(j, setups=(setup,))
+    m = q.define_machine(
+        "table",
+        setting(j, torch),
+        scribe=replace(setting(j, scribe), number=2, length_register=2),
+        scribe_offset_mm=offset,
+        **DECLARED,
+    )
+    return j, m
+
+
 def machine(j, dialect):
     tool = j.setups[0].tools[0]
     return Machine(
@@ -525,27 +544,17 @@ class ThermalMarkTest(unittest.TestCase):
 
     def test_qtplasmac_scribes_with_the_offset_tip_then_cuts_with_the_torch(self):
         q = example("qtplasmac_post")
-        torch = camlib.Torch("torch", kerf_width=1.5)
-        scribe = camlib.Torch("scribe", kerf_width=MARK_WIDTH)
         offset = (23.5, -8.25)
-        stroke = replace(mark(scribe, scribe_offset_mm=offset), tool_number=2, length_register=2)
-        j = job((stroke, cut(torch)), torch)
-        change = camlib.ToolChangeInPlace(xy_offsets_mm={"torch": (0, 0), "scribe": offset})
-        setup = replace(j.setups[0], tools=(torch, scribe), tool_change=change)
-        j = replace(j, setups=(setup,))
-        m = q.define_machine(
-            "table",
-            setting(j, torch),
-            scribe=replace(setting(j, scribe), number=2, length_register=2),
-            scribe_offset_mm=offset,
-            **DECLARED,
-        )
+        j, m = scribed_job_and_machine(offset)
+        setup = j.setups[0]
+        stroke = setup.operations[0]
+        _, scribe = setup.tools
         result = run(j)
         self.assertEqual(result["reports"]["numbers"]["scribe_offset_mm"], list(offset))
         self.assertEqual(result["removed"]["numbers"], 0)
         nc = post(j, m, post=q.QtPlasmaCPost, decoder=q.QtPlasmaCDecoder)
-        switches = [line for line in nc if line.startswith(("T", "G43"))]
-        self.assertEqual(switches, ["T1 M6", "G43 H0", "T0 M6", "G43 H0"])
+        switches = [(line, nc[i + 1]) for i, line in enumerate(nc) if line.startswith("T")]
+        self.assertEqual(switches, [("T1 M6", "G43 H1"), ("T0 M6", "G49")])
         self.assertEqual(nc.count("M3 $1 S1"), 3)
         self.assertLess(nc.index("M5 $1"), nc.index("T0 M6"))
         self.assertLess(nc.index("T0 M6"), nc.index("M3 $0 S1"))
@@ -574,7 +583,24 @@ class ThermalMarkTest(unittest.TestCase):
 
         with self.assertRaisesRegex(Exception, "selector"):
             post(j, m, post=WrongStop, decoder=q.QtPlasmaCDecoder)
-        with self.assertRaisesRegex(Exception, "G43 H0"):
+
+        class CancelBeforeMark(q.QtPlasmaCPost):
+            def on_beam_mark(self, event):
+                self.emit("G49")
+                super().on_beam_mark(event)
+
+        with self.assertRaisesRegex(Exception, "offset|length"):
+            post(j, m, post=CancelBeforeMark, decoder=q.QtPlasmaCDecoder)
+
+        class KeepScribeOffset(q.QtPlasmaCPost):
+            def on_tool_change(self, event):
+                super().on_tool_change(event)
+                if self._selected == 0:
+                    self._lines[-1] = "G43 H0"
+
+        with self.assertRaisesRegex(Exception, "G49"):
+            post(j, m, post=KeepScribeOffset, decoder=q.QtPlasmaCDecoder)
+        with self.assertRaisesRegex(Exception, "G43 H1"):
             post(j, m, post=MoveBeforeOffset, decoder=q.QtPlasmaCDecoder)
         with self.assertRaisesRegex(Exception, "offset"):
             run(replace(j, setups=(replace(setup, operations=(replace(stroke, scribe_offset_mm=(1, 2)),)),)))
