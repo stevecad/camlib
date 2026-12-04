@@ -1007,6 +1007,21 @@ depend on where a loop starts and which way it is cut, and a point does not.
   tool enters and leaves. Both refusals name the points.
 - `positions_mm` cannot be combined with `count` or `spacing_mm`.
 
+`protect=` (a planar region) declares material beside the contour that must
+stand but is not contoured (#521): a neighbouring pocket's walls, other
+islands, or the part's whole section at the floor. Without it the stock beside
+the band is the contour's to cut: contouring an island 4 mm from a pocket wall
+with a 6 mm cutter cuts 2 mm into the wall, because in the stock model that
+wall is uncut stock like the gap. `protect` is taken to stand over the stock's
+whole height, and every path and lead is held off it by the same continuous
+protected-part admission as `region`. A contour whose cutter would reach into
+it is refused before any move, naming the loop, the point and how deep (the
+cutter's radius less the exact distance from its path to the protected
+boundary), and the largest cutter diameter that fits every loop; a path the
+admission cannot prove clear is refused as such ("cannot prove"), as a
+`Chamfer` is beside standing stock (#515). `limits` (avoid areas) remain the
+way to lift over areas instead.
+
 `entry=RampEntry(angle_deg)` replaces the plunge at the start of each pass by
 one continuous ramp around each loop, from the stock top to the floor (see
 [Ramp entry](#ramp-entry-rampentry)), at no more than the angle and no more
@@ -2682,7 +2697,26 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
     lead-in's kerf and the pierce crater (half a kerf and
     `pierce_clearance_mm` round the pierce). A dogleg that runs back along the
     lead-in (60 degrees in, 120 out ends on the pierce point) is refused,
-    naming the loop and what to change (#486). An in-line lead-out is the
+    naming the loop and what to change (#486). Every lead-out shape is held
+    to the same rule (#524): a square `Lead.line` back along a square lead-in,
+    a `Lead.arc` half turn mirroring the lead-in's (ending on its pierce
+    point), or a lead-out shortened to fit a small hole whose end lies in the
+    pierce crater is refused, saying how much further it must end. The arc's
+    "kerf has left the loop's" point is where its centre line is a kerf from
+    the loop's tangent; a lead-out that never gets that far is held only to
+    the pierce crater, over its last kerf width. In a hole whose leads the
+    planner fitted to it (shortened to the hole, or pierced at its centre),
+    a lead-out that still cannot end on plate has its straight part
+    shortened (to 3/4, 1/2, 1/4 or 1/10: a part of the lead-out already
+    proven clear) until it does; where none does, the hole is cut without
+    one (Hypertherm FAQ "How can I cut better holes?": "Don't program a
+    lead-out; instead, use an overburn technique ... staying on the hole
+    radius"). Both are reported in `diagnostics`. With cutter compensation,
+    which goes off over the lead-out's straight part, a hole with no such
+    lead-out is refused. A lead-out as declared
+    (an outline, or a hole large enough for its leads) is refused, saying
+    what to change; in a hole, `lead_out=Lead(0, 0)` programs none. An
+    in-line lead-out is the
     in-line overrun along the cut. An in-line lead-in belongs at a corner (below): on a straight edge its pierce would lie on
     the kerf path, against the part, and is refused by the pierce clearance.
   - `Lead.arc(radius_mm, sweep_deg)`: a tangent arc of that sweep, more than 0
