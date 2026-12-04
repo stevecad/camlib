@@ -150,6 +150,39 @@ class CutterCompensationTest(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "lacks clearance from the part"), j.regenerate() as run:
             list(run)
 
+    def test_displaced_descent_clears_material_declared_to_stand(self):
+        def walls(edge_y):
+            wall = PlanarRegion(
+                "neighbour",
+                (Component(Boundary.polygon(((12.8, 3.7), (13.2, 3.7), (13.2, edge_y), (12.8, edge_y)))),),
+                1e-4,
+            )
+            return job(clearance_wear_mm=0.02, radial_allowance_mm=0.05, protect=wall)
+
+        with walls(3.8).regenerate() as run:
+            list(run)
+        with (
+            self.assertRaisesRegex(Exception, "descent or retract.*protected material"),
+            walls(3.937).regenerate() as run,
+        ):
+            list(run)
+
+    def test_displaced_cut_stays_clear_of_a_neighboring_wall_between_leads(self):
+        # Midway along the straight lower wall, at least 6 mm from either
+        # lead. The normal offset alone reaches the second wall position.
+        def cut(edge_y):
+            wall = PlanarRegion(
+                "neighbour",
+                (Component(Boundary.polygon(((19.8, 3.7), (20.2, 3.7), (20.2, edge_y), (19.8, edge_y)))),),
+                1e-4,
+            )
+            with job(clearance_wear_mm=0.02, radial_allowance_mm=0.05, protect=wall).regenerate() as run:
+                list(run)
+
+        cut(3.8)
+        with self.assertRaisesRegex(Exception, "protected material"):
+            cut(3.937)
+
     def test_fixture_beside_the_offset_plunge(self):
         from camlib.verification import Prism, Scene, StreamChecks
 

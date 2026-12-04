@@ -467,7 +467,11 @@ impl ContourPlan {
                         ..Default::default()
                     },
                 )?;
-                Some((scenes, prepared, edges))
+                Some((
+                    scenes.with_register_wear(op.clearance_wear_mm.unwrap_or(0.)),
+                    prepared,
+                    edges,
+                ))
             }
         };
         let mut nodes = 0;
@@ -519,14 +523,21 @@ impl ContourPlan {
                 // Certify the disk at each end independently of the path generator.
                 for (length, out) in [(op.lead_in_mm, false), (op.lead_out_mm, true)] {
                     let p = lead_point(ring, target, length, out);
-                    let q = source.query([p[0], p[1]])?;
-                    if !q.signed_clearance_mm.is_some_and(|d| {
-                        -d > cutter.diameter_mm / 2. + wear + q.uncertainty_mm + op.tolerance_mm
-                    }) {
-                        return Err(format!(
-                            "{}: the descent or retract at X{:.3} Y{:.3} lacks clearance from the part for the cutter and {wear} mm of wear; change the leads or contour start",
-                            op.id, p[0], p[1]
-                        ));
+                    let regions = std::iter::once(("the part", &source)).chain(
+                        protect
+                            .as_ref()
+                            .map(|(_, region, _)| ("the protected material (protect)", region)),
+                    );
+                    for (name, region) in regions {
+                        let q = region.query([p[0], p[1]])?;
+                        if !q.signed_clearance_mm.is_some_and(|d| {
+                            -d > cutter.diameter_mm / 2. + wear + q.uncertainty_mm + op.tolerance_mm
+                        }) {
+                            return Err(format!(
+                                "{}: the descent or retract at X{:.3} Y{:.3} lacks clearance from {name} for the cutter and {wear} mm of wear; change the leads or contour start",
+                                op.id, p[0], p[1]
+                            ));
+                        }
                     }
                 }
             }
@@ -559,6 +570,14 @@ impl ContourPlan {
                     "is not shown clear of the part"
                 };
                 if protected && which.is_none() {
+                    if let Some(wear) = op.clearance_wear_mm
+                        && check.status == verification::Status::Uncertain
+                    {
+                        return Err(format!(
+                            "contour {}, loop {index}: cannot establish clearance from the protected material (protect){at} with up to {wear} mm of radial wear; reduce the permitted wear or change the contour or tool",
+                            op.id
+                        ));
+                    }
                     let (_, region, edges) = protect.as_ref().unwrap();
                     return Err(protect_refusal(
                         &op.id,

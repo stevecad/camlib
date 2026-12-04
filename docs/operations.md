@@ -968,7 +968,8 @@ against machining limits. A control must declare how many consecutive axial
 blocks it supports under compensation. The supported corner construction
 trims inside offsets and limits outside tangent extensions to one register
 radius. Scene, limit and posted travel checks allow the resulting corner
-excursion of up to √2 times the radial wear. The posted program is decoded against
+excursion of up to √2 times the radial wear. This envelope also applies to
+neighboring material declared in `protect`. The posted program is decoded against
 that limit and the declared machine travel. The stock preview follows the
 programmed contour. The physical wall size depends on the D table and the
 controller's corner compensation. A full kinematic machine check still
