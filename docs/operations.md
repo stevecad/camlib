@@ -3777,9 +3777,12 @@ roughing setup its allowance.
     A bar or shank that follows its insert through what the pass has
     already cut is admitted. The stock a move finds keeps, per z bin
     (`cell_mm`), the most material the bin can still hold, lowered over
-    the part of the bin an earlier straight move's nose certainly cleared
-    (#509: a groove wall an inch word's rounding short of a bin boundary
-    keeps only its 0.001 mm sliver at full height, not the whole bin).
+    the part of the bin an earlier straight move's nose certainly cleared.
+    The recorded removal must fit between both sides of the swept nose.
+    Material above that cut still counts for holder and rapid clearance
+    until an earlier cut accounts for it. For example, when inch rounding
+    leaves a groove wall 0.001 mm inside a bin, the shoulder keeps its
+    full height at that wall (#509).
     Where an arc or an insert's straight side ended inside a bin, a part
     of the tool beside the face there is still checked against that bin's
     material; a smaller `cell_mm` narrows it.

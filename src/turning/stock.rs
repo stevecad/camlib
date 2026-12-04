@@ -84,12 +84,11 @@ pub struct TurnStock {
     spec: TurnStockSpec,
     cells: Vec<TurnCell>,
     generation: u64,
-    /// Rings certainly removed: [z0, z1, r0, r1]. Inside the material
-    /// (face grooves): the per-z radius bounds cannot hold a ring, so they
-    /// keep counting it as possible material; the volume excludes it. Open
-    /// to the outer radius (`is_surface`, #509): where within a bin an
-    /// outside nose cleared the surface, for the move checks only.
+    /// Disjoint annuli cut by a face groove, including grooves open to the OD.
     rings: Vec<[f64; 4]>,
+    /// Partial-bin nose sweeps above the cell's lower OD. These refine
+    /// clearance inside the bin; its radius bounds already enclose the cut.
+    nose_rings: Vec<[f64; 4]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -226,6 +225,7 @@ impl TurnStock {
             spec,
             generation: 0,
             rings: vec![],
+            nose_rings: vec![],
         };
         // Declared sections (#418): each bin holds the bounds of every
         // section it shares length with (both bounds hold for every z of
@@ -362,6 +362,13 @@ impl TurnStock {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+    fn bin_index(&self, z: f64) -> usize {
+        (((z - self.spec.z_min_mm) / self.spec.cell_mm)
+            .floor()
+            .max(0.) as usize)
+            .min(self.cells.len() - 1)
+    }
+
     /// The Z range of bin i.
     pub fn bin(&self, i: usize) -> [f64; 2] {
         let z0 = self.spec.z_min_mm + i as f64 * self.spec.cell_mm;
@@ -378,27 +385,22 @@ impl TurnStock {
             v[0] += area(c.outer.lower_mm, c.inner.upper_mm);
             v[1] += area(c.outer.upper_mm, c.inner.lower_mm);
         }
-        // Less the removed rings within each bound's material band (the
-        // stored rings inside the material are disjoint). Not the rings an
-        // outside nose cleared within a bin (`is_surface`): they say where
-        // in the bin the surface is for the move checks; the volume stays
-        // the bins', as the stock carried to the next setup (which keeps no
-        // rings) reports it. Leaving removal out of a bound only widens it.
-        for (k, bound) in v.iter_mut().enumerate() {
-            for ring in self.rings.iter().filter(|r| !self.is_surface(r)) {
-                for (i, c) in self.cells.iter().enumerate() {
-                    let [z0, z1] = self.bin(i);
-                    let h = z1.min(ring[1]) - z0.max(ring[0]);
-                    if h <= 0. {
-                        continue;
-                    }
-                    let (lo, hi) = if k == 0 {
-                        (c.inner.upper_mm, c.outer.lower_mm)
-                    } else {
-                        (c.inner.lower_mm, c.outer.upper_mm)
-                    };
-                    let (a, b) = (ring[2].max(lo), ring[3].min(hi));
-                    if b > a {
+        // Remove the intersection of each disjoint ring with each bound's
+        // annulus. This also counts an interior face groove in a bin whose
+        // lower OD is zero because the nose faced only part of it.
+        for ring in &self.rings {
+            let first = self.bin_index(ring[0]).saturating_sub(1);
+            let last = (self.bin_index(ring[1]) + 2).min(self.cells.len());
+            for (i, c) in self.cells.iter().enumerate().take(last).skip(first) {
+                let [z0, z1] = self.bin(i);
+                let h = z1.min(ring[1]) - z0.max(ring[0]);
+                for (bound, (inner, outer)) in v.iter_mut().zip([
+                    (c.inner.upper_mm, c.outer.lower_mm),
+                    (c.inner.lower_mm, c.outer.upper_mm),
+                ]) {
+                    let a = ring[2].max(inner);
+                    let b = ring[3].min(outer);
+                    if b > a && h > 0. {
                         *bound -= pi * (b * b - a * a) * h;
                     }
                 }
@@ -512,14 +514,7 @@ impl TurnStock {
         changes
     }
 
-    /// Record a ring certainly removed: z0..z1, r0..r1. A ring inside the
-    /// material (a face groove) is kept disjoint from the other such rings:
-    /// only its parts they do not cover are added. A ring open to the
-    /// stock's outer radius (`is_surface`: what an outside nose cleared
-    /// within a bin, `line_rings`) is added whole, unless one already holds
-    /// it; it takes part in the stock's outline for the move checks
-    /// (`outer_top`) only, never in its volume or in what a face groove is
-    /// credited with, so those are what they were without it.
+    /// Append the uncovered parts of a certain removal, keeping old move deltas valid.
     pub fn remove_ring(&mut self, z: [f64; 2], r: [f64; 2]) {
         // Within the stock's extent.
         let z = [z[0].max(self.spec.z_min_mm), z[1].min(self.spec.z_max_mm)];
@@ -527,21 +522,12 @@ impl TurnStock {
         if !(z[1] > z[0] && r[1] > r[0]) {
             return;
         }
-        let ring = [z[0], z[1], r[0], r[1]];
-        if self.is_surface(&ring) {
-            let held = self.rings.iter().any(|h| {
-                self.is_surface(h) && h[0] <= ring[0] && h[1] >= ring[1] && h[2] <= ring[2]
-            });
-            if !held {
-                self.rings.push(ring);
-                self.generation += 1;
+        // Keep the stored rings disjoint: add only the parts not covered.
+        let mut pieces = vec![[z[0], z[1], r[0], r[1]]];
+        for ring in &self.rings {
+            if ring[1] <= z[0] || ring[0] >= z[1] || ring[3] <= r[0] || ring[2] >= r[1] {
+                continue;
             }
-            return;
-        }
-        // Keep the stored rings inside the material disjoint: add only the
-        // parts not covered.
-        let mut pieces = vec![ring];
-        for ring in self.rings.iter().filter(|h| !self.is_surface(h)) {
             let mut next = vec![];
             for p in pieces {
                 let (iz0, iz1) = (p[0].max(ring[0]), p[1].min(ring[1]));
@@ -562,6 +548,9 @@ impl TurnStock {
                     }
                 }
             }
+            if next.is_empty() {
+                return;
+            }
             pieces = next;
         }
         self.rings.extend(pieces);
@@ -571,10 +560,59 @@ impl TurnStock {
         &self.rings
     }
 
-    /// A removed ring open to the stock's outer radius (#509): one an
-    /// outside nose cleared within a bin, not a groove inside the material.
-    pub fn is_surface(&self, ring: &[f64; 4]) -> bool {
-        ring[3] >= self.spec.outer_radius_mm
+    pub fn nose_rings(&self) -> &[[f64; 4]] {
+        &self.nose_rings
+    }
+
+    /// Keep evidence from a nose move separately from face-groove removals:
+    /// the swept rectangle refines a bin's possible OD without changing
+    /// either whole-bin volume bound.
+    pub(crate) fn record_nose_ring(&mut self, r: [f64; 4]) {
+        if !self
+            .nose_rings
+            .iter()
+            .any(|h| h[0] <= r[0] && h[1] >= r[1] && h[2] <= r[2] && h[3] >= r[3])
+        {
+            self.nose_rings.push(r);
+            self.generation += 1;
+        }
+    }
+
+    /// Area certainly removed in a face groove's axial/radial section.
+    pub(crate) fn removed_area(&self, rect: [f64; 4]) -> f64 {
+        let clipped: Vec<_> = self
+            .rings
+            .iter()
+            .chain(&self.nose_rings)
+            .filter_map(|r| {
+                let p = [
+                    r[0].max(rect[0]),
+                    r[1].min(rect[1]),
+                    r[2].max(rect[2]),
+                    r[3].min(rect[3]),
+                ];
+                (p[0] < p[1] && p[2] < p[3]).then_some(p)
+            })
+            .collect();
+        let mut cuts: Vec<_> = clipped.iter().flat_map(|r| [r[0], r[1]]).collect();
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        // In each axial slice count overlapping radial intervals only once.
+        let mut area = 0.;
+        for z in cuts.windows(2) {
+            let mut bands: Vec<_> = clipped
+                .iter()
+                .filter(|r| r[0] <= z[0] && r[1] >= z[1])
+                .map(|r| [r[2], r[3]])
+                .collect();
+            bands.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            let mut end = rect[2];
+            for [a, b] in bands {
+                area += (b - a.max(end)).max(0.) * (z[1] - z[0]);
+                end = end.max(b);
+            }
+        }
+        area
     }
 
     /// The rings an outside nose moving along a straight `curve` certainly
@@ -583,14 +621,10 @@ impl TurnStock {
     /// its outer upper bound: a wall posted a rounding short of a bin
     /// boundary (an inch word, 0.001 mm) left the whole bin counted at the
     /// height of the sliver beside it. Over the covered part `[p, q]` of
-    /// the bin all material above the capsule's lower boundary is cut, as
-    /// `preview_within` takes it where the capsule spans a bin; that
-    /// boundary is convex in z, so its greatest value over `[p, q]` is at
-    /// an end. The ring is that part of the bin above it: certain removal,
-    /// no more. Taken after the move's cell changes are applied, and only
-    /// where it is below the bin's outer upper bound (else it says
-    /// nothing new). An arc, an inside tool and a path slack wider than
-    /// the nose give none (the cells alone, as before).
+    /// the bin a rectangle is inside the shrunk swept nose if both radial
+    /// endpoints at each end of the interval lie in the capsule. The
+    /// capsule is convex, so it contains their convex hull. Intersect
+    /// the two endpoint radial ranges before crediting the removal.
     pub fn line_rings(&self, curve: &Curve, rn: f64, side: TurnSide, slack: f64) -> Vec<[f64; 4]> {
         let (Curve::Line { start, end }, TurnSide::Outer) = (curve, side) else {
             return vec![];
@@ -613,14 +647,10 @@ impl TurnStock {
         if zhi <= zlo || zhi <= self.spec.z_min_mm || zlo >= self.spec.z_max_mm {
             return vec![];
         }
-        let cell = self.spec.cell_mm;
-        let index = |z: f64| {
-            (((z - self.spec.z_min_mm) / cell).floor().max(0.) as usize).min(self.cells.len() - 1)
-        };
         let mut rings = vec![];
-        let mut ends = vec![index(zlo)];
-        if index(zhi) != ends[0] {
-            ends.push(index(zhi));
+        let mut ends = vec![self.bin_index(zlo)];
+        if self.bin_index(zhi) != ends[0] {
+            ends.push(self.bin_index(zhi));
         }
         for i in ends {
             let [za, zb] = self.bin(i);
@@ -629,16 +659,17 @@ impl TurnStock {
             if q <= p || (p == za && q == zb) {
                 continue;
             }
-            let (Some(hp), Some(hq)) = (
-                capsule_min_r(a, b, shrunk, p),
-                capsule_min_r(a, b, shrunk, q),
-            ) else {
-                continue;
+            let bounds = |z| {
+                let lo = capsule_min_r(a, b, shrunk, z)?;
+                let hi = -capsule_min_r([-a[0], a[1]], [-b[0], b[1]], shrunk, z)?;
+                Some((lo, hi))
             };
-            let h = hp.max(hq).max(0.);
-            let c = self.cells[i];
-            if h < c.outer.upper_mm && h.is_finite() {
-                rings.push([p, q, h, self.spec.outer_radius_mm]);
+            if let (Some((lp, hp)), Some((lq, hq))) = (bounds(p), bounds(q)) {
+                let floor = lp.max(lq).max(self.cells[i].outer.lower_mm);
+                let ceiling = hp.min(hq).min(self.cells[i].outer.upper_mm);
+                if floor < ceiling {
+                    rings.push([p, q, floor, ceiling]);
+                }
             }
         }
         rings
@@ -649,11 +680,13 @@ impl TurnStock {
     /// material. A bin's outer upper bound, lowered within it where removed
     /// rings reach from below that bound up through it (`line_rings`).
     pub fn outer_top(&self) -> Vec<[f64; 3]> {
+        let mut pieces = vec![];
         let n = self.cells.len();
         let cell = self.spec.cell_mm;
         // The rings meeting each bin, by bin.
         let mut meets: Vec<(usize, usize)> = vec![];
-        for (k, r) in self.rings.iter().enumerate() {
+        let rings: Vec<_> = self.rings.iter().chain(&self.nose_rings).collect();
+        for (k, r) in rings.iter().enumerate() {
             let first = ((r[0] - self.spec.z_min_mm) / cell).floor().max(0.) as usize;
             let last = (((r[1] - self.spec.z_min_mm) / cell).ceil().max(0.) as usize).min(n);
             for i in first..last {
@@ -661,7 +694,6 @@ impl TurnStock {
             }
         }
         meets.sort_unstable();
-        let mut pieces = vec![];
         let mut m = 0;
         for (i, c) in self.cells.iter().enumerate() {
             let [za, zb] = self.bin(i);
@@ -671,7 +703,7 @@ impl TurnStock {
             }
             let mut here = vec![];
             while m < meets.len() && meets[m].0 == i {
-                let r = self.rings[meets[m].1];
+                let r = *rings[meets[m].1];
                 if r[1] > za && r[0] < zb {
                     here.push(r);
                 }
@@ -725,6 +757,41 @@ impl TurnStock {
     /// Apply one move's recorded change: its cells (each must match the
     /// current stock and only remove material) and the rings it removed.
     pub fn apply_move(&mut self, changes: &[TurnChange], rings: &[[f64; 4]]) -> Result<(), String> {
+        self.apply_with_nose(changes, rings, &[])
+    }
+
+    pub(crate) fn apply_with_nose(
+        &mut self,
+        changes: &[TurnChange],
+        rings: &[[f64; 4]],
+        nose: &[[f64; 4]],
+    ) -> Result<(), String> {
+        for r in nose {
+            let i = self.bin_index(r[0] + (r[1] - r[0]) / 2.);
+            let i = (i.saturating_sub(1)..=(i + 1).min(self.cells.len() - 1))
+                .find(|&j| {
+                    let [a, b] = self.bin(j);
+                    a <= r[0] && r[1] <= b
+                })
+                .ok_or("turning nose clearance must lie in one stock bin")?;
+            // An emitted rectangle is confined to one bin and outside its
+            // guaranteed solid radius after this move. Validate before commit.
+            let cell = changes
+                .binary_search_by_key(&i, |c| c.index)
+                .ok()
+                .map_or(self.cells[i], |k| changes[k].after);
+            if !(r.iter().all(|v| v.is_finite())
+                && r[0] < r[1]
+                && r[2] >= cell.outer.lower_mm
+                && r[2] < r[3]
+                && r[3] <= self.spec.outer_radius_mm)
+            {
+                return Err(
+                    "turning nose clearance must lie in one stock bin outside its lower radius"
+                        .into(),
+                );
+            }
+        }
         for r in rings {
             if !(r.iter().all(|v| v.is_finite()) && r[1] > r[0] && r[3] > r[2]) {
                 return Err("turning stock ring must be a finite nonempty z/r range".into());
@@ -735,6 +802,9 @@ impl TurnStock {
         self.apply(changes)?;
         for r in rings {
             self.remove_ring([r[0], r[1]], [r[2], r[3]]);
+        }
+        for &r in nose {
+            self.record_nose_ring(r);
         }
         Ok(())
     }
@@ -1103,7 +1173,7 @@ mod tests {
             assert!(capsule_min_r(a, b, rn, z).unwrap() <= h + 1e-12, "{z}");
         }
         for r in &rings {
-            s.remove_ring([r[0], r[1]], [r[2], r[3]]);
+            s.record_nose_ring(*r);
         }
         let top = s.outer_top();
         let at = |z: f64| top.iter().find(|t| t[0] <= z && z < t[1]).unwrap()[2];
@@ -1401,6 +1471,87 @@ mod tests {
         let mut cells = stock.cells().to_vec();
         cells[0].inner.lower_mm = 0.;
         assert!(TurnStock::from_parts(spec, cells, vec![]).is_err());
+    }
+
+    #[test]
+    fn removed_rings_that_reach_the_bar_surface_are_counted_once() {
+        let mut stock = TurnStock::new(spec()).unwrap();
+        // From z -10 to -5 the removed annulus extends beyond the bar.
+        // An overlapping second cut reaches deeper for its final 2 mm.
+        let rings = [[-10., -5., 18., 21.], [-7., -5., 17., 20.]];
+        stock.apply_move(&[], &rings).unwrap();
+        let exact = std::f64::consts::PI * (400. * 50. - 3. * (400. - 324.) - 2. * (400. - 289.));
+        let restored =
+            TurnStock::from_parts(spec(), stock.cells().to_vec(), stock.rings().to_vec()).unwrap();
+        for state in [&stock, &restored] {
+            for bound in state.volume() {
+                assert!(
+                    (bound - exact).abs() < 1e-8,
+                    "remaining {bound}, exact {exact}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cavity_inside_an_uncertain_cell_counts_in_the_upper_volume() {
+        let mut stock = TurnStock::new(spec()).unwrap();
+        // Facing has left the first bin's OD uncertain between 12 and 20.
+        stock.cells[0].outer.lower_mm = 12.;
+        let before = stock.volume();
+        stock.remove_ring([-50., -49.5], [14., 16.]);
+        stock
+            .apply_with_nose(&[], &[], &[[-50., -49.75, 18., 20.]])
+            .unwrap();
+        let [lower, upper] = stock.volume();
+        assert_eq!(lower, before[0]);
+        // The volume report keeps the bin's exterior allowance, but the
+        // enclosed face groove is certainly gone across the entire bin.
+        let missing = std::f64::consts::PI * (16_f64.powi(2) - 14_f64.powi(2)) * 0.5;
+        assert!((before[1] - upper - missing).abs() < 1e-8);
+    }
+
+    #[test]
+    fn face_groove_coverage_counts_overlapping_nose_clearance_once() {
+        let mut stock = TurnStock::new(spec()).unwrap();
+        stock.cells[0].outer.lower_mm = 10.;
+        stock.remove_ring([-50., -49.5], [10., 12.]);
+        stock
+            .apply_with_nose(&[], &[], &[[-50., -49.75, 11., 13.]])
+            .unwrap();
+        assert_eq!(stock.removed_area([-50., -49.5, 10., 14.]), 1.25);
+        let before = stock.clone();
+        assert!(
+            stock
+                .apply_with_nose(&[], &[[-49., -48., 4., 5.]], &[[-50., -49.75, 9., 11.]])
+                .is_err()
+        );
+        assert_eq!(stock.rings(), before.rings());
+        assert_eq!(stock.nose_rings(), before.nose_rings());
+    }
+
+    #[test]
+    fn partial_bin_removal_stays_inside_the_swept_nose() {
+        let mut stock = TurnStock::new(spec()).unwrap();
+        let feed = Curve::Line {
+            start: [8., 0., -21.8],
+            end: [8., 0., -21.3],
+        };
+        stock
+            .apply(&stock.preview(&feed, 0.25, TurnSide::Outer, 1e-4).unwrap())
+            .unwrap();
+        let rings = stock.line_rings(&feed, 0.25, TurnSide::Outer, 0.);
+        // This feed never reaches beyond radius 8.25. The bar's OD is 20.
+        // Sample every recorded corner against the segment independently.
+        assert!(!rings.is_empty());
+        for [z0, z1, lo, hi] in rings {
+            for z in [z0, z1] {
+                for r in [lo, hi] {
+                    let dz = z - z.clamp(-21.8, -21.3);
+                    assert!((r - 8.).powi(2) + dz * dz <= 0.25_f64.powi(2) + 1e-12);
+                }
+            }
+        }
     }
 
     #[test]

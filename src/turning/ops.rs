@@ -778,6 +778,8 @@ pub struct TurnDelta {
     pub motion_id: u64,
     pub changes: Vec<TurnChange>,
     pub rings: Vec<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nose_rings: Vec<[f64; 4]>,
 }
 
 pub struct TurnPlan {
@@ -872,7 +874,7 @@ fn bore_envelope(job: &TurningJob) -> Result<Option<Envelope>, String> {
 
 /// The upper boundary of the stock's possible material as an envelope.
 fn stock_envelope(stock: &TurnStock) -> Envelope {
-    if stock.rings().is_empty() {
+    if stock.rings().is_empty() && stock.nose_rings().is_empty() {
         return bins_envelope(stock);
     }
     // Within a bin, rings certainly removed (#509) may lower it in part.
@@ -1869,7 +1871,7 @@ impl Planner<'_> {
                         // Where it covers a bin in part, what it certainly
                         // cleared there (#509).
                         for r in after.line_rings(&c, tool.rn, side, step.slack) {
-                            after.remove_ring([r[0], r[1]], [r[2], r[3]]);
+                            after.record_nose_ring(r);
                         }
                     }
                     // With a size tolerance (#113): material may be gone
@@ -1918,7 +1920,7 @@ impl Planner<'_> {
                         // Where it covers a bin in part, what it certainly
                         // cleared there (#509).
                         for r in after.line_rings(&c, tool.rn, side, step.slack) {
-                            after.remove_ring([r[0], r[1]], [r[2], r[3]]);
+                            after.record_nose_ring(r);
                         }
                     }
                 }
@@ -2169,6 +2171,7 @@ impl Planner<'_> {
             } else {
                 after.rings()[self.stock.rings().len()..].to_vec()
             },
+            nose_rings: after.nose_rings()[self.stock.nose_rings().len()..].to_vec(),
         };
         if kind != MoveKind::Rapid {
             self.stock = after;
@@ -6061,6 +6064,7 @@ impl TurnReplay {
             motion_id: motion.id,
             changes: vec![],
             rings: vec![],
+            nose_rings: vec![],
         }))
     }
 }
@@ -6178,19 +6182,7 @@ pub fn material_report(job: &TurningJob, stock: &TurnStock) -> Result<serde_json
     for (k, g) in job.face_grooves.iter().enumerate() {
         let rect = [g.bottom_z_mm, z_hi, g.inner_radius_mm, g.outer_radius_mm];
         let area = (rect[1] - rect[0]) * (rect[3] - rect[2]);
-        // The rings inside the material (disjoint); not the outside's
-        // (`is_surface`, #509), which may overlap them.
-        let covered: f64 = stock
-            .rings()
-            .iter()
-            .filter(|r| !stock.is_surface(r))
-            .map(|r| {
-                let dz = r[1].min(rect[1]) - r[0].max(rect[0]);
-                let dr = r[3].min(rect[3]) - r[2].max(rect[2]);
-                dz.max(0.) * dr.max(0.)
-            })
-            .sum();
-        let left = (area - covered).max(0.);
+        let left = (area - stock.removed_area(rect)).max(0.);
         // The blade's nose radii stay in the two bottom corners (by the
         // groove's definition); the removed rings are rectangles, which
         // credit neither corner's rn x rn square. And the tolerance along
@@ -6294,7 +6286,9 @@ mod tests {
                     .collect();
                 assert_eq!(ids, deltas.iter().map(|d| d.motion_id).collect::<Vec<_>>());
                 for d in &deltas {
-                    replay.apply_move(&d.changes, &d.rings).unwrap();
+                    replay
+                        .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                        .unwrap();
                 }
                 motions += ids.len();
                 // Every move of an operation is attributed to it.
@@ -6305,11 +6299,14 @@ mod tests {
             }
             session.finish().unwrap();
             for d in session.take_deltas() {
-                replay.apply_move(&d.changes, &d.rings).unwrap();
+                replay
+                    .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                    .unwrap();
             }
             assert!(motions > 0);
             assert_eq!(replay.cells(), session.stock().cells());
             assert_eq!(replay.rings(), session.stock().rings());
+            assert_eq!(replay.nose_rings(), session.stock().nose_rings());
             assert_eq!(replay.cells(), plan(&j).unwrap().stock.cells());
         }
     }
@@ -6418,6 +6415,7 @@ mod tests {
             let streamed = receiver.run_stock().turn().unwrap();
             assert_eq!(streamed.cells(), batch.stock.cells());
             assert_eq!(streamed.rings(), batch.stock.rings());
+            assert_eq!(streamed.nose_rings(), batch.stock.nose_rings());
             // A checkpoint restores mid-run and replays the rest identically.
             let (at, bytes) = checkpoint.unwrap();
             let mut restored =
@@ -6463,7 +6461,9 @@ mod tests {
         for e in &batch.events {
             if let Event::Motion { motion } = e {
                 let d = replay.motion(motion).unwrap();
-                stock.apply_move(&d.changes, &d.rings).unwrap();
+                stock
+                    .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                    .unwrap();
             }
         }
         assert_eq!(stock.cells(), batch.stock.cells());
@@ -6503,7 +6503,9 @@ mod tests {
             for e in &batch.events {
                 if let Event::Motion { motion } = e {
                     let d = replay.motion(motion).unwrap();
-                    stock.apply_move(&d.changes, &d.rings).unwrap();
+                    stock
+                        .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                        .unwrap();
                 }
             }
             assert_eq!(stock.cells(), batch.stock.cells());
@@ -7337,7 +7339,9 @@ mod tests {
         for e in &plan.events {
             if let Event::Motion { motion } = e {
                 let d = replay.motion(motion).unwrap();
-                stock.apply_move(&d.changes, &d.rings).unwrap();
+                stock
+                    .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                    .unwrap();
             }
         }
         assert_eq!(stock.cells(), plan.stock.cells());
@@ -9756,7 +9760,9 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
         for e in &finished.events {
             if let Event::Motion { motion } = e {
                 let d = replay.motion(motion).unwrap();
-                stock.apply_move(&d.changes, &d.rings).unwrap();
+                stock
+                    .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                    .unwrap();
             }
         }
         assert_eq!(stock.cells(), finished.stock.cells());
@@ -10003,7 +10009,9 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                 position = Some(*end);
             }
             let d = replay.motion(&m).unwrap();
-            stock.apply_move(&d.changes, &d.rings).unwrap();
+            stock
+                .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                .unwrap();
         }
         let tol = j.tolerance_mm;
         let mut differs = false;
@@ -10305,7 +10313,9 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                 {
                     return (stock, [a[2], a[0]], [b[2], b[0]]);
                 }
-                stock.apply_move(&d.changes, &d.rings).unwrap();
+                stock
+                    .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                    .unwrap();
             }
         }
         panic!("{op} has no pass");
@@ -10516,7 +10526,9 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                     }
                 }
             }
-            stock.apply_move(&d.changes, &d.rings).unwrap();
+            stock
+                .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                .unwrap();
         }
         assert!(needed_the_cut > 100 && samples > 5 * needed_the_cut);
         // And a bar reaching 1 mm ahead of the nose center, 0.6 mm ahead
