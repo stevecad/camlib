@@ -143,6 +143,19 @@ pub(crate) struct Calibration {
 }
 
 impl Calibration {
+    /// Project a disk of possible lateral tip offsets into the machine axes.
+    pub fn lateral(frame: &WorkFrame, radius: f64) -> Self {
+        if radius == 0. {
+            return Self::NONE;
+        }
+        let margin: Vec3 = std::array::from_fn(|i| radius * frame.x[i].hypot(frame.y[i]));
+        Self {
+            offset_mm: [0.; 3],
+            low_mm: margin.map(|m| -m),
+            high_mm: margin,
+        }
+    }
+
     /// An exactly known position: the interval is a point.
     pub const NONE: Self = Self {
         offset_mm: [0.; 3],
@@ -431,18 +444,6 @@ fn nominal_gap_and_evaluation(path: &PreparedCurve) -> (f64, f64) {
     }
 }
 
-/// A whole move against the travel: the earliest point of it that is
-/// outside (or, for a decoded arc, not inside by its gap), or `None` when the
-/// move is inside (limits included).
-pub(crate) fn curve_outside(
-    frame: &WorkFrame,
-    travel: &Travel,
-    path: &PreparedCurve,
-    arcs: ArcGap,
-) -> Result<Option<Outside>, String> {
-    curve_calibrated(frame, travel, &Calibration::NONE, path, arcs)
-}
-
 /// A whole move whose position carries a calibration interval, against the
 /// travel. `None`: every tested point's whole interval is inside. Otherwise
 /// the earliest point whose whole interval is beyond a limit (`certain`), or,
@@ -627,7 +628,14 @@ mod tests {
         let travel = Travel::tip([-10., -10., -10.], [10., 15., 10.]);
         let frame = WorkFrame::identity();
         let decide = |curve: Curve, arcs: ArcGap| {
-            curve_outside(&frame, &travel, &curve.prepare(1e-5).unwrap(), arcs).unwrap()
+            curve_calibrated(
+                &frame,
+                &travel,
+                &Calibration::NONE,
+                &curve.prepare(1e-5).unwrap(),
+                arcs,
+            )
+            .unwrap()
         };
         let check = |curve: Curve| decide(curve, ArcGap::Planned);
         // Tangent: on the limit, inside.
@@ -648,7 +656,7 @@ mod tests {
         let ends = Travel::tip([-5., -10., -10.], [5. - 1e-6, 16., 10.]);
         let prepared = arc(10., 4e-6).prepare(1e-5).unwrap();
         for arcs in [ArcGap::Planned, ArcGap::Executed] {
-            let found = curve_outside(&frame, &ends, &prepared, arcs)
+            let found = curve_calibrated(&frame, &ends, &Calibration::NONE, &prepared, arcs)
                 .unwrap()
                 .unwrap();
             assert_eq!((found.axis, found.low, found.fraction), (0, false, 1.));

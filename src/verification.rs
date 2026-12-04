@@ -1157,6 +1157,7 @@ fn check_body<C: CancelSignal>(
     path: &PreparedCurve,
     motion: &Motion,
     error: f64,
+    wear: f64,
     work: &mut Work<'_, C>,
 ) -> Result<Option<Finding>, String> {
     let b = &body.definition;
@@ -1199,8 +1200,8 @@ fn check_body<C: CancelSignal>(
             work.stats.pruned_intervals += 1;
             continue;
         }
-        let radius = part.radius.max_over(lo, hi);
-        let hole = part.inner_min(lo, hi);
+        let radius = part.radius.max_over(lo, hi) + wear;
+        let hole = (part.inner_min(lo, hi) - wear).max(0.);
         if hole > 0.
             && let Some(rect) = body.region.bounds()
         {
@@ -1286,7 +1287,7 @@ fn check_body<C: CancelSignal>(
                     }
                     best
                 };
-                radial_margin.min((height - low).min(high - height)) - guard
+                (radial_margin - wear).min((height - low).min(high - height)) - guard
             } else {
                 0.
             };
@@ -1369,27 +1370,40 @@ fn check_travel(
     scene: &Scene,
     limits: &TipTravel<'_>,
     path: &PreparedCurve,
+    wear: f64,
 ) -> Result<Option<Finding>, String> {
-    let found = crate::travel::curve_outside(
+    let found = crate::travel::curve_calibrated(
         &scene.work_to_machine,
         &limits.travel,
+        &crate::travel::Calibration::lateral(&scene.work_to_machine, wear),
         path,
         crate::travel::ArcGap::Planned,
     )?;
     Ok(found.map(|found| Finding {
-        status: Status::Violation,
+        status: if wear == 0. || found.certain {
+            Status::Violation
+        } else {
+            Status::Uncertain
+        },
         kind: FindingKind::MachineTravel,
         object_id: "machine".into(),
         part: None,
         holder_section: None,
         fraction_interval: [found.fraction, found.fraction],
-        witness: Some(Witness {
+        witness: (wear == 0. || found.certain).then_some(Witness {
             fraction: found.fraction,
             tip_mm: found.point_mm,
             section_height_mm: None,
             margin_lower_mm: found.beyond_mm - found.guard_mm,
         }),
-        detail: limits.violation(&found),
+        detail: if wear > 0. && !found.certain {
+            format!(
+                "The {wear} mm radial wear bound straddles a machine travel limit. {}",
+                limits.violation(&found)
+            )
+        } else {
+            limits.violation(&found)
+        },
     }))
 }
 
@@ -1408,7 +1422,7 @@ impl PreparedScene {
     ) -> Result<Report, String> {
         let tool_sha256 = identity(tool.definition())?;
         let motion_sha256 = motion_identity(motion);
-        self.verify_motion_digested(tool, motion, &tool_sha256, &motion_sha256, cancel)
+        self.verify_motion_digested(tool, motion, &tool_sha256, &motion_sha256, 0., cancel)
     }
     /// `verify_motion` with the tool and motion identities already computed
     /// (a stream computes each once instead of once per check).
@@ -1418,6 +1432,7 @@ impl PreparedScene {
         motion: &Motion,
         tool_sha256: &str,
         motion_sha256: &str,
+        wear: f64,
         cancel: &impl CancelSignal,
     ) -> Result<Report, String> {
         if motion.tool != tool.definition().id
@@ -1535,7 +1550,7 @@ impl PreparedScene {
                     work.stats.findings_truncated = true;
                     break 'bodies;
                 }
-                let finding = check_body(body, part, &path, motion, error, &mut work)?;
+                let finding = check_body(body, part, &path, motion, error, wear, &mut work)?;
                 work.stats.pairs_checked += 1;
                 if let Some(f) = finding {
                     findings.push(f);
@@ -1551,7 +1566,7 @@ impl PreparedScene {
             && findings.len() < self.options.max_findings
         {
             travel_examined = true;
-            if let Some(f) = check_travel(&self.definition, travel, &path)? {
+            if let Some(f) = check_travel(&self.definition, travel, &path, wear)? {
                 findings.push(f);
             }
             work.stats.pairs_checked += 1;

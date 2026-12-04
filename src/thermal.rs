@@ -2749,6 +2749,7 @@ impl ThermalCutPlan {
                     steps.push_back(Step::Event(Event::CutterCompensation {
                         side: comp_side,
                         plane: crate::motion::Plane::Xy,
+                        max_wear_mm: None,
                         amount_mm: amount,
                     }));
                 }
@@ -2767,6 +2768,7 @@ impl ThermalCutPlan {
                     steps.push_back(Step::Event(Event::CutterCompensation {
                         side: CompensationSide::Off,
                         plane: crate::motion::Plane::Xy,
+                        max_wear_mm: None,
                         amount_mm: None,
                     }));
                 }

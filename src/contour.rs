@@ -53,6 +53,10 @@ pub struct ContourOperation {
     /// off over the lead-out).
     #[serde(default, skip_serializing_if = "Compensation::is_computer")]
     pub compensation: Compensation,
+    /// Move wear compensation on and off at clearance. The absolute D
+    /// register value, in radius mm, must stay within this bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance_wear_mm: Option<f64>,
     /// Holding tabs left on the part (through-cuts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tabs: Option<Tabs>,
@@ -302,6 +306,17 @@ impl ContourPlan {
                 ),
             ],
         )?;
+        if let Some(wear) = op.clearance_wear_mm
+            && (op.compensation != Compensation::Wear
+                || !wear.is_finite()
+                || wear <= 0.
+                || op.lead_in_mm.min(op.lead_out_mm) <= wear + guard)
+        {
+            return Err(format!(
+                "{}: clearance_wear_mm needs wear compensation, a positive finite register bound and both leads longer than that bound",
+                op.id
+            ));
+        }
         let ramp = match &op.entry {
             None => None,
             Some(crate::entry::PocketEntry::Ramp(ramp)) => {
@@ -446,6 +461,22 @@ impl ContourPlan {
                     }
                 }
             };
+            if let Some(wear) = op.clearance_wear_mm {
+                // The register may shift the entire vertical line either way.
+                // Certify the disk at each end independently of the path generator.
+                for (length, out) in [(op.lead_in_mm, false), (op.lead_out_mm, true)] {
+                    let p = lead_point(ring, target, length, out);
+                    let q = source.query([p[0], p[1]])?;
+                    if !q.signed_clearance_mm.is_some_and(|d| {
+                        -d > cutter.diameter_mm / 2. + wear + q.uncertainty_mm + op.tolerance_mm
+                    }) {
+                        return Err(format!(
+                            "{}: the descent or retract at X{:.3} Y{:.3} lacks clearance from the part for the cutter and {wear} mm of wear; change the leads or contour start",
+                            op.id, p[0], p[1]
+                        ));
+                    }
+                }
+            }
             let curves = ring.iter().map(|s| (None, s.curve(target))).chain([
                 (Some(false), lead(op.lead_in_mm, false)),
                 (Some(true), lead(op.lead_out_mm, true)),
@@ -654,6 +685,14 @@ impl ContourPlan {
         if compensation == Compensation::Wear {
             motion.sides = sides;
         }
+        if let Some(wear) = op.clearance_wear_mm {
+            let sections = verification::parts(&tool)?
+                .into_iter()
+                .filter(|s| s.kind != verification::ToolPart::Cutter || !cutter.center_cutting)
+                .map(|s| (s.radius.max_over(s.min, s.max), s.min))
+                .collect();
+            motion.enable_clearance_wear(wear, sections);
+        }
         motion.tabs = tabs;
         let ramped = ramp.is_some();
         if let Some(ramp) = ramp {
@@ -663,7 +702,7 @@ impl ContourPlan {
         if let Some(limits) = limits {
             motion.limits = Some(crate::limits::PreparedLimits::new(
                 &limits,
-                cutter.diameter_mm / 2.,
+                cutter.diameter_mm / 2. + op.clearance_wear_mm.unwrap_or(0.),
                 motion_tolerance,
             )?);
             if ramped {
