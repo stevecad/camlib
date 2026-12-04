@@ -910,7 +910,9 @@ impl Runtime {
                 .operations
                 .iter()
                 .filter_map(|op| match op {
-                    Operation::Contour(c) => c.clearance_wear_mm.map(|w| (c.id.clone(), w)),
+                    Operation::Contour(c) => c
+                        .clearance_wear_mm
+                        .map(|w| (c.id.clone(), crate::motion::wear_corner_reach(w))),
                     _ => None,
                 })
                 .collect(),

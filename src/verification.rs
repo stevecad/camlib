@@ -1398,7 +1398,7 @@ fn check_travel(
         }),
         detail: if wear > 0. && !found.certain {
             format!(
-                "The {wear} mm radial wear bound straddles a machine travel limit. {}",
+                "The {wear} mm lateral compensation envelope straddles a machine travel limit. {}",
                 limits.violation(&found)
             )
         } else {

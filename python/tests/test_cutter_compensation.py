@@ -136,9 +136,9 @@ class CutterCompensationTest(unittest.TestCase):
             decoder.read_line("G90")
         with self.assertRaisesRegex(Exception, "max_register_wear_mm"):
             posted_text(j, lnc((replace(tool, max_register_wear_mm=0.1),)), LNCMillPost, LNCMillDecoder)
-        # The programmed contour fits inside this X limit. Its negative
-        # wear setting could carry the tip another 0.02 mm out.
-        tight = replace(m, tip_travel_mm=((-3, -3, 0), (33.06, 40, 20)))
+        # The programmed tip and its 0.02 mm normal offset fit in X.
+        # The controller's outside join can reach sqrt(2) times the wear.
+        tight = replace(m, tip_travel_mm=((-3, -3, 0), (33.079, 40, 20)))
         with self.assertRaisesRegex(Exception, "travel"):
             posted_text(j, tight, LNCMillPost, LNCMillDecoder, lowering=camlib.LoweringOptions(native_arcs=True))
         unsupported = replace(machine(j), tools=(tool,))

@@ -965,7 +965,10 @@ It may be smaller than the operation's bound. Both tangent leads must be
 longer than that bound. The planner checks room for the displaced cutter at
 the descent and retract, the tool body against stock, and the enlarged tool
 against machining limits. A control must declare how many consecutive axial
-blocks it supports under compensation. The posted program is decoded against
+blocks it supports under compensation. The supported corner construction
+trims inside offsets and limits outside tangent extensions to one register
+radius. Scene, limit and posted travel checks allow the resulting corner
+excursion of up to √2 times the radial wear. The posted program is decoded against
 that limit and the declared machine travel. The stock preview follows the
 programmed contour. The physical wall size depends on the D table and the
 controller's corner compensation. A full kinematic machine check still

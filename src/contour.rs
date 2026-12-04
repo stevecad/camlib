@@ -702,7 +702,8 @@ impl ContourPlan {
         if let Some(limits) = limits {
             motion.limits = Some(crate::limits::PreparedLimits::new(
                 &limits,
-                cutter.diameter_mm / 2. + op.clearance_wear_mm.unwrap_or(0.),
+                cutter.diameter_mm / 2.
+                    + crate::motion::wear_corner_reach(op.clearance_wear_mm.unwrap_or(0.)),
                 motion_tolerance,
             )?);
             if ramped {

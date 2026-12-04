@@ -826,6 +826,16 @@ pub enum CompensationSide {
     Right,
 }
 
+/// Lateral envelope for bounded XY wear. LNC M8000 programming manual,
+/// pp. 32–35: inner joins trim the two offsets; on an outer join each
+/// tangent extends at most one register radius beyond its normal offset
+/// (the acute-angle construction clips both extensions there). The normal
+/// and tangent are orthogonal, so even the corners stay within sqrt(2) D
+/// of the programmed path. A straight through lead uses only D.
+pub(crate) fn wear_corner_reach(register_mm: f64) -> f64 {
+    std::f64::consts::SQRT_2 * register_mm
+}
+
 /// Canned drilling cycle types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -923,7 +933,8 @@ pub struct Capabilities {
     pub max_length_register: u32,
     pub max_work_offset: u8,
     /// Documented number of consecutive Z-only blocks under established
-    /// XY cutter compensation. Unspecified controllers allow none.
+    /// XY cutter compensation with joins bounded by `wear_corner_reach`.
+    /// Unspecified controllers allow none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compensated_axial_blocks: Option<u8>,
     pub tool_changes: bool,

@@ -539,6 +539,35 @@ mod tests {
     }
 
     #[test]
+    fn right_angle_wear_join_can_reach_beyond_one_register_radius() {
+        // The path (-1,-1) -> (0,0) -> (-1,1) turns through 90 degrees.
+        // The outer offsets satisfy x-y=D√2 and x+y=D√2. Both meet at
+        // (D√2,0), outside this machine's X limit for D=1.
+        let travel = Travel::tip([-10.; 3], [1.3, 10., 10.]);
+        let frame = WorkFrame::identity();
+        let approach = Curve::Line {
+            start: [-1., -1., 0.],
+            end: [0.; 3],
+        }
+        .prepare(1e-6)
+        .unwrap();
+        let check = |radius| {
+            curve_calibrated(
+                &frame,
+                &travel,
+                &Calibration::lateral(&frame, radius),
+                &approach,
+                ArcGap::Executed,
+            )
+            .unwrap()
+        };
+        assert!(check(1.).is_none());
+        let outside = check(crate::motion::wear_corner_reach(1.)).unwrap();
+        assert_eq!(outside.axis, 0);
+        assert!(!outside.certain);
+    }
+
+    #[test]
     fn a_declared_position_is_held_to_the_evaluation_bound_only() {
         let travel = Travel::tip([0., 0., -400.], [450., 280., 0.]);
         let quarter = WorkFrame {

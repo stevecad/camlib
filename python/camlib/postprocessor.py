@@ -385,6 +385,8 @@ class GCodeDialect:
     # compensation on or off (FANUC 0i §14.4 start-up/cancel, Haas), not on a
     # line of their own (LinuxCNC, Centroid).
     compensation_with_move: bool = False
+    # Opt in only for documented XY wear joins whose excursion from the
+    # programmed strokes is at most sqrt(2) times the radial register.
     compensated_axial_blocks: int | None = field(default=None, kw_only=True)
     # Lathes: G41/G42 carry no register word (the T word's offset holds the
     # nose radius and tip direction).

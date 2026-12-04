@@ -729,7 +729,10 @@ impl IntentChecker {
         // path between a start and an end radius that disagree is not known
         // closer than that (`travel::ArcGap::Executed`).
         let frame = &self.settings.work_to_machine;
-        let bounds = crate::travel::Calibration::lateral(frame, wear.unwrap_or(0.));
+        let bounds = crate::travel::Calibration::lateral(
+            frame,
+            crate::motion::wear_corner_reach(wear.unwrap_or(0.)),
+        );
         match crate::travel::curve_calibrated(
             frame,
             &travel,
