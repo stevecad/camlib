@@ -3498,6 +3498,22 @@ roughing setup its allowance.
   the bar passes every rapid's checks (otherwise from over the bar, as
   before), and its pecks count from that stock: none is fed in air above a
   diameter an earlier operation turned (#468).
+  For a wide radial groove, `alternate_plunges=True` cuts the even-numbered
+  stations before removing the ribs between them. To machine the floor with
+  axial passes instead, declare the installed blade's allowable radial depth
+  for cuts toward +Z using `GrooveInsert(..., side_turn_depth_mm=...)` and
+  set `TurnGroove(..., side_turn_feed_mm_rev=...)`. Each layer starts with a
+  radial plunge at the operation's normal feed. The far wall is plunged first
+  so the axial cut ends in its open kerf. Each axial pass returns at
+  clearance. Both walls and the floor are checked against the declared profile.
+  [Sandvik Coromant Turning Handbook, external grooving](https://www.sandvik.coromant.com/api/publications/view?fileName=C-1020-18.pdf&url=92df68b7-b8c0-494d-b290-e27f540b5885.pdf#page=24).
+  With `finish_edges=True` each groove wall must meet its adjacent land
+  through a chamfer or a convex radius in the part profile (bore profile
+  for internal grooves). Once the channel is open, the corner on each
+  side of the blade follows that edge at the plunge feed. Rounded portions
+  use tangent segments on the open side, checked to half the setup
+  tolerance. The full blade and holder are checked on each move.
+
 - `TurnThread(z_start_mm, z_end_mm, major_radius_mm, pitch_mm, depth_mm,
   passes=6, infeed_angle_deg=29.5, spring_passes=1)`: single-point threading
   with a `ThreadInsert` tool, spindle-synchronized passes of constant chip
