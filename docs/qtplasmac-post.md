@@ -70,12 +70,40 @@ is refused. A machine that declares no materials writes cut programs exactly
 as before, and refuses a mark. Whether the mark is light enough is a property
 of the material entry, not of the program: prove it on scrap.
 
-Not written: the scribe (tool 1, `T1 M6`, `M3 $1 S1`: a second tool with its
-own offsets) and spotting (`M3 $2 S1`).
+### Mechanical scribe
+
+Declare the measured displacement from the torch centre to the scribe tip in
+work XY, with the carriage stationary. QtPlasmaC calibrates tool 1 by
+moving the carriage until the scribe is over a mark made by the torch.
+That jog is the negative of camlib's physical tip displacement. For example,
+a scribe mounted 20 mm to the right of the torch has camlib offset
+`(20, 0)` and needs a 20 mm jog to the left. Use QtPlasmaC's Set Offsets
+procedure for its tool table. [QtPlasmaC calibration implementation](https://github.com/LinuxCNC/linuxcnc/blob/2.9/lib/python/qtvcp/lib/qtplasmac/set_offsets.py).
+
+The setup initial position is the position of the first tool used in the program.
+The torch and scribe share the controller's Z reference.
+
+```python
+declared = dict(declared, max_tool_number=2, max_length_register=2)
+offset = (scribe_dx_mm, scribe_dy_mm)
+change = ToolChangeInPlace(xy_offsets_mm={torch.id: (0, 0), scribe.id: offset})
+machine = q.define_machine("Plasma table", torch_setting, scribe=scribe_setting,
+                           scribe_offset_mm=offset, **declared)
+```
+
+Use the measured marking width and tool envelope, camlib tool/register 2 for
+the scribe and 1 for the torch. Give the marking operation
+`scribe_offset_mm=offset`, `height_mode="fixed"` and `power_percent=100`.
+The controller deploys and retracts the scribe. The planner checks the full
+mark width inside its part. The posted program selects the scribe with
+`T1 M6` and `G43 H0`, marks with `M3 $1 S1` and retracts with `M5 $1`.
+Returning to the torch selects `T0 M6` and reapplies `G43 H0`. The decoder
+checks the spindle selector and tool change against the plan.
+[LinuxCNC QtPlasmaC manual, Multiple Tools and Scribe](https://linuxcnc.org/docs/html/plasma/qtplasmac.html#_scribe).
 
 ## Not written
 
-Velocity percentages (`M67`), hole sensing and QtPlasmaC's own overcut
+Spotting (`M3 $2 S1`), velocity percentages (`M67`), hole sensing and QtPlasmaC's own overcut
 (camlib plans small-hole feeds and overburn itself), cutter compensation
 `G41.1`/`G42.1` (QtPlasmaC disables THC and overcut with it), and material
 selection other than for marking as above. Verify on the machine before

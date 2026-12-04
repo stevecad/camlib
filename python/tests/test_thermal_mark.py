@@ -523,6 +523,62 @@ class ThermalMarkTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "GRBL has no marking process"):
             text(beam_mark="mode")
 
+    def test_qtplasmac_scribes_with_the_offset_tip_then_cuts_with_the_torch(self):
+        q = example("qtplasmac_post")
+        torch = camlib.Torch("torch", kerf_width=1.5)
+        scribe = camlib.Torch("scribe", kerf_width=MARK_WIDTH)
+        offset = (23.5, -8.25)
+        stroke = replace(mark(scribe, scribe_offset_mm=offset), tool_number=2, length_register=2)
+        j = job((stroke, cut(torch)), torch)
+        change = camlib.ToolChangeInPlace(xy_offsets_mm={"torch": (0, 0), "scribe": offset})
+        setup = replace(j.setups[0], tools=(torch, scribe), tool_change=change)
+        j = replace(j, setups=(setup,))
+        m = q.define_machine(
+            "table",
+            setting(j, torch),
+            scribe=replace(setting(j, scribe), number=2, length_register=2),
+            scribe_offset_mm=offset,
+            **DECLARED,
+        )
+        result = run(j)
+        self.assertEqual(result["reports"]["numbers"]["scribe_offset_mm"], list(offset))
+        self.assertEqual(result["removed"]["numbers"], 0)
+        nc = post(j, m, post=q.QtPlasmaCPost, decoder=q.QtPlasmaCDecoder)
+        switches = [line for line in nc if line.startswith(("T", "G43"))]
+        self.assertEqual(switches, ["T1 M6", "G43 H0", "T0 M6", "G43 H0"])
+        self.assertEqual(nc.count("M3 $1 S1"), 3)
+        self.assertLess(nc.index("M5 $1"), nc.index("T0 M6"))
+        self.assertLess(nc.index("T0 M6"), nc.index("M3 $0 S1"))
+
+        with self.assertRaisesRegex(Exception, "mechanical scribe cannot cut"):
+            run(replace(j, setups=(replace(setup, operations=(stroke, cut(scribe))),)))
+
+        class WrongSelector(q.QtPlasmaCPost):
+            def on_beam_mark(self, event):
+                self.emit("M3 $0 S1")
+
+        with self.assertRaisesRegex(Exception, "selector"):
+            post(j, m, post=WrongSelector, decoder=q.QtPlasmaCDecoder)
+
+        class WrongStop(q.QtPlasmaCPost):
+            def on_beam(self, event):
+                if self._selected == 1:
+                    self.emit("M5")
+                else:
+                    super().on_beam(event)
+
+        class MoveBeforeOffset(q.QtPlasmaCPost):
+            def on_tool_change(self, event):
+                super().on_tool_change(event)
+                self._lines.insert(-1, "G0 X3")
+
+        with self.assertRaisesRegex(Exception, "selector"):
+            post(j, m, post=WrongStop, decoder=q.QtPlasmaCDecoder)
+        with self.assertRaisesRegex(Exception, "G43 H0"):
+            post(j, m, post=MoveBeforeOffset, decoder=q.QtPlasmaCDecoder)
+        with self.assertRaisesRegex(Exception, "offset"):
+            run(replace(j, setups=(replace(setup, operations=(replace(stroke, scribe_offset_mm=(1, 2)),)),)))
+
     def test_qtplasmac_marks_with_declared_materials(self):
         q = example("qtplasmac_post")
         tool = camlib.Torch("torch", kerf_width=1.5)
