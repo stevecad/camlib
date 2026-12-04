@@ -547,6 +547,135 @@ impl TurnStock {
         &self.rings
     }
 
+    /// The rings an outside nose moving along a straight `curve` certainly
+    /// clears in the bins its swept capsule covers only in part (#509).
+    /// A bin's radius bounds hold for its whole length, so such a bin keeps
+    /// its outer upper bound: a wall posted a rounding short of a bin
+    /// boundary (an inch word, 0.001 mm) left the whole bin counted at the
+    /// height of the sliver beside it. Over the covered part `[p, q]` of
+    /// the bin all material above the capsule's lower boundary is cut, as
+    /// `preview_within` takes it where the capsule spans a bin; that
+    /// boundary is convex in z, so its greatest value over `[p, q]` is at
+    /// an end. The ring is that part of the bin above it: certain removal,
+    /// no more. Taken after the move's cell changes are applied, and only
+    /// where it is below the bin's outer upper bound (else it says
+    /// nothing new). An arc, an inside tool and a path slack wider than
+    /// the nose give none (the cells alone, as before).
+    pub fn line_rings(&self, curve: &Curve, rn: f64, side: TurnSide, slack: f64) -> Vec<[f64; 4]> {
+        let (Curve::Line { start, end }, TurnSide::Outer) = (curve, side) else {
+            return vec![];
+        };
+        if !(rn.is_finite() && slack.is_finite() && slack >= 0. && slack < rn) {
+            return vec![];
+        }
+        let shrunk = rn - slack;
+        let (a, b) = ([start[0], start[2]], [end[0], end[2]]);
+        if !a.iter().chain(&b).all(|v| v.is_finite()) {
+            return vec![];
+        }
+        // Kept a hair inside the capsule's ends, where its lower boundary
+        // is exactly defined (and certainly cut).
+        let inset = 1e-9;
+        let (zlo, zhi) = (
+            a[1].min(b[1]) - shrunk + inset,
+            a[1].max(b[1]) + shrunk - inset,
+        );
+        if zhi <= zlo || zhi <= self.spec.z_min_mm || zlo >= self.spec.z_max_mm {
+            return vec![];
+        }
+        let cell = self.spec.cell_mm;
+        let index = |z: f64| {
+            (((z - self.spec.z_min_mm) / cell).floor().max(0.) as usize).min(self.cells.len() - 1)
+        };
+        let mut rings = vec![];
+        let mut ends = vec![index(zlo)];
+        if index(zhi) != ends[0] {
+            ends.push(index(zhi));
+        }
+        for i in ends {
+            let [za, zb] = self.bin(i);
+            let (p, q) = (za.max(zlo), zb.min(zhi));
+            // Spanned whole: the cell's bounds already hold it.
+            if q <= p || (p == za && q == zb) {
+                continue;
+            }
+            let (Some(hp), Some(hq)) = (
+                capsule_min_r(a, b, shrunk, p),
+                capsule_min_r(a, b, shrunk, q),
+            ) else {
+                continue;
+            };
+            let h = hp.max(hq).max(0.);
+            let c = self.cells[i];
+            if h < c.outer.upper_mm && h.is_finite() {
+                rings.push([p, q, h, self.spec.outer_radius_mm]);
+            }
+        }
+        rings
+    }
+
+    /// The highest radius material may have along z, outside: pieces `[z0,
+    /// z1, r]` tiling the stock's length in order, 0 where a bin holds no
+    /// material. A bin's outer upper bound, lowered within it where removed
+    /// rings reach from below that bound up through it (`line_rings`).
+    pub fn outer_top(&self) -> Vec<[f64; 3]> {
+        let n = self.cells.len();
+        let cell = self.spec.cell_mm;
+        // The rings meeting each bin, by bin.
+        let mut meets: Vec<(usize, usize)> = vec![];
+        for (k, r) in self.rings.iter().enumerate() {
+            let first = ((r[0] - self.spec.z_min_mm) / cell).floor().max(0.) as usize;
+            let last = (((r[1] - self.spec.z_min_mm) / cell).ceil().max(0.) as usize).min(n);
+            for i in first..last {
+                meets.push((i, k));
+            }
+        }
+        meets.sort_unstable();
+        let mut pieces = vec![];
+        let mut m = 0;
+        for (i, c) in self.cells.iter().enumerate() {
+            let [za, zb] = self.bin(i);
+            let holds = |top: f64| if top > c.inner.lower_mm { top } else { 0. };
+            while m < meets.len() && meets[m].0 < i {
+                m += 1;
+            }
+            let mut here = vec![];
+            while m < meets.len() && meets[m].0 == i {
+                let r = self.rings[meets[m].1];
+                if r[1] > za && r[0] < zb {
+                    here.push(r);
+                }
+                m += 1;
+            }
+            if here.is_empty() {
+                pieces.push([za, zb, holds(c.outer.upper_mm)]);
+                continue;
+            }
+            let mut cuts = vec![za, zb];
+            cuts.extend(
+                here.iter()
+                    .flat_map(|r| [r[0], r[1]])
+                    .filter(|z| *z > za && *z < zb),
+            );
+            cuts.sort_by(f64::total_cmp);
+            cuts.dedup();
+            for w in cuts.windows(2) {
+                let (s, t) = (w[0], w[1]);
+                // Down through every ring spanning [s, t] that reaches the
+                // top found so far (each step lowers it: this ends).
+                let mut top = c.outer.upper_mm;
+                while let Some(r) = here
+                    .iter()
+                    .find(|r| r[0] <= s && r[1] >= t && r[2] < top && r[3] >= top)
+                {
+                    top = r[2];
+                }
+                pieces.push([s, t, holds(top)]);
+            }
+        }
+        pieces
+    }
+
     /// The cell changes that turn this stock into `after` (same spec), in
     /// ascending index order.
     pub fn changes_to(&self, after: &TurnStock) -> Vec<TurnChange> {
@@ -909,6 +1038,69 @@ mod tests {
             start: [a[0], 0., a[1]],
             end: [b[0], 0., b[1]],
         }
+    }
+
+    #[test]
+    fn a_wall_inside_a_bin_is_kept_where_it_is() {
+        // #509: a groove plunged with its wall 0.00106 mm in front of the
+        // bin boundary at z -22 (bins of 0.5 mm from z -50).
+        let mut s = TurnStock::new(spec()).unwrap();
+        let (rn, wall) = (0.2, -21.99894);
+        let plunge = line([20.5, wall + rn], [5. + rn, wall + rn]);
+        s.apply(&s.preview(&plunge, rn, TurnSide::Outer, 1e-4).unwrap())
+            .unwrap();
+        let bin = 56; // [-22, -21.5]
+        assert_eq!(s.bin(bin), [-22., -21.5]);
+        // The cell keeps the sliver's height over its whole length...
+        assert_eq!(s.cells()[bin].outer.upper_mm, 20.);
+        // ...and the ring says what the plunge certainly cut beside it.
+        let rings = s.line_rings(&plunge, rn, TurnSide::Outer, 0.);
+        assert_eq!(rings.len(), 1, "{rings:?}");
+        let [p, q, h, top] = rings[0];
+        assert!((p - wall).abs() < 1e-8, "{rings:?}");
+        assert!(
+            (q - (wall + 2. * rn)).abs() < 1e-8 && top == 20.,
+            "{rings:?}"
+        );
+        // The nose centre's radius, but for the hair the ring is kept
+        // inside the capsule's end by (the cap's lower boundary there).
+        assert!(h <= 5. + rn && h > 5. + rn - 1e-4, "{rings:?}");
+        // Sound: everywhere in the ring the capsule reaches at least as
+        // low as the ring's floor.
+        let (a, b) = ([20.5, wall + rn], [5. + rn, wall + rn]);
+        for k in 0..=1000 {
+            let z = p + (q - p) * k as f64 / 1000.;
+            assert!(capsule_min_r(a, b, rn, z).unwrap() <= h + 1e-12, "{z}");
+        }
+        for r in &rings {
+            s.remove_ring([r[0], r[1]], [r[2], r[3]]);
+        }
+        let top = s.outer_top();
+        let at = |z: f64| top.iter().find(|t| t[0] <= z && z < t[1]).unwrap()[2];
+        assert_eq!(at(-21.9995), 20.);
+        assert_eq!(at(-21.99), h);
+        assert_eq!(at(-21.6), h);
+        assert_eq!(at(-21.55), 20.);
+        assert_eq!(at(-25.), 20.);
+        // Pieces tile the stock in order.
+        assert_eq!(top[0][0], -50.);
+        assert_eq!(top.last().unwrap()[1], 0.);
+        assert!(top.windows(2).all(|w| w[0][1] == w[1][0]));
+        // The volume's bounds still hold the true remaining volume (the bar
+        // less the plunge's slot, at least the ring's part of it).
+        let [lower, upper] = s.volume();
+        assert!(lower <= upper);
+        // Nothing is made of an arc, an inside tool or too wide a slack.
+        let arc = Curve::Arc {
+            start: [20.5, 0., wall + rn],
+            end: [20.5, 0., wall + rn],
+            center: [20., 0., wall + rn],
+            plane: Plane::Xz,
+            sweep_rad: 0.1,
+        };
+        assert!(s.line_rings(&arc, rn, TurnSide::Outer, 0.).is_empty());
+        assert!(s.line_rings(&plunge, rn, TurnSide::Inner, 0.).is_empty());
+        assert!(s.line_rings(&plunge, rn, TurnSide::Outer, rn).is_empty());
     }
 
     #[test]

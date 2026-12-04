@@ -872,6 +872,26 @@ fn bore_envelope(job: &TurningJob) -> Result<Option<Envelope>, String> {
 
 /// The upper boundary of the stock's possible material as an envelope.
 fn stock_envelope(stock: &TurnStock) -> Envelope {
+    if stock.rings().is_empty() {
+        return bins_envelope(stock);
+    }
+    // Within a bin, rings certainly removed (#509) may lower it in part.
+    let mut points: Vec<[f64; 2]> = vec![];
+    for [z0, z1, r] in stock.outer_top() {
+        match points.len() {
+            n if n >= 2 && points[n - 1][1] == r && points[n - 1][0] == z0 => points[n - 1][0] = z1,
+            _ => {
+                points.push([z0, r]);
+                points.push([z1, r]);
+            }
+        }
+    }
+    Envelope::new(points)
+}
+
+/// The stock's outer upper bound per bin alone, without the rings that
+/// lower it within a bin.
+fn bins_envelope(stock: &TurnStock) -> Envelope {
     runs(stock, |c| {
         if c.outer.upper_mm > c.inner.lower_mm {
             c.outer.upper_mm
@@ -1846,6 +1866,11 @@ impl Planner<'_> {
                             step.slack,
                         )?;
                         after.apply(&changes)?;
+                        // Where it covers a bin in part, what it certainly
+                        // cleared there (#509).
+                        for r in after.line_rings(&c, tool.rn, side, step.slack) {
+                            after.remove_ring([r[0], r[1]], [r[2], r[3]]);
+                        }
                     }
                     // With a size tolerance (#113): material may be gone
                     // wherever the largest insert's sides sweep (nothing
@@ -1890,13 +1915,27 @@ impl Planner<'_> {
                             step.slack,
                         )?;
                         after.apply(&changes)?;
+                        // Where it covers a bin in part, what it certainly
+                        // cleared there (#509).
+                        for r in after.line_rings(&c, tool.rn, side, step.slack) {
+                            after.remove_ring([r[0], r[1]], [r[2], r[3]]);
+                        }
                     }
                 }
             }
             // The holder against the stock this step leaves (a rapid: the
             // stock as it is). Where it is while the step cuts is checked
             // further down.
-            let stock = stock_envelope(&after);
+            // Asked whether stock stands beside a pose (`beside_stock`,
+            // #425: a finish feeds out up a wall it ends against), the bins
+            // alone answer: a wall a pass ended against inside a bin stands
+            // there, beside the nose, however exactly its face is known
+            // (#509 keeps it in the move checks).
+            let stock = if self.asking.is_some() {
+                bins_envelope(&after)
+            } else {
+                stock_envelope(&after)
+            };
             let open = stock_bore(&after);
             let holder_hit = holder
                 .iter()
@@ -6901,6 +6940,141 @@ mod tests {
             surface_speed_m_min: None,
         });
         j
+    }
+
+    /// A 1/2-13 thread run out into a relief groove whose chuck-side wall
+    /// stands `short` in front of a stock bin boundary (z -22), as an inch
+    /// control's rounding posts it (#509: Z-0.8661 in is z -21.99894).
+    fn relief_thread_job(short: f64) -> TurningJob {
+        let mut j = job();
+        let wall = -22. + short;
+        j.stock.outer_radius_mm = 10.;
+        j.tolerance_mm = 0.00254;
+        j.part.points = vec![
+            [0., 0., 0.],
+            [6.35, 0., 0.],
+            [6.35, -19., 0.],
+            [5., -19., 0.],
+            [5., wall, 0.],
+            [9., wall, 0.],
+            [9., -35., 0.],
+        ];
+        j.operations.truncate(3); // face, rough, finish
+        if let TurnOperation::Finish { z_to_mm, .. } = &mut j.operations[2] {
+            *z_to_mm = Some(-19.);
+        }
+        j.tools.push(TurnToolSetting {
+            tool: test_tool(
+                "groove2".into(),
+                Insert::Groove {
+                    width_mm: 2.,
+                    depth_mm: 6.,
+                },
+                0.2,
+                TurnSide::Outer,
+                Hand::Right,
+                2.,
+                60.,
+                0.,
+            ),
+            number: 2,
+            offset: 2,
+            carriage_to_tip_mm: None,
+        });
+        // A threading tool whose holder starts 2 mm above the tooth's tip
+        // nose center and 1.7 mm toward the chuck from it.
+        let mut thread = test_tool(
+            "thread60".into(),
+            Insert::Thread {
+                profile_angle_deg: 60.,
+                depth_mm: 1.95,
+            },
+            0.05,
+            TurnSide::Outer,
+            Hand::Right,
+            16.,
+            60.,
+            0.,
+        );
+        thread.holder = head_ahead(1.7, 2.);
+        j.tools.push(TurnToolSetting {
+            tool: thread,
+            number: 3,
+            offset: 3,
+            carriage_to_tip_mm: None,
+        });
+        j.operations.push(TurnOperation::Groove {
+            id: "groove".into(),
+            tool: "groove2".into(),
+            z_from_mm: -19.,
+            z_to_mm: wall,
+            bottom_radius_mm: 5.,
+            peck_mm: None,
+            overlap_mm: 0.2,
+            feed_mm_rev: 0.05,
+            rpm: 800.,
+            surface_speed_m_min: None,
+        });
+        let pitch = 25.4 / 13.;
+        j.operations.push(TurnOperation::Thread {
+            id: "thread".into(),
+            tool: "thread60".into(),
+            z_start_mm: 0.,
+            z_end_mm: -20.5,
+            major_radius_mm: 6.35,
+            pitch_mm: pitch,
+            // ASME B1.1: external UN thread depth 0.61343 P.
+            depth_mm: 0.61343 * pitch,
+            passes: 6,
+            infeed_angle_deg: 29.5,
+            spring_passes: 1,
+            rpm: 600.,
+            surface_speed_m_min: None,
+        });
+        j
+    }
+
+    #[test]
+    fn a_wall_a_rounding_short_of_a_bin_boundary_keeps_its_place_in_the_stock() {
+        // #509: the groove's wall 0.00106 mm in front of the bin boundary at
+        // z -22. The bin [-22, -21.75] keeps that sliver at the shoulder's
+        // height, but the rest of the bin is certainly cut to the groove:
+        // the threading holder, 0.077 mm clear of the wall, is not refused.
+        let on_boundary = plan(&relief_thread_job(0.)).unwrap();
+        let plan = plan(&relief_thread_job(0.00106)).unwrap();
+        assert!(
+            plan.reports.last().unwrap().min_holder_clearance_mm > 0.,
+            "{:?}",
+            plan.reports.last()
+        );
+        // What the stock may still hold there: the sliver at its height,
+        // the groove beside it no higher than its corner nose's center.
+        let top = plan.stock.outer_top();
+        let at = |z: f64| {
+            top.iter()
+                .find(|p| p[0] <= z && z < p[1])
+                .map(|p| p[2])
+                .unwrap()
+        };
+        assert!(at(-21.9995) > 8.9, "{top:?}");
+        assert!(at(-21.99) <= 5.2 + 1e-9, "{top:?}");
+        assert!(at(-21.8) <= 5.2 + 1e-9, "{top:?}");
+        // The cells themselves are what they were: the bin's bounds hold
+        // for its whole length.
+        let bin = ((-21.9 - plan.stock.spec().z_min_mm) / plan.stock.spec().cell_mm) as usize;
+        assert!(plan.stock.cells()[bin].outer.upper_mm > 8.9);
+        assert!(on_boundary.stock.cells()[bin].outer.upper_mm <= 5.2 + 1e-9);
+        // The thread really is run out past a holder's reach: ending it
+        // 0.1 mm nearer the shoulder puts the holder over it.
+        let mut over = relief_thread_job(0.00106);
+        if let Some(TurnOperation::Thread { z_end_mm, .. }) = over.operations.last_mut() {
+            *z_end_mm = -20.6;
+        }
+        assert!(
+            plan_err(&over).contains("holder would hit"),
+            "{}",
+            plan_err(&over)
+        );
     }
 
     #[test]
