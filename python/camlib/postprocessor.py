@@ -1046,10 +1046,10 @@ class Machine:
             data['dialect'].pop('beam_mark')
         if not data['dialect']['arc_word_mismatch_mm']:
             data['dialect'].pop('arc_word_mismatch_mm')
-        if data['dialect']['compensated_axial_blocks'] is None:
-            data['dialect'].pop('compensated_axial_blocks')
         if data['dialect']['compensation_amount_word'] is None:
             data['dialect'].pop('compensation_amount_word')
+        if data['dialect']['compensated_axial_blocks'] is None:
+            data['dialect'].pop('compensated_axial_blocks')
         return data
 
     def schedule(self, program, *, adjust_feeds=True, cancel=None):
