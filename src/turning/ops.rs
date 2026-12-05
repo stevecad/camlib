@@ -11118,6 +11118,7 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                 0.8,
                 [5_f64.to_radians(), std::f64::consts::FRAC_PI_2],
                 window,
+                j.tolerance_mm,
             );
             let original = reach.path.clone();
             let crossed =
