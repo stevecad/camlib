@@ -941,8 +941,38 @@ ends (out). Where the wall curves towards the cutter there (a round bore, a
 rounded pocket corner, a notch) a straight lead leaves it at once and would cut
 the part: the operation is then refused before any motion, naming the loop and
 the lead, where it would cut, and the longest straight lead that fits there (to
-the micrometre), or that none does and the lead should be 0. Arc leads,
-tangent to the wall, are not available yet (#510). `cutting_sense` is `"climb"`
+the micrometre), or that none does and the lead should be 0.
+
+An arc lead (#510) fits where a straight one cannot:
+`lead_in_arc=ArcLead(radius_mm, sweep_deg=90)` (and `lead_out_arc`) puts a
+tangent arc of that radius and sweep (more than 0, at most 180 degrees)
+between the loop and the straight lead, on the side away from the part; the
+straight part (`lead_in_mm` / `lead_out_mm`, 0 for none) is tangent to the
+arc's far end. The lead-in runs the straight part, then the arc onto the
+wall; the lead-out the arc, then the straight part. Inside a round bore an
+arc of a radius smaller than the tool centre's circle lies within it, where a
+straight lead leaves it at once. These are the arc leads of established CAM
+(Autodesk Fusion, "2D Contour reference", Linking tab: "Horizontal Lead-In
+Radius", "Lead-In Sweep Angle" and the "Linear Lead-In Distance" tangent to
+the arc). The arcs are cut as arcs (G2/G3 where the machine has arcs) and
+checked like the rest of the path; an arc that would cut the part is refused
+before any motion, naming the loop and the lead and either the largest radius
+of that sweep that fits or, where the arc fits and its straight part does
+not, the longest straight part. `Chamfer` takes the same `lead_in_arc` and
+`lead_out_arc`. With `compensation="wear"` the controller turns compensation
+on with the lead-in's straight part and off with the lead-out's, after its
+arc: compensation is started and cancelled only in a straight move (FANUC
+alarm PS0034, "NO CIRC ALLOWED IN ST-UP/EXT BLK": start-up or cancel in
+G02/G03), so arc leads need both straight parts there.
+
+The offset can start a loop at a corner of the tool path (a pocket corner
+exactly the cutter's radius, a notch the cutter bridges), where no lead of
+any shape fits. Where the leads at a loop's own start would cut the part,
+the loop starts in the middle of one of its edges instead, the longest
+first, where both leads are proven clear by the same check (as a machinist
+enters a wall mid-edge); the path is the same and the move is reported in
+`diagnostics`. Only a loop with no such edge is refused as above.
+`cutting_sense` is `"climb"`
 (default) or `"conventional"` for a clockwise spindle; `reverse` overrides it
 with an explicit loop direction.
 
@@ -3463,7 +3493,13 @@ outside and in the bore; definite or possible) and per declared face groove
 reported, not refused: a sharp inside corner keeps the nose radius, a
 roughing setup its allowance.
 
-- `TurnFace(z_mm, stepdown_mm)`: passes across the axis down to `z_mm`.
+- `TurnFace(z_mm, stepdown_mm)` divides the facing allowance into equal rough
+  passes within the specified maximum depth. To reserve stock for a finishing
+  pass, supply both `finish_depth_mm` and `finish_feed_mm_rev`. The final radial
+  cut uses that feed and the insert withdraws axially off the finished face.
+  With constant surface speed, feed per revolution maintains the declared pitch
+  as the spindle reaches its RPM limit. The operation uses the setup's existing
+  spindle limit throughout. See [Haas lathe G72 and G70](https://www.haascnc.com/service/codes-settings.type=gcode.machine=lathe.value=G72.html).
 - `TurnRough(depth_of_cut_mm, allowance_mm, retract_mm)`: axial passes (G71
   type I; type II behind a larger front, below), each ending where the part
   plus allowance is reached, retracting
@@ -3620,6 +3656,20 @@ roughing setup its allowance.
   depth; the first peck counts from the face in hand on the axis, #468).
   The point and body stay inside the `bore`, the holder clear of the
   stock; the stock's hole (inner bounds, cone at the bottom) is updated.
+  Use `peck_schedule=PeckSchedule(first_mm, decrement_mm, minimum_mm)` for
+  progressively shorter pecks with a declared minimum. Both modes normally
+  withdraw to clearance between pecks. If the setup's ordinary flood-on command
+  supplies coolant through the drill, declare `through_tool_flood=True` and
+  `chip_break_lift_mm` to withdraw by that distance between cuts. The final
+  retract always clears the hole. Select these depths for the installed drill,
+  material and coolant delivery. Each peck is written as checked motion.
+  See the [Haas lathe G83 cycle](https://www.haascnc.com/service/codes-settings.type=gcode.machine=lathe.value=G83.html)
+  and [Haas high-speed peck guidance](https://www.haascnc.com/reference-container/haas-tooling-references/PLP/High-Speed_Peck_Drilling_banner/High-Speed_Peck_Drilling.html).
+  `TurnDrill.conical_spot(id, tool, face_z_mm, diameter_mm, feed_mm_rev=..., rpm=...)`
+  sets the tip depth from the included point angle. The planner checks that
+  depth and diameter against the drill installed in the job. This geometry
+  applies to a single cone, including a spot drill. A pilot plus countersink
+  requires a tool model that represents both cutting surfaces.
 - `TurnBoreRough(z_end_mm, depth_of_cut_mm=1.5, allowance_mm=0.2,
   retract_mm=0.5)`: inside roughing with a boring tool: axial passes opening
   the hole already there (stock bore or drilled) by at most the depth of
@@ -4266,12 +4316,12 @@ tool.validate()   # the meshes, the placement and the insert cross-check
   compared: `without_insert_reason=` (`TurningModelWithoutInsert(reason=)`)
   states where its placement comes from, and the check is then the
   caller's.
-  The projected **convex envelopes of the whole insert** are also compared
-  in both directions, including the mesh error. This check currently requires
-  a single convex declared insert body. Nonconvex or multi-piece declared
-  inserts refuse: a convex hull can hide extra model material in a notch.
-  Full nonconvex comparison is tracked in #331. An envelope comparison does
-  not prove that internal reliefs or holes in a model match the declaration.
+  The engine compares the projection of the model's triangles with the
+  declared insert pieces in both directions. It checks whole triangles across
+  piece boundaries, including the sides of notches and projected openings.
+  It refuses a discrepancy outside the allowance or a comparison it cannot
+  certify. Relief hidden behind the projected surface still needs the separate
+  assembly collision check.
   Its allowance propagates the same
   declared position and edge-angle bounds to the full insert's extent
   (`position_tolerance_mm + 2 R sin(edge_angle_tolerance_deg / 2)`). Nothing
