@@ -2664,7 +2664,26 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
     lead-in's kerf and the pierce crater (half a kerf and
     `pierce_clearance_mm` round the pierce). A dogleg that runs back along the
     lead-in (60 degrees in, 120 out ends on the pierce point) is refused,
-    naming the loop and what to change (#486). An in-line lead-out is the
+    naming the loop and what to change (#486). Every lead-out shape is held
+    to the same rule (#524): a square `Lead.line` back along a square lead-in,
+    a `Lead.arc` half turn mirroring the lead-in's (ending on its pierce
+    point), or a lead-out shortened to fit a small hole whose end lies in the
+    pierce crater is refused, saying how much further it must end. The arc's
+    "kerf has left the loop's" point is where its centre line is a kerf from
+    the loop's tangent; a lead-out that never gets that far is held only to
+    the pierce crater, over its last kerf width. In a hole whose leads the
+    planner fitted to it (shortened to the hole, or pierced at its centre),
+    a lead-out that still cannot end on plate has its straight part
+    shortened (to 3/4, 1/2, 1/4 or 1/10: a part of the lead-out already
+    proven clear) until it does; where none does, the hole is cut without
+    one (Hypertherm FAQ "How can I cut better holes?": "Don't program a
+    lead-out; instead, use an overburn technique ... staying on the hole
+    radius"). Both are reported in `diagnostics`. With cutter compensation,
+    which goes off over the lead-out's straight part, a hole with no such
+    lead-out is refused. A lead-out as declared
+    (an outline, or a hole large enough for its leads) is refused, saying
+    what to change; in a hole, `lead_out=Lead(0, 0)` programs none. An
+    in-line lead-out is the
     in-line overrun along the cut. An in-line lead-in belongs at a corner (below): on a straight edge its pierce would lie on
     the kerf path, against the part, and is refused by the pierce clearance.
   - `Lead.arc(radius_mm, sweep_deg)`: a tangent arc of that sweep, more than 0
@@ -3185,7 +3204,22 @@ earlier chucking left) is compared stretch by stretch, with the setup's
 bore certainly smaller than the hole the stock already has there (a tube
 whose hole is larger than the part's bore) is refused before any move (`the
 part's bore is radius 12.5 between z -30 and z -29.75, but the stock already
-has a hole of radius 14 there`): no cut fills it.
+has a hole of radius 14 there`): no cut fills it. Where the part is solid
+on the axis, so is the stock to be (#483): a part with no `bore` has no hole
+open at its front face, and a `bore` that ends on the axis in front of the
+back face (a drill point, a flat or round bottom) is a blind hole, solid
+behind its deepest point. A stock hole certainly open just behind the front
+face, or just behind that deepest point, more than `tolerance_mm` across
+where the part is solid, is refused before any move (`the part declares no
+bore, so it is solid across the axis behind its front face (z 0) out to
+radius 20, but the stock already has a hole of radius 5 between z -0.25 and
+z 0`). Only that is certain: the one hole a setup cannot declare, one bored
+from the part's other end (`turning_section(...).back_bore`, turned in the
+chucking that holds this end), opens at the back face and ends behind solid
+material, so stock carrying such a hole (a second chucking after the hole
+was bored) is not refused for it. A `bore` whose last point is off the axis
+in front of the back face does not say what lies behind that point; the
+stock is not compared there (the tools' checks still treat it as closed).
 
 A `bore` whose deepest point is on the part's back face (within the setup's
 `tolerance_mm`) goes through the part: past it there is no part, so a
@@ -3574,8 +3608,9 @@ roughing setup its allowance.
   any stretch that opens out toward the chuck more steeply than the insert
   trails its nose, or closes in more steeply than it leads), the path is
   bridged as `TurnFinish` bridges an outside profile (#458): the nose
-  leaves the wall along the steepest line the insert follows and comes back
-  to the bore where that line meets it, never outside the path. The angles
+  leaves the wall along the steepest line the insert follows (less the turn
+  the posted words' rounding could give it, as `TurnFinish`'s, #526) and
+  comes back to the bore where that line meets it, never outside the path. The angles
   are the insert's own, with its body below the cutting face taken as the
   move checks take it in a bore (its radial image). The bore under a bridge
   is left for another tool (a grooving tool) and listed in
@@ -3608,7 +3643,22 @@ roughing setup its allowance.
   are those `TurnRough` goes over a front with, derived from the insert
   and its body as the move checks model them: across such a line the nose
   is the insert's lowest point, so a nose centre on or above every such
-  line drawn from the path keeps the whole insert out of the part. The
+  line drawn from the path keeps the whole insert out of the part. Each
+  bridge is laid a little shallower than that angle (#526): the program
+  states its ends to within the setup's `tolerance_mm` on each axis, which
+  can turn a bridge of length L by up to asin(2 √2 tolerance / L), so it is
+  planned that much shallower and its posted words never describe a steeper
+  descent (or climb) than the insert follows; planned at exactly the angle,
+  a bridge rounded a hair steeper was refused in the posted program's
+  replay for the insert's back. With a 1 µm tolerance that is under 0.02
+  degrees for a bridge 10 mm long; it leaves a little more of the profile
+  under the bridge, reported as the rest. Where no such angle above the
+  axis exists (a bridge no longer than 2 √2 tolerance, or an insert that
+  follows less than that turn), the bridge runs parallel to the axis: its
+  ends have the same radius, posted as the same word. That
+  takes the posted words to be within the setup's tolerance, as the
+  posted program's replay does where it refuses a move for the control's
+  resolution ("use more decimals"). The
   bridge never passes below the path, and every move is still checked,
   with no tolerance relaxed. A groove, an undercut or a wall facing the
   chuck under a bridge is left: the report lists the profile's z ranges
