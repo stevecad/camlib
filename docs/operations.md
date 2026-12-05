@@ -989,6 +989,21 @@ depend on where a loop starts and which way it is cut, and a point does not.
   tool enters and leaves. Both refusals name the points.
 - `positions_mm` cannot be combined with `count` or `spacing_mm`.
 
+`protect=` (a planar region) declares material beside the contour that must
+stand but is not contoured (#521): a neighbouring pocket's walls, other
+islands, or the part's whole section at the floor. Without it the stock beside
+the band is the contour's to cut: contouring an island 4 mm from a pocket wall
+with a 6 mm cutter cuts 2 mm into the wall, because in the stock model that
+wall is uncut stock like the gap. `protect` is taken to stand over the stock's
+whole height, and every path and lead is held off it by the same continuous
+protected-part admission as `region`. A contour whose cutter would reach into
+it is refused before any move, naming the loop, the point and how deep (the
+cutter's radius less the exact distance from its path to the protected
+boundary), and the largest cutter diameter that fits every loop; a path the
+admission cannot prove clear is refused as such ("cannot prove"), as a
+`Chamfer` is beside standing stock (#515). `limits` (avoid areas) remain the
+way to lift over areas instead.
+
 `entry=RampEntry(angle_deg)` replaces the plunge at the start of each pass by
 one continuous ramp around each loop, from the stock top to the floor (see
 [Ramp entry](#ramp-entry-rampentry)), at no more than the angle and no more
@@ -2664,7 +2679,26 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
     lead-in's kerf and the pierce crater (half a kerf and
     `pierce_clearance_mm` round the pierce). A dogleg that runs back along the
     lead-in (60 degrees in, 120 out ends on the pierce point) is refused,
-    naming the loop and what to change (#486). An in-line lead-out is the
+    naming the loop and what to change (#486). Every lead-out shape is held
+    to the same rule (#524): a square `Lead.line` back along a square lead-in,
+    a `Lead.arc` half turn mirroring the lead-in's (ending on its pierce
+    point), or a lead-out shortened to fit a small hole whose end lies in the
+    pierce crater is refused, saying how much further it must end. The arc's
+    "kerf has left the loop's" point is where its centre line is a kerf from
+    the loop's tangent; a lead-out that never gets that far is held only to
+    the pierce crater, over its last kerf width. In a hole whose leads the
+    planner fitted to it (shortened to the hole, or pierced at its centre),
+    a lead-out that still cannot end on plate has its straight part
+    shortened (to 3/4, 1/2, 1/4 or 1/10: a part of the lead-out already
+    proven clear) until it does; where none does, the hole is cut without
+    one (Hypertherm FAQ "How can I cut better holes?": "Don't program a
+    lead-out; instead, use an overburn technique ... staying on the hole
+    radius"). Both are reported in `diagnostics`. With cutter compensation,
+    which goes off over the lead-out's straight part, a hole with no such
+    lead-out is refused. A lead-out as declared
+    (an outline, or a hole large enough for its leads) is refused, saying
+    what to change; in a hole, `lead_out=Lead(0, 0)` programs none. An
+    in-line lead-out is the
     in-line overrun along the cut. An in-line lead-in belongs at a corner (below): on a straight edge its pierce would lie on
     the kerf path, against the part, and is refused by the pierce clearance.
   - `Lead.arc(radius_mm, sweep_deg)`: a tangent arc of that sweep, more than 0
@@ -3185,7 +3219,22 @@ earlier chucking left) is compared stretch by stretch, with the setup's
 bore certainly smaller than the hole the stock already has there (a tube
 whose hole is larger than the part's bore) is refused before any move (`the
 part's bore is radius 12.5 between z -30 and z -29.75, but the stock already
-has a hole of radius 14 there`): no cut fills it.
+has a hole of radius 14 there`): no cut fills it. Where the part is solid
+on the axis, so is the stock to be (#483): a part with no `bore` has no hole
+open at its front face, and a `bore` that ends on the axis in front of the
+back face (a drill point, a flat or round bottom) is a blind hole, solid
+behind its deepest point. A stock hole certainly open just behind the front
+face, or just behind that deepest point, more than `tolerance_mm` across
+where the part is solid, is refused before any move (`the part declares no
+bore, so it is solid across the axis behind its front face (z 0) out to
+radius 20, but the stock already has a hole of radius 5 between z -0.25 and
+z 0`). Only that is certain: the one hole a setup cannot declare, one bored
+from the part's other end (`turning_section(...).back_bore`, turned in the
+chucking that holds this end), opens at the back face and ends behind solid
+material, so stock carrying such a hole (a second chucking after the hole
+was bored) is not refused for it. A `bore` whose last point is off the axis
+in front of the back face does not say what lies behind that point; the
+stock is not compared there (the tools' checks still treat it as closed).
 
 A `bore` whose deepest point is on the part's back face (within the setup's
 `tolerance_mm`) goes through the part: past it there is no part, so a
@@ -3395,7 +3444,13 @@ outside and in the bore; definite or possible) and per declared face groove
 reported, not refused: a sharp inside corner keeps the nose radius, a
 roughing setup its allowance.
 
-- `TurnFace(z_mm, stepdown_mm)`: passes across the axis down to `z_mm`.
+- `TurnFace(z_mm, stepdown_mm)` divides the facing allowance into equal rough
+  passes within the specified maximum depth. To reserve stock for a finishing
+  pass, supply both `finish_depth_mm` and `finish_feed_mm_rev`. The final radial
+  cut uses that feed and the insert withdraws axially off the finished face.
+  With constant surface speed, feed per revolution maintains the declared pitch
+  as the spindle reaches its RPM limit. The operation uses the setup's existing
+  spindle limit throughout. See [Haas lathe G72 and G70](https://www.haascnc.com/service/codes-settings.type=gcode.machine=lathe.value=G72.html).
 - `TurnRough(depth_of_cut_mm, allowance_mm, retract_mm)`: axial passes (G71
   type I; type II behind a larger front, below), each ending where the part
   plus allowance is reached, retracting
@@ -3493,11 +3548,6 @@ roughing setup its allowance.
   round groove of its radius, `z_from_mm`..`z_to_mm` the arc's centre ±
   that radius and `bottom_radius_mm` its lowest radius, is one plunge with
   the nose on the arc. Its moves are lines, as every blade's are.
-  Each plunge (grooving and parting off) feeds from one `clearance_mm` over
-  the stock in hand under the blade, where a rapid down to there from over
-  the bar passes every rapid's checks (otherwise from over the bar, as
-  before), and its pecks count from that stock: none is fed in air above a
-  diameter an earlier operation turned (#468).
   For a wide radial groove, `alternate_plunges=True` cuts the even-numbered
   stations before removing the ribs between them. To machine the floor with
   axial passes instead, declare the installed blade's allowable radial depth
@@ -3513,7 +3563,11 @@ roughing setup its allowance.
   side of the blade follows that edge at the plunge feed. Rounded portions
   use tangent segments on the open side, checked to half the setup
   tolerance. The full blade and holder are checked on each move.
-
+  Each plunge (grooving and parting off) feeds from one `clearance_mm` over
+  the stock in hand under the blade, where a rapid down to there from over
+  the bar passes every rapid's checks (otherwise from over the bar, as
+  before), and its pecks count from that stock: none is fed in air above a
+  diameter an earlier operation turned (#468).
 - `TurnThread(z_start_mm, z_end_mm, major_radius_mm, pitch_mm, depth_mm,
   passes=6, infeed_angle_deg=29.5, spring_passes=1)`: single-point threading
   with a `ThreadInsert` tool, spindle-synchronized passes of constant chip
@@ -3568,6 +3622,20 @@ roughing setup its allowance.
   depth; the first peck counts from the face in hand on the axis, #468).
   The point and body stay inside the `bore`, the holder clear of the
   stock; the stock's hole (inner bounds, cone at the bottom) is updated.
+  Use `peck_schedule=PeckSchedule(first_mm, decrement_mm, minimum_mm)` for
+  progressively shorter pecks with a declared minimum. Both modes normally
+  withdraw to clearance between pecks. If the setup's ordinary flood-on command
+  supplies coolant through the drill, declare `through_tool_flood=True` and
+  `chip_break_lift_mm` to withdraw by that distance between cuts. The final
+  retract always clears the hole. Select these depths for the installed drill,
+  material and coolant delivery. Each peck is written as checked motion.
+  See the [Haas lathe G83 cycle](https://www.haascnc.com/service/codes-settings.type=gcode.machine=lathe.value=G83.html)
+  and [Haas high-speed peck guidance](https://www.haascnc.com/reference-container/haas-tooling-references/PLP/High-Speed_Peck_Drilling_banner/High-Speed_Peck_Drilling.html).
+  `TurnDrill.conical_spot(id, tool, face_z_mm, diameter_mm, feed_mm_rev=..., rpm=...)`
+  sets the tip depth from the included point angle. The planner checks that
+  depth and diameter against the drill installed in the job. This geometry
+  applies to a single cone, including a spot drill. A pilot plus countersink
+  requires a tool model that represents both cutting surfaces.
 - `TurnBoreRough(z_end_mm, depth_of_cut_mm=1.5, allowance_mm=0.2,
   retract_mm=0.5)`: inside roughing with a boring tool: axial passes opening
   the hole already there (stock bore or drilled) by at most the depth of
@@ -3590,8 +3658,9 @@ roughing setup its allowance.
   any stretch that opens out toward the chuck more steeply than the insert
   trails its nose, or closes in more steeply than it leads), the path is
   bridged as `TurnFinish` bridges an outside profile (#458): the nose
-  leaves the wall along the steepest line the insert follows and comes back
-  to the bore where that line meets it, never outside the path. The angles
+  leaves the wall along the steepest line the insert follows (less the turn
+  the posted words' rounding could give it, as `TurnFinish`'s, #526) and
+  comes back to the bore where that line meets it, never outside the path. The angles
   are the insert's own, with its body below the cutting face taken as the
   move checks take it in a bore (its radial image). The bore under a bridge
   is left for another tool (a grooving tool) and listed in
@@ -3624,7 +3693,22 @@ roughing setup its allowance.
   are those `TurnRough` goes over a front with, derived from the insert
   and its body as the move checks model them: across such a line the nose
   is the insert's lowest point, so a nose centre on or above every such
-  line drawn from the path keeps the whole insert out of the part. The
+  line drawn from the path keeps the whole insert out of the part. Each
+  bridge is laid a little shallower than that angle (#526): the program
+  states its ends to within the setup's `tolerance_mm` on each axis, which
+  can turn a bridge of length L by up to asin(2 √2 tolerance / L), so it is
+  planned that much shallower and its posted words never describe a steeper
+  descent (or climb) than the insert follows; planned at exactly the angle,
+  a bridge rounded a hair steeper was refused in the posted program's
+  replay for the insert's back. With a 1 µm tolerance that is under 0.02
+  degrees for a bridge 10 mm long; it leaves a little more of the profile
+  under the bridge, reported as the rest. Where no such angle above the
+  axis exists (a bridge no longer than 2 √2 tolerance, or an insert that
+  follows less than that turn), the bridge runs parallel to the axis: its
+  ends have the same radius, posted as the same word. That
+  takes the posted words to be within the setup's tolerance, as the
+  posted program's replay does where it refuses a move for the control's
+  resolution ("use more decimals"). The
   bridge never passes below the path, and every move is still checked,
   with no tolerance relaxed. A groove, an undercut or a wall facing the
   chuck under a bridge is left: the report lists the profile's z ranges
@@ -4198,12 +4282,12 @@ tool.validate()   # the meshes, the placement and the insert cross-check
   compared: `without_insert_reason=` (`TurningModelWithoutInsert(reason=)`)
   states where its placement comes from, and the check is then the
   caller's.
-  The projected **convex envelopes of the whole insert** are also compared
-  in both directions, including the mesh error. This check currently requires
-  a single convex declared insert body. Nonconvex or multi-piece declared
-  inserts refuse: a convex hull can hide extra model material in a notch.
-  Full nonconvex comparison is tracked in #331. An envelope comparison does
-  not prove that internal reliefs or holes in a model match the declaration.
+  The engine compares the projection of the model's triangles with the
+  declared insert pieces in both directions. It checks whole triangles across
+  piece boundaries, including the sides of notches and projected openings.
+  It refuses a discrepancy outside the allowance or a comparison it cannot
+  certify. Relief hidden behind the projected surface still needs the separate
+  assembly collision check.
   Its allowance propagates the same
   declared position and edge-angle bounds to the full insert's extent
   (`position_tolerance_mm + 2 R sin(edge_angle_tolerance_deg / 2)`). Nothing

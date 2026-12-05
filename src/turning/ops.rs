@@ -158,6 +158,16 @@ pub(crate) fn regroup_region(old: [f64; 2], bound: [f64; 2], to: [f64; 2]) -> [[
 }
 
 impl TurnToolChange {
+    /// The full machine model checks declared carriage routes in axis space.
+    /// A bounded tip displacement does not identify the carriage start of
+    /// the decoded regroup rapid after indexing (docs/machine.md, #431).
+    pub fn check_machine_route(&self) -> Result<(), String> {
+        if matches!(self, Self::CarriageKeptWithin { .. }) {
+            return Err("the machine crash model cannot sweep a bounded lathe tool-change regroup: declare each tool's measured carriage_to_tip_mm and use the exact carriage_kept mode with its complete machine routes".into());
+        }
+        Ok(())
+    }
+
     pub fn is_tip_kept(&self) -> bool {
         *self == Self::TipKept
     }
@@ -316,6 +326,13 @@ impl TurnToolChange {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrillSpot {
+    pub face_z_mm: f64,
+    pub diameter_mm: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TurnOperation {
     /// Face the stock's end down to `z_mm` in passes of `stepdown_mm`, the
@@ -325,6 +342,10 @@ pub enum TurnOperation {
         tool: String,
         z_mm: f64,
         stepdown_mm: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish_depth_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish_feed_mm_rev: Option<f64>,
         feed_mm_rev: f64,
         rpm: f64,
         /// Constant surface speed (G96, m/min) instead of a fixed rpm; `rpm`
@@ -500,6 +521,18 @@ pub enum TurnOperation {
         depth_z_mm: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peck_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peck_schedule: Option<crate::holes::PeckSchedule>,
+        /// A short lift after each intermediate peck (G73-style). Otherwise
+        /// retract to the setup clearance to evacuate the chips.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chip_break_lift_mm: Option<f64>,
+        /// The setup's normal coolant supply goes through this drill.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        through_tool_flood: bool,
+        /// Desired entry diameter at the specified face of a conical spot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spot: Option<DrillSpot>,
         feed_mm_rev: f64,
         rpm: f64,
         /// Constant surface speed (G96, m/min) instead of a fixed rpm; `rpm`
@@ -3181,9 +3214,24 @@ fn ray_meets(p: [f64; 2], d: [f64; 2], seg: &Seg, after: f64) -> Option<(f64, [f
 /// line falling at `limit` to where the path comes up to that line again
 /// (or, where it never does, to the path's last z). `window`: the z range
 /// where the path is followed; a bridge wholly outside it is not made.
-fn bridge_falls(path: &[Stretch], limit: f64, [lo, hi]: [f64; 2]) -> Vec<Stretch> {
+///
+/// Posted with rounded words (#526): the program states each end of a
+/// bridge to within `rounding` on each axis (the setup's tolerance), so the
+/// posted bridge's direction may differ from the planned one by up to
+/// asin(2 sqrt(2) rounding / length). Planned at exactly `limit`, rounding
+/// that made it a hair steeper turned the insert's trailing side from
+/// parallel to the move to leading it, and the posted program's replay
+/// then refused what the plan released. Each bridge therefore falls at
+/// `limit` less that angle for its own length: whatever the rounding, its
+/// posted words describe no steeper a descent than the insert follows. A
+/// shallower line from the same point stays over the path the steeper one
+/// did (it meets the path where it comes back up, later), so the bridge
+/// still never passes below the path; it leaves a little more of the
+/// profile, reported as the rest. Where no angle above the axis holds (a
+/// bridge too short for its rounding, or a limit smaller than the turn),
+/// the bridge runs parallel to the axis, which is posted exactly so.
+fn bridge_falls(path: &[Stretch], limit: f64, [lo, hi]: [f64; 2], rounding: f64) -> Vec<Stretch> {
     let n = path.len();
-    let d = [-limit.cos(), -limit.sin()];
     let mut out = vec![];
     let mut i = 0;
     let mut rest = path.first().copied();
@@ -3197,33 +3245,77 @@ fn bridge_falls(path: &[Stretch], limit: f64, [lo, hi]: [f64; 2]) -> Vec<Stretch
             rest = next(&mut out, &mut i);
             continue;
         };
-        // Where the path comes up to the line again: on this segment past
-        // `p` (an arc bending down only leaves its tangent), else on the
-        // first later segment that meets it.
-        let hit = (!tangent)
-            .then(|| ray_meets(p, d, &here.seg, s).map(|(t, q)| (i, here, t, q)))
-            .flatten()
-            .or_else(|| {
-                (i + 1..n).find_map(|j| {
-                    ray_meets(p, d, &path[j].seg, -1.).map(|(t, q)| (j, path[j], t, q))
-                })
-            });
-        let end = match hit {
-            Some((.., q)) => q,
-            None => {
-                let last = path[n - 1].seg.end()[0];
-                if limit.cos() > 1e-12 && last < p[0] {
-                    let k = (p[0] - last) / limit.cos();
-                    [p[0] + k * d[0], p[1] + k * d[1]]
-                } else {
-                    p
+        // Where the path comes up to the line falling at `angle` from `p`
+        // again: on this segment past `p` (an arc bending down only leaves
+        // its tangent, and a shallower line lies above that), else on the
+        // first later segment that meets it; and the bridge's end.
+        let ray = |angle: f64| {
+            let d = [-angle.cos(), -angle.sin()];
+            let hit = (!tangent)
+                .then(|| ray_meets(p, d, &here.seg, s).map(|(t, q)| (i, here, t, q)))
+                .flatten()
+                .or_else(|| {
+                    (i + 1..n).find_map(|j| {
+                        ray_meets(p, d, &path[j].seg, -1.).map(|(t, q)| (j, path[j], t, q))
+                    })
+                });
+            let end = match hit {
+                Some((.., q)) => q,
+                None => {
+                    let last = path[n - 1].seg.end()[0];
+                    if angle.cos() > 1e-12 && last < p[0] {
+                        let k = (p[0] - last) / angle.cos();
+                        [p[0] + k * d[0], p[1] + k * d[1]]
+                    } else {
+                        p
+                    }
                 }
-            }
+            };
+            (hit, end)
         };
+        // How far the posted bridge's direction may turn from the plan's:
+        // each end within `rounding` on each axis moves the bridge's vector
+        // by at most 2 sqrt(2) rounding (with a hair more for the floating
+        // point). None: no angle holds (the bridge is not longer than that).
+        let turn = |end: [f64; 2]| {
+            let length = (end[0] - p[0]).hypot(end[1] - p[1]);
+            let ratio = 2. * std::f64::consts::SQRT_2 * rounding * (1. + 1e-9) / length;
+            (ratio < 1.).then(|| ratio.asin())
+        };
+        let (mut hit, mut end) = ray(limit);
         if p[0] < lo || end[0] > hi {
             // Wholly outside where the path is followed.
             rest = next(&mut out, &mut i);
             continue;
+        }
+        if end != p && rounding > 0. {
+            // The angle for the bridge's own length. A shallower bridge is
+            // no shorter where it comes down on the path's far side, so this
+            // settles at once; it is checked all the same: never steeper
+            // than `limit` less the turn its own length allows. Where no
+            // such angle above the axis exists (a bridge too short, or a
+            // limit smaller than the turn), the bridge runs parallel to the
+            // axis: both its ends have the same radius, which the posted
+            // words state as the same word, so it is posted exactly
+            // parallel, and no steeper than any limit.
+            let mut angle = limit;
+            let mut settled = false;
+            for _ in 0..32 {
+                match turn(end) {
+                    Some(need) if angle <= limit - need => {
+                        settled = true;
+                        break;
+                    }
+                    Some(need) if limit - need > 0. => {
+                        angle = angle.min(limit - need);
+                        (hit, end) = ray(angle);
+                    }
+                    _ => break,
+                }
+            }
+            if !settled && angle != 0. {
+                (hit, end) = ray(0.);
+            }
         }
         out.extend(
             piece_of(&here.seg, (0., here.seg.start()), (s, p)).map(|seg| Stretch {
@@ -3306,13 +3398,24 @@ struct Reach {
 /// Nothing is changed when the insert follows the whole offset (the path
 /// is the same segments). `window`: the z range where the path is followed;
 /// the ranges reported are inside it.
-fn finish_reach(path: Vec<Seg>, d: f64, [fall, climb]: [f64; 2], [lo, hi]: [f64; 2]) -> Reach {
+fn finish_reach(
+    path: Vec<Seg>,
+    d: f64,
+    [fall, climb]: [f64; 2],
+    [lo, hi]: [f64; 2],
+    rounding: f64,
+) -> Reach {
     let stretches: Vec<Stretch> = path
         .iter()
         .map(|&seg| Stretch { seg, bridge: false })
         .collect();
-    let fallen = bridge_falls(&stretches, fall, [lo, hi]);
-    let both = turned_round(&bridge_falls(&turned_round(&fallen), climb, [-hi, -lo]));
+    let fallen = bridge_falls(&stretches, fall, [lo, hi], rounding);
+    let both = turned_round(&bridge_falls(
+        &turned_round(&fallen),
+        climb,
+        [-hi, -lo],
+        rounding,
+    ));
     if both.len() == path.len() && both.iter().zip(&path).all(|(s, seg)| s.seg == *seg) {
         return Reach { path, left: vec![] };
     }
@@ -3427,8 +3530,14 @@ fn across_the_axis(path: &[Seg]) -> Vec<Seg> {
 /// where that line meets it; what lies under that line is left for another
 /// tool. A bore the insert follows wholly keeps its path, segment for
 /// segment.
-fn bore_finish_reach(path: &[Seg], d: f64, limits: [f64; 2], window: [f64; 2]) -> Reach {
-    let Reach { path, left } = finish_reach(across_the_axis(path), d, limits, window);
+fn bore_finish_reach(
+    path: &[Seg],
+    d: f64,
+    limits: [f64; 2],
+    window: [f64; 2],
+    rounding: f64,
+) -> Reach {
+    let Reach { path, left } = finish_reach(across_the_axis(path), d, limits, window, rounding);
     Reach {
         path: across_the_axis(&path),
         left,
@@ -4430,9 +4539,11 @@ impl<'a> TurnSession<'a> {
                 z_mm,
                 stepdown_mm,
                 feed_mm_rev,
+                finish_depth_mm,
+                finish_feed_mm_rev,
                 ..
             } => {
-                let feed = feed_of(*feed_mm_rev)?;
+                let rough_feed = feed_of(*feed_mm_rev)?;
                 // Each fault named with its value and the limit (#478).
                 if !(stepdown_mm.is_finite() && *stepdown_mm > 0.) {
                     return Err(format!(
@@ -4452,9 +4563,57 @@ impl<'a> TurnSession<'a> {
                         "{id}: z_mm {z_mm} is behind the part's front face (z {z_hi}): facing there would cut into the part"
                     ));
                 }
-                let mut z = job.stock.z_max_mm;
-                while z > *z_mm + tol {
-                    z = (z - stepdown_mm).max(*z_mm);
+                let (end_rough, finish_feed) = match (finish_depth_mm, finish_feed_mm_rev) {
+                    (None, None) => (*z_mm, None),
+                    (Some(depth), Some(f)) if depth.is_finite() && *depth > 0. => {
+                        let end = *z_mm + depth;
+                        if end > stock_end || end <= *z_mm {
+                            return Err(format!(
+                                "{id}: finish_depth_mm must fit the stock ahead of the face and give a distinct pass"
+                            ));
+                        }
+                        (end, feed_of(*f)?)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{id}: declare positive finish_depth_mm and finish_feed_mm_rev together"
+                        ));
+                    }
+                };
+                // Equal rough passes leave the stated axial stock for one finish
+                // pass (Haas lathe G72 / G70). The last plane is taken directly
+                // from the declaration to avoid accumulated depth error.
+                let rough_depth = stock_end - end_rough;
+                let count = (rough_depth / stepdown_mm).ceil();
+                if !count.is_finite() || count > 1_000_000. {
+                    return Err(format!(
+                        "{id}: facing exceeds one million rough passes; increase stepdown_mm"
+                    ));
+                }
+                let rough_passes = count as usize;
+                let mut previous = stock_end;
+                for pass in 1..=rough_passes + usize::from(finish_feed.is_some()) {
+                    let finishing = pass > rough_passes;
+                    let z = if finishing {
+                        *z_mm
+                    } else if pass == rough_passes {
+                        end_rough
+                    } else {
+                        stock_end - rough_depth * (pass as f64 / count)
+                    };
+                    if z >= previous {
+                        return Err(format!(
+                            "{id}: face passes do not make representable axial progress"
+                        ));
+                    }
+                    previous = z;
+                    let feed = if finishing { finish_feed } else { rough_feed };
+                    if finishing && job.feed_per_rev && feed_rev != feed {
+                        planner.events.push(Event::FeedPerRev {
+                            mm_rev: feed.unwrap(),
+                        });
+                        feed_rev = feed;
+                    }
                     let u = z + rn;
                     approach(&mut *planner, &mut report, [u, safe_r])?;
                     planner.emit(&geom, &id, [u, 0.], MoveKind::Cut, feed, &mut report)?;
@@ -5595,6 +5754,7 @@ impl<'a> TurnSession<'a> {
                     rn + allowance_mm,
                     bore_follow_limits(&geom, least),
                     [*z_end_mm, f64::INFINITY],
+                    tol,
                 );
                 let finish = |planner: &mut Planner<'_>,
                               report: &mut TurnReport,
@@ -5898,6 +6058,10 @@ impl<'a> TurnSession<'a> {
             TurnOperation::Drill {
                 depth_z_mm,
                 peck_mm,
+                peck_schedule,
+                chip_break_lift_mm,
+                through_tool_flood,
+                spot,
                 feed_mm_rev,
                 ..
             } => {
@@ -5910,57 +6074,74 @@ impl<'a> TurnSession<'a> {
                         "{id}: drilling needs a drill tool and a depth below the stock's end"
                     ));
                 }
-                // On the axis, from in front of the stock, out the same way.
-                approach(&mut *planner, &mut report, [z_start, 0.])?;
-                match peck_mm {
-                    Some(step) if *step > 0. => {
-                        let mut z = z_start;
-                        // The face in hand on the axis (#468), not the
-                        // bar's end before it was faced.
-                        let face = standing_face(&planner.stock, [0., 1e-9])
-                            .map_or(job.stock.z_max_mm, |face| face.min(job.stock.z_max_mm));
-                        while z > depth_z_mm + tol {
-                            let to = (z.min(face) - step).max(*depth_z_mm);
-                            planner.emit(
-                                &geom,
-                                &id,
-                                [to, 0.],
-                                MoveKind::Plunge,
-                                feed,
-                                &mut report,
-                            )?;
-                            planner.emit(
-                                &geom,
-                                &id,
-                                [z_start, 0.],
-                                MoveKind::Rapid,
-                                None,
-                                &mut report,
-                            )?;
-                            if to > depth_z_mm + tol {
-                                // Back in to just above the last depth.
-                                planner.emit(
-                                    &geom,
-                                    &id,
-                                    [to + job.clearance_mm.min(*step) / 2., 0.],
-                                    MoveKind::Rapid,
-                                    None,
-                                    &mut report,
-                                )?;
-                            }
-                            z = to;
-                        }
+                if let Some(spot) = spot {
+                    let (radius, cone_length) = geom.drill.unwrap();
+                    if !spot.face_z_mm.is_finite()
+                        || !spot.diameter_mm.is_finite()
+                        || spot.diameter_mm <= 0.
+                        || spot.diameter_mm > 2. * radius
+                        || (spot.face_z_mm
+                            - cone_length * (spot.diameter_mm / (2. * radius))
+                            - depth_z_mm)
+                            .abs()
+                            > tol
+                    {
+                        return Err(format!(
+                            "{id}: drill spot depth must match its face, diameter and the installed drill point angle"
+                        ));
                     }
-                    Some(_) => return Err(format!("{id}: peck_mm must be positive")),
-                    None => {
-                        planner.emit(
-                            &geom,
-                            &id,
-                            [*depth_z_mm, 0.],
-                            MoveKind::Plunge,
-                            feed,
-                            &mut report,
-                        )?;
+                }
+                if chip_break_lift_mm.is_some() && !through_tool_flood {
+                    return Err(format!(
+                        "{id}: short chip-breaking lifts require through_tool_flood on this drill setup; use full retracts for external coolant"
+                    ));
+                }
+                if peck_mm.is_some() && peck_schedule.is_some() {
+                    return Err(format!("{id}: give peck_mm or peck_schedule, not both"));
+                }
+                if peck_mm.is_some_and(|v| !v.is_finite() || v <= 0.) {
+                    return Err(format!("{id}: peck_mm must be finite and positive"));
+                }
+                if chip_break_lift_mm.is_some_and(|v| !v.is_finite() || v <= 0.)
+                    || (chip_break_lift_mm.is_some()
+                        && peck_mm.is_none()
+                        && peck_schedule.is_none())
+                {
+                    return Err(format!(
+                        "{id}: chip_break_lift_mm needs a positive finite lift and a peck schedule or peck_mm"
+                    ));
+                }
+                // Start counting new material at the face in hand (#468).
+                let face = standing_face(&planner.stock, [0., 1e-9])
+                    .map_or(job.stock.z_max_mm, |face| face.min(job.stock.z_max_mm));
+                let depths = if let Some(schedule) = peck_schedule {
+                    Some(
+                        schedule
+                            .depths(face, *depth_z_mm, tol, planner.cancel)
+                            .map_err(|message| format!("{id}: {message}"))?,
+                    )
+                } else {
+                    None
+                };
+                approach(&mut *planner, &mut report, [z_start, 0.])?;
+                let mut last = face;
+                let mut index = 0;
+                loop {
+                    let to = if let Some(depths) = &depths {
+                        depths.get(index).copied().unwrap_or(*depth_z_mm)
+                    } else if let Some(step) = peck_mm {
+                        let next = (last - step).max(*depth_z_mm);
+                        if next == last && last > *depth_z_mm {
+                            return Err(format!(
+                                "{id}: peck_mm cannot make representable depth progress"
+                            ));
+                        }
+                        next
+                    } else {
+                        *depth_z_mm
+                    };
+                    planner.emit(&geom, &id, [to, 0.], MoveKind::Plunge, feed, &mut report)?;
+                    if to == *depth_z_mm {
                         planner.emit(
                             &geom,
                             &id,
@@ -5969,7 +6150,36 @@ impl<'a> TurnSession<'a> {
                             None,
                             &mut report,
                         )?;
+                        break;
                     }
+                    let pullback =
+                        chip_break_lift_mm.map_or(z_start, |lift| (to + lift).min(z_start));
+                    if pullback <= to {
+                        return Err(format!(
+                            "{id}: chip_break_lift_mm cannot make representable retract progress"
+                        ));
+                    }
+                    planner.emit(
+                        &geom,
+                        &id,
+                        [pullback, 0.],
+                        MoveKind::Rapid,
+                        None,
+                        &mut report,
+                    )?;
+                    if chip_break_lift_mm.is_none() {
+                        let reentry = to + job.clearance_mm.min(last - to) / 2.;
+                        planner.emit(
+                            &geom,
+                            &id,
+                            [reentry, 0.],
+                            MoveKind::Rapid,
+                            None,
+                            &mut report,
+                        )?;
+                    }
+                    last = to;
+                    index += 1;
                 }
                 report.passes += 1;
             }
@@ -6076,6 +6286,7 @@ impl<'a> TurnSession<'a> {
                         rn + allowance_mm,
                         [follow_limit(&geom, true), follow_limit(&geom, false)],
                         [window.lo, window.hi.unwrap_or(f64::INFINITY)],
+                        tol,
                     );
                     report.left_for_another_tool_z_mm = chucking::joined(
                         reach
@@ -6851,6 +7062,28 @@ mod tests {
     }
 
     #[test]
+    fn full_machine_routes_require_a_known_post_index_carriage_pose() {
+        let bounded = TurnToolChange::CarriageKeptWithin {
+            tip_within_mm: [30., 40.],
+        };
+        assert!(
+            bounded
+                .check_machine_route()
+                .unwrap_err()
+                .contains("bounded lathe tool-change regroup")
+        );
+        for mode in [
+            TurnToolChange::CarriageKept,
+            TurnToolChange::TipKept,
+            TurnToolChange::MachinePosition {
+                position_mm: [50., 80.],
+            },
+        ] {
+            mode.check_machine_route().unwrap();
+        }
+    }
+
+    #[test]
     fn recorded_move_changes_replay_to_the_final_stock() {
         for j in [job(), bore_job()] {
             let never = std::sync::atomic::AtomicBool::new(false);
@@ -7286,6 +7519,8 @@ mod tests {
                     tool: "cnmg".into(),
                     z_mm: 0.,
                     stepdown_mm: 1.,
+                    finish_depth_mm: None,
+                    finish_feed_mm_rev: None,
                     feed_mm_rev: 0.15,
                     rpm: 1200.,
                     surface_speed_m_min: None,
@@ -7322,6 +7557,42 @@ mod tests {
             tool_change: TurnToolChange::TipKept,
             face_grooves: vec![],
         }
+    }
+
+    #[test]
+    fn facing_uses_equal_rough_depths_and_one_finish_feed() {
+        let mut j = job();
+        j.operations.truncate(1);
+        j.feed_per_rev = true;
+        let TurnOperation::Face {
+            stepdown_mm,
+            finish_depth_mm,
+            finish_feed_mm_rev,
+            ..
+        } = &mut j.operations[0]
+        else {
+            unreachable!()
+        };
+        *stepdown_mm = 0.8;
+        *finish_depth_mm = Some(0.2);
+        *finish_feed_mm_rev = Some(0.08);
+        let result = plan(&j).unwrap();
+        let mut pitch = None;
+        let mut cuts = vec![];
+        for event in result.events {
+            match event {
+                Event::FeedPerRev { mm_rev } => pitch = Some(mm_rev),
+                Event::Motion { motion } if motion.kind == MoveKind::Cut => {
+                    cuts.push((motion.curve.end()[2], pitch))
+                }
+                _ => (),
+            }
+        }
+        assert_eq!(cuts.len(), 4);
+        for (pair, dz) in cuts.windows(2).zip([0.6, 0.6, 0.2]) {
+            assert!((pair[0].0 - pair[1].0 - dz).abs() < 1e-9);
+        }
+        assert_eq!(cuts.last().unwrap().1, Some(0.08));
     }
 
     #[test]
@@ -7677,37 +7948,6 @@ mod tests {
     }
 
     #[test]
-    fn groove_edge_paths_follow_the_designed_chamfer_and_round() {
-        let quarter = (std::f64::consts::PI / 8.).tan();
-        let profile = TurnProfile {
-            points: vec![
-                [0., 0., 0.],
-                [15., 0., 0.],
-                [15., -14., 0.],
-                [14., -15., 0.],
-                [12., -15., 0.],
-                [12., -27., 0.],
-                [14., -27., quarter],
-                [15., -28., 0.],
-                [15., -40., 0.],
-            ],
-        };
-        for blade in [-1.6, 1.6] {
-            let slope = groove_edge_path(&profile, -15., -1., 1., blade, 0.2, 12., 0.001).unwrap();
-            assert_eq!(slope.len(), 3);
-            let line = slope[1];
-            let physical_z = line.start()[0] + blade.max(0.);
-            assert!(((line.start()[1] - physical_z - 29.) / 2f64.sqrt() - 0.2).abs() < 1e-10);
-            let arc = groove_edge_path(&profile, -27., 1., 1., blade, 0.2, 12., 0.001).unwrap();
-            let Seg::Arc { a, c, sweep, .. } = arc[0] else {
-                panic!("expected a circular blend")
-            };
-            assert!(((a[0] - c[0]).hypot(a[1] - c[1]) - 1.2).abs() < 1e-10);
-            assert!((sweep.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-10);
-        }
-    }
-
-    #[test]
     fn groove_and_part_off() {
         let j = groove_job();
         let plan = plan(&j).unwrap();
@@ -7739,6 +7979,37 @@ mod tests {
             surface_speed_m_min: None,
         };
         assert!(plan_err(&bad).contains("into the part"));
+    }
+
+    #[test]
+    fn groove_edge_paths_follow_the_designed_chamfer_and_round() {
+        let quarter = (std::f64::consts::PI / 8.).tan();
+        let profile = TurnProfile {
+            points: vec![
+                [0., 0., 0.],
+                [15., 0., 0.],
+                [15., -14., 0.],
+                [14., -15., 0.],
+                [12., -15., 0.],
+                [12., -27., 0.],
+                [14., -27., quarter],
+                [15., -28., 0.],
+                [15., -40., 0.],
+            ],
+        };
+        for blade in [-1.6, 1.6] {
+            let slope = groove_edge_path(&profile, -15., -1., 1., blade, 0.2, 12., 0.001).unwrap();
+            assert_eq!(slope.len(), 3);
+            let line = slope[1];
+            let physical_z = line.start()[0] + blade.max(0.);
+            assert!(((line.start()[1] - physical_z - 29.) / 2f64.sqrt() - 0.2).abs() < 1e-10);
+            let arc = groove_edge_path(&profile, -27., 1., 1., blade, 0.2, 12., 0.001).unwrap();
+            let Seg::Arc { a, c, sweep, .. } = arc[0] else {
+                panic!("expected a circular blend")
+            };
+            assert!(((a[0] - c[0]).hypot(a[1] - c[1]) - 1.2).abs() < 1e-10);
+            assert!((sweep.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-10);
+        }
     }
 
     /// An operation's moves of a kind: the tool tip's (x, z) at each one's
@@ -8533,6 +8804,10 @@ mod tests {
             tool: "drill10".into(),
             depth_z_mm: -20. - cone,
             peck_mm: Some(6.),
+            peck_schedule: None,
+            chip_break_lift_mm: None,
+            through_tool_flood: false,
+            spot: None,
             feed_mm_rev: 0.12,
             rpm: 900.,
             surface_speed_m_min: None,
@@ -8549,6 +8824,46 @@ mod tests {
             if z1 <= -20. - cone {
                 assert_eq!(c.inner.upper_mm, 0., "{z0}");
             }
+        }
+        let mut scheduled = j.clone();
+        let TurnOperation::Drill {
+            peck_mm,
+            peck_schedule,
+            chip_break_lift_mm,
+            through_tool_flood,
+            ..
+        } = scheduled.operations.last_mut().unwrap()
+        else {
+            unreachable!()
+        };
+        *peck_mm = None;
+        *peck_schedule = Some(crate::holes::PeckSchedule {
+            first_mm: 9.,
+            decrement_mm: 2.,
+            minimum_mm: 4.,
+            max_pecks: 4,
+        });
+        *chip_break_lift_mm = Some(0.5);
+        *through_tool_flood = true;
+        let result = super::plan(&scheduled, &|| false).unwrap();
+        let plunges: Vec<_> = result
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Motion { motion }
+                    if motion.operation == "drill" && motion.kind == MoveKind::Plunge =>
+                {
+                    Some((motion.curve.start()[2], motion.curve.end()[2]))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            plunges.iter().map(|p| p.1).collect::<Vec<_>>(),
+            vec![-9., -16., -21., -20. - cone]
+        );
+        for pecks in plunges.windows(2) {
+            assert!((pecks[0].1 + 0.5 - pecks[1].0).abs() < 1e-9);
         }
         // Deeper than the bore: the point would cut the part.
         let mut deep = j.clone();
@@ -8601,6 +8916,10 @@ mod tests {
                 tool: "drill10".into(),
                 depth_z_mm: -20.,
                 peck_mm: Some(6.),
+                peck_schedule: None,
+                chip_break_lift_mm: None,
+                through_tool_flood: false,
+                spot: None,
                 feed_mm_rev: 0.12,
                 rpm: 900.,
                 surface_speed_m_min: None,
@@ -8883,8 +9202,10 @@ test_tool("bar".into(), Insert::iso_turning(55., 95., 6., 0.4).unwrap(), 0.4, Tu
         );
         // Over it: the nose rolls round the wall's corner (r 9.2, z -15)
         // until its path opens out at the trailing edge's 5 degrees, then
-        // one straight feed at that angle to the relief's back face (the
-        // tip is a nose radius outward and toward -z of the nose centre).
+        // one straight feed to the relief's back face (the tip is a nose
+        // radius outward and toward -z of the nose centre), opening out
+        // less than 5 degrees by the most its words' rounding within the
+        // tolerance could turn it (#526).
         let cuts = tips(&plan, "bore_finish", MoveKind::Cut);
         let bridge = cuts
             .iter()
@@ -8897,8 +9218,11 @@ test_tool("bar".into(), Insert::iso_turning(55., 95., 6., 0.4).unwrap(), 0.4, Tu
             "{bridge:?}"
         );
         assert!((a[1] + 15.4 + 0.4 * five.sin()).abs() < 1e-6, "{bridge:?}");
-        let slope = (b[0] - a[0]) / (a[1] - b[1]);
-        assert!((slope - five.tan()).abs() < 1e-6, "{bridge:?}");
+        let angle = (b[0] - a[0]).atan2(a[1] - b[1]);
+        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let turn = (2. * std::f64::consts::SQRT_2 * j.tolerance_mm / length).asin();
+        assert!(angle <= five - turn + 1e-12, "{bridge:?}");
+        assert!(angle >= five - 2. * turn, "{bridge:?}");
         // Nowhere in the relief is the bore opened beyond that line.
         for (i, c) in plan.stock.cells().iter().enumerate() {
             let [z0, z1] = plan.stock.bin(i);
@@ -9095,7 +9419,32 @@ test_tool("bar".into(), Insert::iso_turning(55., 95., 6., 0.4).unwrap(), 0.4, Tu
         blind.bore = Some(TurnProfile {
             points: vec![[11., 0., 0.], [11., -20.2, 0.], [0., -20.2, 0.]],
         });
-        assert!(plan_err(&blind).contains("into the part"));
+        // The tube's hole through the part lacks its material behind that
+        // bottom: refused for that before any move (#483).
+        assert!(
+            plan_err(&blind).starts_with("the part's bore ends on the axis at z -20.2"),
+            "{}",
+            plan_err(&blind)
+        );
+        // From a blank cored only to the bottom, the thread itself is.
+        blind.stock.bore_radius_mm = 0.;
+        blind.stock.sections = vec![
+            crate::turning::stock::TurnStockSection {
+                z_mm: [blind.stock.z_min_mm, -20.2],
+                outer_mm: [20., 20.],
+                inner_mm: [0., 0.],
+            },
+            crate::turning::stock::TurnStockSection {
+                z_mm: [-20.2, blind.stock.z_max_mm],
+                outer_mm: [20., 20.],
+                inner_mm: [11., 11.],
+            },
+        ];
+        assert!(
+            plan_err(&blind).contains("into the part"),
+            "{}",
+            plan_err(&blind)
+        );
     }
 
     #[test]
@@ -9557,6 +9906,8 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             tool: "face_groove".into(),
             z_mm: 0.,
             stepdown_mm: 0.4,
+            finish_depth_mm: None,
+            finish_feed_mm_rev: None,
             feed_mm_rev: 0.1,
             rpm: 800.,
             surface_speed_m_min: None,
@@ -9583,6 +9934,8 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             tool: "cnmg".into(),
             z_mm: 0.,
             stepdown_mm: 3.,
+            finish_depth_mm: None,
+            finish_feed_mm_rev: None,
             feed_mm_rev: 0.15,
             rpm: 1200.,
             surface_speed_m_min: None,
@@ -9811,6 +10164,112 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
         let err = plan(&j).err().unwrap();
         assert!(
             err.starts_with("finish: the depth of cut reaches the insert's back"),
+            "{err}"
+        );
+    }
+
+    /// #526 (found in #519's adversarial cases, c03b): a back taper falling
+    /// at 60 degrees (r 18 at z -12 to r 10), faced and roughed with an 80
+    /// degree insert, a waist to z -30 opened with a 3 mm grooving blade,
+    /// finished with a DNMG 150608 (55 degrees, negative: its sides stand
+    /// straight below the face) on a 93 degree holder, its trailing side
+    /// following 32 degrees, declared at its exact size; flat seats. The
+    /// tools are as the Python API builds them from their ISO codes.
+    fn back_taper_job() -> TurningJob {
+        serde_json::from_str(include_str!(
+            "../../fixtures/regressions/turning-back-taper-526.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_bridge_posted_with_rounded_words_replays_as_planned() {
+        // #526: the finish bridges the back taper at the steepest angle its
+        // insert's trailing side follows. A posted program rounds the
+        // bridge's ends to the control's resolution (3 decimals of a mm
+        // here: half a micrometre); rounded the way that makes the descent
+        // steeper, its replay refused the bridge for the insert's back. The
+        // bridge is planned so its words, anywhere within the tolerance,
+        // describe no steeper a descent: the replay takes it.
+        let j = back_taper_job();
+        let planned = plan(&j).unwrap();
+        let finish = planned.reports.iter().find(|r| r.id == "finish").unwrap();
+        let left = finish.left_for_another_tool_z_mm.clone();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!((left[0][1] + 12.).abs() < 1e-6, "{left:?}");
+        // The bridge: the finish's line from the taper's top edge down
+        // onto the waist.
+        let bridge = planned
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Motion { motion } if motion.operation == "finish" => Some(motion),
+                _ => None,
+            })
+            .find(|m| match m.curve {
+                Curve::Line { start, end } => start[2] > -14. && end[2] < -20.,
+                _ => false,
+            })
+            .unwrap_or_else(|| {
+                let moves: Vec<_> = planned
+                    .events
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::Motion { motion } if motion.operation == "finish" => {
+                            Some((motion.kind, motion.curve.start(), motion.curve.end()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                panic!("no bridge: {moves:?}")
+            })
+            .id;
+        // The bridge's end moved the way that steepens the descent (down
+        // and toward +z): by half a word of 3 decimals on both axes (as in
+        // #526), and by the whole tolerance along z (down by the whole
+        // tolerance would also be into the waist, which the replay refuses
+        // for that, as for any move). The next move starts there, as the
+        // control's would.
+        let tol = j.tolerance_mm;
+        let replayed = |[dr, dz]: [f64; 2]| -> Result<(), String> {
+            let mut replay = TurnReplay::new(j.clone()).unwrap();
+            let mut moved: Option<[f64; 3]> = None;
+            for event in &planned.events {
+                let Event::Motion { motion } = event else {
+                    continue;
+                };
+                let mut m = motion.clone();
+                if let Some(p) = moved.take() {
+                    match &mut m.curve {
+                        Curve::Line { start, .. } | Curve::Arc { start, .. } => *start = p,
+                        Curve::Helix { .. } => unreachable!(),
+                    }
+                }
+                if m.id == bridge {
+                    let Curve::Line { end, .. } = &mut m.curve else {
+                        unreachable!()
+                    };
+                    end[0] -= dr;
+                    end[2] += dz;
+                    moved = Some(*end);
+                }
+                replay
+                    .motion(&m)
+                    .map_err(|err| format!("move {}: {err}", m.id))?;
+            }
+            Ok(())
+        };
+        for moved in [[0., 0.], [0.0005, 0.0005], [0., tol], [0.00025, tol]] {
+            replayed(moved).unwrap_or_else(|err| panic!("moved by {moved:?}: {err}"));
+        }
+        // A descent steeper than the insert follows by more than any
+        // rounding (its end 0.2 mm toward the front: about 0.4 degrees on
+        // this 15 mm bridge) is still refused: its trailing side leads, and
+        // here the part check refuses it first, the side cutting into the
+        // taper behind the bridge's start.
+        let err = replayed([0., 0.2]).unwrap_err();
+        assert!(
+            err.contains("into the part") || err.contains("reaches the insert's back"),
             "{err}"
         );
     }
@@ -11711,13 +12170,15 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             .unwrap();
             tool.validate().unwrap();
             let error = validate_tool(&tool).unwrap_err();
-            assert!(
-                error.contains("nonconvex") && error.contains("not supported"),
-                "{error}"
-            );
+            assert!(error.contains("whole insert outline"), "{error}");
             let mut rejected = j;
             rejected.tools[1].tool = tool;
-            assert!(plan(&rejected).err().unwrap().contains("nonconvex"));
+            assert!(
+                plan(&rejected)
+                    .err()
+                    .unwrap()
+                    .contains("whole insert outline")
+            );
         }
 
         #[test]

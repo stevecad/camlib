@@ -19,6 +19,7 @@ import json
 import math
 
 from ._buffers import native
+from .operations import PeckSchedule
 
 
 def _bounds(value, what):
@@ -508,10 +509,9 @@ class ModelInsertCheck:
     height), ``nose_radius_tolerance_mm`` and ``edge_angle_tolerance_deg``
     (each straight edge at the corner). They must cover the insert mesh's
     own error. A model outside one is refused before any move, as misplaced
-    or as a different insert; it is never fitted. The whole projected convex
-    envelopes are also compared. This requires a single convex declared
-    insert body; nonconvex or multi-piece declarations refuse because a hull
-    can hide extra model material in notches. No value has a default."""
+    or as a different insert; it is never fitted. The projected model and declared insert pieces must cover
+    one another within the position, angular and mesh error budget. This
+    includes notches and openings visible in the projection. No value has a default."""
 
     insert: object
     corner_region_mm: float
@@ -1158,6 +1158,9 @@ class TurnFace:
     rpm: float = field(kw_only=True)
     surface_speed_m_min: float | None = None
 
+    finish_depth_mm: float | None = field(default=None, kw_only=True)
+    finish_feed_mm_rev: float | None = field(default=None, kw_only=True)
+
     def to_dict(self):
         return _op("face", self.__dict__)
 
@@ -1354,10 +1357,36 @@ class TurnDrill:
     rpm: float = field(kw_only=True)
     surface_speed_m_min: float | None = None
 
+    peck_schedule: "PeckSchedule | None" = field(default=None, kw_only=True)
+    chip_break_lift_mm: float | None = field(default=None, kw_only=True)
+
+    through_tool_flood: bool = field(default=False, kw_only=True)
+    spot: dict | None = field(default=None, kw_only=True)
+
+    @classmethod
+    def conical_spot(cls, id, tool, face_z_mm, diameter_mm, *, feed_mm_rev, rpm):
+        """Spot to a diameter at a stated face with the installed conical drill."""
+        insert = tool.insert
+        if not isinstance(insert, DrillInsert) or not 0 < diameter_mm <= insert.diameter_mm:
+            raise ValueError("a conical spot needs a DrillInsert and a positive diameter within its cutting diameter")
+        if not 0 < insert.point_angle_deg < 180 or not math.isfinite(face_z_mm):
+            raise ValueError("a conical spot needs a finite face and a drill point angle between 0 and 180 degrees")
+        depth = face_z_mm - diameter_mm / (2 * math.tan(math.radians(insert.point_angle_deg / 2)))
+        return cls(
+            id,
+            tool.id,
+            depth,
+            feed_mm_rev=feed_mm_rev,
+            rpm=rpm,
+            spot=dict(face_z_mm=face_z_mm, diameter_mm=diameter_mm),
+        )
+
     def to_dict(self):
         data = _op("drill", self.__dict__)
-        if self.peck_mm is None:
-            data.pop("peck_mm", None)
+        if self.peck_schedule is not None:
+            data["peck_schedule"] = self.peck_schedule.to_dict()
+        if self.through_tool_flood is False:
+            data.pop("through_tool_flood")
         return data
 
 

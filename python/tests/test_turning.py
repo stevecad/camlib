@@ -531,6 +531,34 @@ class TurningTest(unittest.TestCase):
         self.assertIn(21.6, xs)
         self.assertNotIn(10.8, xs)
 
+    def test_groove_and_part_off(self):
+        groove = tool("groove2", camlib.GrooveInsert(2, 22), nose_radius_mm=0.2, width_mm=2, length_mm=60)
+        profile = (
+            (0, 0, 0),
+            (10, 0, 0),
+            (10, -20, 0),
+            (15, -20, 0),
+            (15, -25, 0),
+            (12, -25, 0),
+            (12, -28, 0),
+            (15, -28, 0),
+            (15, -40, 0),
+        )
+        plan = job(
+            profile=profile,
+            tools=(camlib.TurnToolSetting(cnmg(), 1, 1), camlib.TurnToolSetting(groove, 2, 2)),
+            operations=(
+                camlib.TurnFace("face", "cnmg", 0, feed_mm_rev=0.15, rpm=1000),
+                camlib.TurnRough("rough", "cnmg", feed_mm_rev=0.25, rpm=1000),
+                camlib.TurnGroove("groove", "groove2", -25, -28, 12, peck_mm=1, feed_mm_rev=0.05, rpm=800),
+                camlib.TurnPartOff("part", "groove2", -40, feed_mm_rev=0.05, rpm=800),
+            ),
+        ).plan()
+        self.assertEqual([r["passes"] for r in plan.reports][2:], [2, 1])
+        cells = plan.stock["cells"]
+        self.assertAlmostEqual(cells[int((-26.5 - -60) / 0.25)]["outer"]["upper_mm"], 12, places=6)
+        self.assertEqual(cells[int((-41 - -60) / 0.25)]["outer"]["upper_mm"], 0)
+
     def test_wide_groove_axial_passes_agree_with_the_plunged_floor(self):
         from camlib.motion import Motion
 
@@ -590,34 +618,6 @@ class TurningTest(unittest.TestCase):
             self.assertLess(p.stock["cells"][int((z + 60) / 0.25)]["outer"]["upper_mm"], 15)
         with self.assertRaisesRegex(camlib.SimulationError, "designed chamfer or round"):
             job(**settings, operations=(replace(op, z_to_mm=-26.5),)).plan()
-
-    def test_groove_and_part_off(self):
-        groove = tool("groove2", camlib.GrooveInsert(2, 22), nose_radius_mm=0.2, width_mm=2, length_mm=60)
-        profile = (
-            (0, 0, 0),
-            (10, 0, 0),
-            (10, -20, 0),
-            (15, -20, 0),
-            (15, -25, 0),
-            (12, -25, 0),
-            (12, -28, 0),
-            (15, -28, 0),
-            (15, -40, 0),
-        )
-        plan = job(
-            profile=profile,
-            tools=(camlib.TurnToolSetting(cnmg(), 1, 1), camlib.TurnToolSetting(groove, 2, 2)),
-            operations=(
-                camlib.TurnFace("face", "cnmg", 0, feed_mm_rev=0.15, rpm=1000),
-                camlib.TurnRough("rough", "cnmg", feed_mm_rev=0.25, rpm=1000),
-                camlib.TurnGroove("groove", "groove2", -25, -28, 12, peck_mm=1, feed_mm_rev=0.05, rpm=800),
-                camlib.TurnPartOff("part", "groove2", -40, feed_mm_rev=0.05, rpm=800),
-            ),
-        ).plan()
-        self.assertEqual([r["passes"] for r in plan.reports][2:], [2, 1])
-        cells = plan.stock["cells"]
-        self.assertAlmostEqual(cells[int((-26.5 - -60) / 0.25)]["outer"]["upper_mm"], 12, places=6)
-        self.assertEqual(cells[int((-41 - -60) / 0.25)]["outer"]["upper_mm"], 0)
 
     def test_threading_posts_synchronized_moves(self):
         thread = tool("thread60", camlib.ThreadInsert(60, 3), nose_radius_mm=0.1, width_mm=16, length_mm=60)
@@ -713,6 +713,40 @@ class TurningTest(unittest.TestCase):
         self.assertIn("T0101", nc)
         self.assertNotIn("M6", nc)
 
+    def test_facing_reserves_finish_depth_and_switches_at_the_final_plane(self):
+        from camlib.motion import Motion, FeedPerRev
+
+        face = camlib.TurnFace(
+            "face",
+            "cnmg",
+            0,
+            stepdown_mm=0.8,
+            feed_mm_rev=0.24,
+            rpm=1000,
+            surface_speed_m_min=100,
+            finish_depth_mm=0.2,
+            finish_feed_mm_rev=0.08,
+        )
+        plan = job(operations=(face,), feed_per_rev=True).plan()
+        cuts = []
+        pitch = None
+        for e in plan.program.events:
+            if isinstance(e, FeedPerRev):
+                pitch = e.mm_rev
+            if isinstance(e, Motion) and e.operation == "face" and e.kind == "cut":
+                cuts.append((e.curve.end[2], pitch))
+        self.assertEqual([f for _, f in cuts], [0.24, 0.24, 0.24, 0.08])
+        for actual, expected in zip([cuts[i - 1][0] - cuts[i][0] for i in range(1, 4)], [0.6, 0.6, 0.2]):
+            self.assertAlmostEqual(actual, expected)
+        dialect = GCodeDialect(css_limit_word="D").with_commands(
+            lathe_radius_mode="G8", css_on="G96", feed_per_rev="G95"
+        )
+        with plan.job.post("lathe", machine=lathe(plan, dialect)) as run:
+            run.wait()
+        for invalid in [replace(face, finish_feed_mm_rev=None), replace(face, finish_depth_mm=2.5)]:
+            with self.assertRaisesRegex(camlib.SimulationError, "finish_depth_mm"):
+                job(operations=(invalid,), feed_per_rev=True).plan()
+
     def test_axis_drilling(self):
         import math
 
@@ -729,6 +763,49 @@ class TurningTest(unittest.TestCase):
         cell = plan.stock["cells"][int((-10 - -60) / 0.25)]
         self.assertAlmostEqual(cell["inner"]["lower_mm"], 5)
         self.assertAlmostEqual(cell["inner"]["upper_mm"], 5)
+
+    def test_declared_drill_pecks_reach_the_same_bore_and_break_chips(self):
+        from camlib.motion import Motion
+        from camlib.playback import Cursor, Player
+
+        drill = tool("drill10", camlib.DrillInsert(10, 118, 40), nose_radius_mm=0, width_mm=30, length_mm=60)
+        target = -20 - 5 / math.tan(math.radians(59))
+        base = camlib.TurnDrill("drill", "drill10", target, feed_mm_rev=0.12, rpm=900)
+
+        def run(operation):
+            return job(
+                bore=((5, 0, 0), (5, -20, 0), (0, target, 0)),
+                stock=camlib.TurnStockSpec(-60, 0, 20),
+                tools=(camlib.TurnToolSetting(drill, 1, 1),),
+                operations=(operation,),
+            ).plan()
+
+        schedule = camlib.PeckSchedule(13, 2, 8)
+        scheduled = replace(base, peck_schedule=schedule, chip_break_lift_mm=0.5, through_tool_flood=True)
+        plan = run(scheduled)
+        moves = [m for m in plan.program.events if isinstance(m, Motion) and m.operation == "drill"]
+        plunges = [m for m in moves if m.kind == "plunge"]
+        self.assertEqual([m.curve.end[2] for m in plunges], [-13, target])
+        self.assertEqual(plunges[1].curve.start[2], -12.5)
+        reference = run(replace(base, peck_mm=6))
+        self.assertEqual(plan.stock["cells"], reference.stock["cells"])
+        with plan.job.post("lathe", machine=lathe(plan)) as posted:
+            posted.wait()
+            player = Player(posted)
+            player.seek(Cursor(posted.status()["available"]))
+            self.assertAlmostEqual(player.state.stock()["cells"][200]["inner"]["lower_mm"], 5)
+        for invalid, message in [
+            (replace(scheduled, through_tool_flood=False), "through_tool_flood"),
+            (replace(scheduled, peck_mm=6), "not both"),
+            (replace(scheduled, peck_schedule=camlib.PeckSchedule(2, 0, 2, 1)), "max_pecks"),
+        ]:
+            with self.subTest(message=message), self.assertRaisesRegex(camlib.SimulationError, message):
+                run(invalid)
+        spot = camlib.TurnDrill.conical_spot("spot", drill, 0, 4, feed_mm_rev=0.12, rpm=900)
+        self.assertAlmostEqual(spot.depth_z_mm, -2 / math.tan(math.radians(59)))
+        run(spot)
+        with self.assertRaisesRegex(camlib.SimulationError, "point angle"):
+            run(replace(spot, depth_z_mm=-3))
 
     def test_a_bore_finish_bridges_a_relief_its_insert_cannot_follow(self):
         # #475: a thread relief (r 9.2 to z -15, square out to r 10.5 to

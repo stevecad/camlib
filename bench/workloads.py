@@ -754,29 +754,15 @@ def _lathe(**changes):
     return build
 
 
-def _wide_groove(side_turn):
+def _lathe_face_finish():
     import camlib
-    from test_turning import tool
+    from test_turning import job
 
-    insert = camlib.GrooveInsert(2, 22, side_turn_depth_mm=1.5)
-    blade = tool("blade", insert, nose_radius_mm=0.2, width_mm=2, length_mm=60)
-    groove = camlib.TurnGroove(
-        "groove",
-        "blade",
-        -15,
-        -27,
-        12,
-        overlap_mm=0.8,
-        feed_mm_rev=0.05,
-        rpm=800,
-        side_turn_feed_mm_rev=0.12 if side_turn else None,
+    stages = job().job.setups[0].operations
+    face = camlib.TurnFace(
+        "face", "cnmg", 0, stepdown_mm=1.8, feed_mm_rev=0.3, rpm=1000, finish_depth_mm=0.25, finish_feed_mm_rev=0.12
     )
-    return _lathe(
-        stock=camlib.TurnStockSpec(-60, 0, 15),
-        profile=((0, 0, 0), (15, 0, 0), (15, -15, 0), (12, -15, 0), (12, -27, 0), (15, -27, 0), (15, -40, 0)),
-        tools=(camlib.TurnToolSetting(blade, 1, 1),),
-        operations=(groove,),
-    )()
+    return _lathe(operations=(face, *stages[1:]))()
 
 
 def _lathe_groove():
@@ -823,7 +809,7 @@ def _lathe_thread():
     )()
 
 
-def _lathe_bore():
+def _lathe_bore(*, variable_pecks=False):
     import camlib
     from test_turning import tool
 
@@ -838,16 +824,46 @@ def _lathe_bore():
         offset_mm=1,
         side="inner",
     )
+    pecks = (
+        dict(peck_schedule=camlib.PeckSchedule(16, 2, 8), chip_break_lift_mm=0.5, through_tool_flood=True)
+        if variable_pecks
+        else dict(peck_mm=10)
+    )
     return _lathe(
         stock=camlib.TurnStockSpec(-60, 0, 20),
         profile=((0, 0, 0), (18, 0, 0), (18, -40, 0)),
         bore=((11, 0, 0), (11, -25, 0), (8, -25, 0), (0, -25 - cone, 0)),
         tools=(camlib.TurnToolSetting(drill, 1, 1), camlib.TurnToolSetting(bar, 2, 2)),
         operations=(
-            camlib.TurnDrill("drill", "drill16", -25 - cone, peck_mm=10, feed_mm_rev=0.12, rpm=900),
+            camlib.TurnDrill("drill", "drill16", -25 - cone, feed_mm_rev=0.12, rpm=900, **pecks),
             camlib.TurnBoreRough("bore_rough", "bar", -24, feed_mm_rev=0.15, rpm=1000),
             camlib.TurnBoreFinish("bore_finish", "bar", -24, feed_mm_rev=0.08, rpm=1200),
         ),
+    )()
+
+
+def _wide_groove(side_turn):
+    import camlib
+    from test_turning import tool
+
+    insert = camlib.GrooveInsert(2, 22, side_turn_depth_mm=1.5)
+    blade = tool("blade", insert, nose_radius_mm=0.2, width_mm=2, length_mm=60)
+    groove = camlib.TurnGroove(
+        "groove",
+        "blade",
+        -15,
+        -27,
+        12,
+        overlap_mm=0.8,
+        feed_mm_rev=0.05,
+        rpm=800,
+        side_turn_feed_mm_rev=0.12 if side_turn else None,
+    )
+    return _lathe(
+        stock=camlib.TurnStockSpec(-60, 0, 15),
+        profile=((0, 0, 0), (15, 0, 0), (15, -15, 0), (12, -15, 0), (12, -27, 0), (15, -27, 0), (15, -40, 0)),
+        tools=(camlib.TurnToolSetting(blade, 1, 1),),
+        operations=(groove,),
     )()
 
 
@@ -1365,6 +1381,13 @@ WORKLOADS = (
         _lathe(),
     ),
     Workload(
+        "lathe-shaft-face-finish",
+        "lathe",
+        "Same stepped shaft with a reserved face finish pass and separate rough and finish feeds",
+        {"face": ("TurnFace", 49), "rough": ("TurnRough", 50), "finish": ("TurnFinish", 51)},
+        _lathe_face_finish,
+    ),
+    Workload(
         "lathe-groove",
         "lathe",
         "Rough, groove and part off a shaft",
@@ -1375,20 +1398,6 @@ WORKLOADS = (
             "part": ("TurnPartOff", 53),
         },
         _lathe_groove,
-    ),
-    Workload(
-        "lathe-wide-groove-plunge",
-        "lathe",
-        "Wide groove with overlapping radial plunges",
-        {"groove": ("TurnGroove", 52)},
-        lambda: _wide_groove(False),
-    ),
-    Workload(
-        "lathe-wide-groove-turn",
-        "lathe",
-        "Same wide groove with axial cuts by a groove-turning blade",
-        {"groove": ("TurnGroove", 52)},
-        lambda: _wide_groove(True),
     ),
     Workload(
         "lathe-thread",
@@ -1408,6 +1417,27 @@ WORKLOADS = (
         "Drill on the axis, rough and finish bore",
         {"drill": ("TurnDrill", 55), "bore_rough": ("TurnBore", 56), "bore_finish": ("TurnBore", 56)},
         _lathe_bore,
+    ),
+    Workload(
+        "lathe-bore-variable-pecks",
+        "lathe",
+        "Same bore with decreasing pecks and a through-tool chip-breaking lift",
+        {"drill": ("TurnDrill", 55), "bore_rough": ("TurnBore", 56), "bore_finish": ("TurnBore", 56)},
+        lambda: _lathe_bore(variable_pecks=True),
+    ),
+    Workload(
+        "lathe-wide-groove-plunge",
+        "lathe",
+        "Wide groove with overlapping radial plunges",
+        {"groove": ("TurnGroove", 52)},
+        lambda: _wide_groove(False),
+    ),
+    Workload(
+        "lathe-wide-groove-turn",
+        "lathe",
+        "Same wide groove with axial cuts by a groove-turning blade",
+        {"groove": ("TurnGroove", 52)},
+        lambda: _wide_groove(True),
     ),
     Workload(
         "lathe-face-groove",
