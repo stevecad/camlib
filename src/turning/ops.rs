@@ -10602,10 +10602,8 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
         // the taper under the bridge (a few micrometres of it) is reported
         // left for another tool.
         let j = taper_at_limit_job();
-        let foot = match j.part.points[3] {
-            [r, z, _] if r == 10. => z,
-            p => panic!("{p:?}"),
-        };
+        let [r, foot, _] = j.part.points[3];
+        assert_eq!(r, 10.);
         let planned = plan(&j).unwrap();
         let finish = planned.reports.iter().find(|r| r.id == "finish").unwrap();
         let left = finish.left_for_another_tool_z_mm.clone();
