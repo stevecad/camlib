@@ -794,9 +794,8 @@ class RecordedRun:
         (``planning_progress``), or the last operation it began; nothing is
         estimated."""
         words = [f"simulation is still producing after {timeout:g} s"]
-        progress = self.planning_progress()
+        progress, operation = self._planning_state()
         with self._condition:
-            operation = self._operation_progress
             available = self._available
         if progress is not None:
             where = f"planning operation {progress.operation!r} ({progress.index + 1} of {progress.operations})"
@@ -813,6 +812,12 @@ class RecordedRun:
             words.append(f"operation {operation['operation']!r} {operation['stage']}")
         words.append(f"{available} moves made")
         return "; ".join(words)
+
+    def _planning_state(self):
+        """The latest planning progress and operation boundary (or None)."""
+        with self._condition:
+            operation = None if self._operation_progress is None else dict(self._operation_progress)
+        return self.planning_progress(), operation
 
     def wait(self, timeout=30):
         self._thread.join(timeout)

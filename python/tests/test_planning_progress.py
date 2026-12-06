@@ -365,6 +365,18 @@ class PlanningProgressTest(unittest.TestCase):
                 f"simulation is still producing after 600 s; planning operation 'pocket' (2 of 2): "
                 f"{latest.total} of {latest.total} depth levels done; {recording.status()['available']} moves made",
             )
+        # A posted run (the program decoded and replayed) says where the
+        # planning behind it stands, as the issue's run would have.
+        with job.post("top", machine=job_example().machine_for(job)) as posted:
+            posted.wait()
+            latest, operation = posted._planning_state()
+            self.assertEqual((latest.operation, latest.basis, latest.done), ("pocket", "layers", latest.total))
+            self.assertEqual(operation, dict(operation="pocket", stage="end"))
+            self.assertEqual(
+                posted._still_producing(600),
+                f"simulation is still producing after 600 s; planning operation 'pocket' (2 of 2): "
+                f"{latest.total} of {latest.total} depth levels done; {posted.status()['available']} moves made",
+            )
         with job.record("top", rapid_mm_min=6000, run_id="timeout", progress_interval_s=None) as recording:
             recording.wait()
             # Without progress: the last operation the run began or ended.
