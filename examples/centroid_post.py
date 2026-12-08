@@ -176,6 +176,11 @@ def define_machine(
 
 class CentroidPost(GCodePost):
     version = 'centroid-cnc12-mill-1'
+    # What to declare to have this post write what a refusal names (#582).
+    machine_options = {
+        'tapping': 'declare rigid_tapping=True on the Centroid machine (define_machine) if Parameter 36 enables '
+        'rigid tapping',
+    }
 
     def on_begin(self, program):
         super().on_begin(program)

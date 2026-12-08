@@ -148,7 +148,7 @@ impl Engine {
                 .iter()
                 .any(|s| s.tool == t.id && s.gauge_length_mm == t.gauge_length_mm)
         }) {
-            return Err("machine tool table does not match program assemblies/lengths".into());
+            return Err(tool_table_mismatch(m, &header.tools));
         }
         let beams: BTreeSet<String> = header
             .tools
@@ -567,4 +567,47 @@ impl Engine {
         self.finished = true;
         Ok(out)
     }
+}
+
+/// Which of the program's tools the machine's tool table does not hold, and
+/// what to change (#582). `postprocessor._tool_table_mismatch`.
+fn tool_table_mismatch(m: &super::Machine, tools: &[crate::tool::ToolAssembly]) -> String {
+    let g = |v: f64| super::post::general_number(v);
+    let missing: Vec<String> = tools
+        .iter()
+        .filter_map(|t| match m.tools.iter().find(|s| s.tool == t.id) {
+            None => Some(format!("{} (not in the table)", t.id)),
+            Some(s) if s.gauge_length_mm != t.gauge_length_mm => Some(format!(
+                "{} (gauge length {} mm, the table has {} mm)",
+                t.id,
+                g(t.gauge_length_mm),
+                g(s.gauge_length_mm)
+            )),
+            Some(_) => None,
+        })
+        .collect();
+    let have: Vec<String> = m
+        .tools
+        .iter()
+        .map(|s| format!("{} ({} mm)", s.tool, g(s.gauge_length_mm)))
+        .collect();
+    let have = if have.is_empty() {
+        "none".to_string()
+    } else {
+        have.join(", ")
+    };
+    let message = format!(
+        "the machine's tool table does not hold the program's tools {}; it holds {have}",
+        missing.join(", ")
+    );
+    if !m.tool_changes && tools.len() > 1 {
+        let ids: Vec<&str> = tools.iter().map(|t| t.id.as_str()).collect();
+        return format!(
+            "{message}. This machine changes no tools (tool_changes=False): post one tool per program, a setup for each tool ({})",
+            ids.join(", ")
+        );
+    }
+    format!(
+        "{message}: add a ToolSetting for each tool, at its gauge length, to the machine's tools"
+    )
 }

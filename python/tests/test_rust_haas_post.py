@@ -250,7 +250,7 @@ class RustHaasPostTest(unittest.TestCase):
             (job(peck_mm=1.5), dict(setting_22_mm=0.254, setting_52_mm=2), "clears chips above R"),
             (job(peck_mm=1.5), dict(setting_22_mm=0.5, setting_52_mm=0), "differs from Setting 22"),
             (job(peck_mm=1.5, peck_mode="chip_break"), {}, "G73 needs Setting 22"),
-            (tap_job(tapping), {}, "declares no tapping cycle"),
+            (tap_job(tapping), {}, "writes no tapping cycle"),
         ):
             m = machine_for(j, **settings)
             with self.subTest(message=message):

@@ -169,7 +169,7 @@ class TappingTest(unittest.TestCase):
             flood=True,
             rapid_mm_min=6000,
         )
-        with self.assertRaisesRegex(Exception, "declares no tapping cycle"):
+        with self.assertRaisesRegex(Exception, "writes no tapping cycle"):
             posted_text(j, without, haas.HaasNGCPost, haas.HaasNGCDecoder)
 
     def test_shallow_drill_is_refused_before_the_tap_goes_down(self):
@@ -338,7 +338,7 @@ class LeftHandTappingTest(unittest.TestCase):
         fanuc = example("fanuc_0imb_post")
         j = job(lambda tap: tapping(tap, hand="left"), tool_change=CHANGE)
         # FANUC without rigid tapping declared: no tapping cycle at all.
-        with self.assertRaisesRegex(Exception, "declares no left-hand tapping"):
+        with self.assertRaisesRegex(Exception, "writes no left-hand tapping cycle"):
             j.post_nc(
                 "top",
                 machine=fanuc_machine(fanuc, j),
@@ -349,7 +349,7 @@ class LeftHandTappingTest(unittest.TestCase):
         # A G84-only dialect (right-hand canned cycle) refuses a left-hand tap.
         j = job(lambda tap: tapping(tap, hand="left"))
         g84 = GCodeDialect.linuxcnc().with_commands(tap_synchronized=None, tap_cycle="G84")
-        with self.assertRaisesRegex(Exception, "declares no left-hand tapping"):
+        with self.assertRaisesRegex(Exception, "writes no left-hand tapping cycle"):
             posted_text(j, machine(j, dialect=g84))
 
     def test_decoder_reads_the_hand_a_right_hand_block_cannot_pass_as_left(self):
@@ -472,7 +472,7 @@ class FanucM29RigidTappingTest(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "undeclared controller command M29"):
             self.post(post=StrayM29, rigid_tapping_m29=False, rigid_tapping=True)
         # Neither premise: tapping is refused, as before.
-        with self.assertRaisesRegex(Exception, "declares no tapping cycle"):
+        with self.assertRaisesRegex(Exception, "writes no tapping cycle"):
             self.post(rigid_tapping_m29=False)
         with self.assertRaisesRegex(ValueError, "declare one rigid tapping premise"):
             self.post(rigid_tapping=True)

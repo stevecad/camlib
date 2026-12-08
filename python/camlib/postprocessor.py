@@ -678,6 +678,10 @@ class GCodeDialect:
             error <= 100 * self.radius_tolerance_mm and error <= self.radius_relative_tolerance * max(r1, r2)
         )
 
+    def declares(self, effect):
+        """Whether this dialect has a code for ``effect``."""
+        return any(command.effect == effect for command in self.commands)
+
     def code(self, effect):
         for command in self.commands:
             if command.effect == effect:
@@ -1257,6 +1261,27 @@ def _machine_memo(machine):
     return memo
 
 
+def _tool_table_mismatch(machine, tools):
+    """Which of the program's tools the machine's tool table does not hold,
+    and what to change (#582)."""
+    held = {s.tool: s.gauge_length_mm for s in machine.tools}
+    missing = []
+    for t in tools:
+        if t.id not in held:
+            missing.append(f'{t.id} (not in the table)')
+        elif held[t.id] != t.gauge_length_mm:
+            missing.append(f'{t.id} (gauge length {t.gauge_length_mm:g} mm, the table has {held[t.id]:g} mm)')
+    listed = ', '.join(missing)
+    have = ', '.join(f'{s.tool} ({s.gauge_length_mm:g} mm)' for s in machine.tools) or 'none'
+    message = f'the machine\'s tool table does not hold the program\'s tools {listed}; it holds {have}'
+    if not machine.tool_changes and len(tools) > 1:
+        return (
+            f'{message}. This machine changes no tools (tool_changes=False): post one tool per program, a setup '
+            f'for each tool ({", ".join(t.id for t in tools)})'
+        )
+    return f'{message}: add a ToolSetting for each tool, at its gauge length, to the machine\'s tools'
+
+
 def _dark_dwell(dialect, seconds):
     """The refusal of a dwell under a beam fired with M4 (beam_effect
     'spindle_ccw'): GRBL's dynamic laser power, where "When not in motion,
@@ -1281,6 +1306,11 @@ class PostProcessor(_TransactionCopy):
     """
 
     version = '1'
+    # What to declare on this post's machine to have it write a capability
+    # it does not write as declared, as a phrase for refusals (#582): keys
+    # 'cutter_compensation', 'tapping', 'left_tapping', 'dwell'. A controller
+    # post fills in the options its own define_machine has; none by default.
+    machine_options = MappingProxyType({})
 
     def __init__(self, machine):
         self.machine = machine
@@ -1299,6 +1329,20 @@ class PostProcessor(_TransactionCopy):
         self._placed = (False, False, False)
         # The operation currently being posted (for dwell refusals that name it).
         self._operation = None
+
+    def unwritten(self, asks, writes_none, *changes, option=None):
+        """A refusal for an operation that asks for something this controller's
+        post does not write (#582): the operation, what it asked for, that the
+        post does not write it, and what to change (``changes``, plus the
+        post's own machine option for ``option`` when it has one)."""
+        op = getattr(self, '_operation', None)
+        changes = [c for c in changes if c]
+        if option is not None and self.machine_options.get(option):
+            changes.insert(0, self.machine_options[option])
+        fix = '; or '.join(changes)
+        name = getattr(self.machine, 'name', None)
+        post = f'this controller\'s post ({name})' if name else "this controller's post"
+        return ValueError(f'{op + ": " if op else ""}the operation asks for {asks}, and {post} {writes_none}: {fix}')
 
     def emit(self, *words):
         line = ' '.join(str(w) for w in words if w is not None and w != '')
@@ -1838,6 +1882,17 @@ class GCodePost(PostProcessor):
 
     def on_spindle(self, event):
         d = self.machine.dialect
+        if event.rpm != 0 and not d.declares('spindle_' + event.direction):
+            hand = 'counter-clockwise (M4)' if event.direction == 'ccw' else 'clockwise (M3)'
+            raise self.unwritten(
+                f'the spindle turning {hand}'
+                + (' (a left-hand tap, or a tool that cuts that way)' if event.direction == 'ccw' else ''),
+                f'writes no {hand} spindle',
+                'use a tool that cuts the other way (a right-hand tap: hand="right")'
+                if event.direction == 'ccw'
+                else '',
+                'make the operation on a machine whose control turns the spindle that way',
+            )
         if event.rpm != 0 and getattr(self, '_css', False):
             # Out of constant surface speed first: S is an rpm again.
             self.emit(d.code('rpm_mode'))
@@ -1900,6 +1955,13 @@ class GCodePost(PostProcessor):
             raise ValueError(
                 "this machine's controller applies the kerf from its own setup: it takes no wear compensation "
                 'from the program'
+            )
+        if event.side != 'off' and not d.declares('radius_' + event.side):
+            raise self.unwritten(
+                'cutter compensation in the control (compensation="wear": G41/G42, the wear in a D register)',
+                'writes no cutter compensation (G41/G42)',
+                'plan the operation with compensation="computer" (camlib offsets the path by the tool radius itself)',
+                option='cutter_compensation',
             )
         if event.side == 'off':
             if d.compensation_with_move:
@@ -2053,6 +2115,19 @@ class GCodePost(PostProcessor):
         if getattr(self, '_beam_on', False) and d.beam_effect == 'spindle_ccw':
             op = getattr(self, '_operation', None)
             raise ValueError((f'{op}: ' if op else '') + _dark_dwell(d, event.seconds))
+        if not d.declares('dwell'):
+            cycle = (
+                f'drill with canned_cycle=True, written as the {d.code("drill_dwell_cycle")} cycle with its dwell'
+                if d.declares('drill_dwell_cycle') and d.declares('cycles_off')
+                else ''
+            )
+            raise self.unwritten(
+                f'a dwell of {event.seconds:g} s (dwell_s)',
+                'writes no standalone dwell (G4)',
+                cycle,
+                'plan the operation without dwell_s',
+                option='dwell',
+            )
         self.emit(d.code('dwell'), d.dwell_word + self._dwell_value(event.seconds, milliseconds=False))
 
     def on_cycle(self, event):
@@ -2323,12 +2398,19 @@ class GCodePost(PostProcessor):
                 ),
             )
         elif left:
-            raise ValueError(
-                'this machine dialect declares no left-hand tapping (tap_synchronized G33.1, or tap_cycle_left '
-                'such as G74): a left-hand tap cannot be written for it'
+            raise self.unwritten(
+                'a left-hand tap (hand="left")',
+                'writes no left-hand tapping cycle (G74, or synchronized tapping)',
+                'tap the holes on a machine whose post writes left-hand tapping',
+                option='left_tapping',
             )
         else:
-            raise ValueError('this machine dialect declares no tapping cycle (tap_synchronized or tap_cycle)')
+            raise self.unwritten(
+                'a tapping cycle (Tapping)',
+                'writes no tapping cycle (G84, or synchronized tapping)',
+                'tap the holes on a machine whose post writes a tapping cycle',
+                option='tapping',
+            )
 
     def circular_values(self, curve):
         """Return representable endpoint and incremental IJK values in mm.
@@ -4175,7 +4257,7 @@ class PostEngine:
         if any(
             not any(t.id == s.tool and t.gauge_length_mm == s.gauge_length_mm for s in m.tools) for t in program.tools
         ):
-            raise ValueError('machine tool table does not match program assemblies/lengths')
+            raise ValueError(_tool_table_mismatch(m, program.tools))
         post = deepcopy(self.post, _machine_memo(m))
         decoder = self.decoder_type(m, program)
         post.geometry_tolerance_mm = program.tolerance_mm

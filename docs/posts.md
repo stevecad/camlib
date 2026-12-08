@@ -513,6 +513,24 @@ controller)`), and when set, a dwell outside
 `dwell_resolution_s..dwell_max_s` is refused naming the value, range and
 `GCodeDialect.dwell_max_s`.
 
+When an operation asks for something the dialect does not write (cutter
+compensation in the control, a standalone dwell, a spindle direction, a
+tapping or left-hand tapping cycle), posting refuses with the operation, what
+it asked for, that this controller's post does not write it and what to
+change (#582), for example `boss_contour: the operation asks for cutter
+compensation in the control (compensation="wear": G41/G42, the wear in a D
+register), and this controller's post (Haas) writes no cutter compensation
+(G41/G42): declare cutter_compensation=True on the Haas machine
+(define_machine), with D registers that hold only the wear; or plan the
+operation with compensation="computer" (camlib offsets the path by the tool
+radius itself)`. A post names its own machine options in the class attribute
+`machine_options` (keys `cutter_compensation`, `tapping`, `left_tapping`,
+`dwell`; the Haas, FANUC, Centroid and LNC examples fill in theirs). A program
+whose tools the machine's tool table does not hold is refused naming each such
+tool and the table's; on a machine that changes no tools (`tool_changes=False`,
+GRBL) with several tools, it says to post one tool per program, a setup for
+each tool.
+
 Plane selection is modal (G17/G18/G19, modal group 2 in the LinuxCNC G-code
 reference; FANUC, Haas and Centroid read it the same way), so the program
 selects a plane once, in its header, and again only where an arc or a canned
