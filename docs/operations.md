@@ -1955,10 +1955,24 @@ both followed from their starts), no two neighbouring passes more than
 `stepover_mm` apart anywhere: a blend between two edges or rails. Passes are
 followed on the surface like `Project`, with the same proofs.
 
-`camlib.cadquery.flow_paths(face, stepover_mm=..., along="u")` turns a CAD
-face's own parameter lines into XY paths at most `stepover_mm` apart, for
-`Project`: flow finishing that follows the face's shape. The face only shapes
-the passes; the surface mesh decides the heights and the clearance proof.
+`camlib.cadquery.flow_paths(face, stepover_mm=..., ball_radius_mm=..., along="u")`
+turns a CAD face's own parameter lines into XY paths at most `stepover_mm`
+apart (seen from above), for `Project`: flow finishing that follows the face's
+shape. The face only shapes the passes; the surface mesh decides the heights
+and the clearance proof.
+
+`ball_radius_mm` is required: it says where the ball goes on each line.
+`Project` puts the ball's centre on its paths, and on a sloped face the ball
+touches the face R x sin(slope) inward of its centre. With the ball's radius
+(the Project tool's), each path point is the face point moved out along the
+face's outward normal by that radius, so the ball resting there **touches the
+face on its line** (contact lines, as `Geodesic`'s contact mode); the passes
+then reach the face's lower edge and finish it wherever the ball can reach
+(#584: a 51-degree cap's foot was left at the roughing allowance over a band
+about 2 mm wide). A face that faces down where a line runs (an undercut), or
+has no normal at a sample, is refused by name. `ball_radius_mm=None` keeps
+the ball's centre on the lines: a band of about R x sin(slope) along a sloped
+face's lower edge is then never touched, and nothing reports it.
 
 ## Flat-area finishing: `Flat`
 
