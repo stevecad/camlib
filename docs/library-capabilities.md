@@ -357,8 +357,9 @@ decoded G-code.
   (`edge_weld_mm` per face in the mesh's `source`).
 - `export_stock_mesh(solid)`: a planar-faced solid (blank, casting envelope) as
   a `StockMesh` for `StockSpec.from_mesh`.
-- `flow_paths(face, ...)`: a face's parameter lines as XY passes for flow
-  finishing.
+- `flow_paths(face, stepover_mm=, ball_radius_mm=, ...)`: a face's parameter
+  lines as XY passes for flow finishing, placed so the ball's contact (or,
+  with `ball_radius_mm=None`, its centre) follows them.
 - `turning_section(solid)`: the turned profile and bore of a solid of
   revolution about Z for a lathe setup (`TurningSetup.from_section`), proven axisymmetric by its volume.
 - `tool_body_from_step(path, max_error_mm=, placement=, ...)` /

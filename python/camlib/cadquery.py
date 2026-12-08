@@ -1303,23 +1303,52 @@ def export_contact_witnesses(
     )
 
 
-def flow_paths(face, *, stepover_mm, along="u", sample_mm=0.5, zigzag=True):
+_UNSAID = object()
+
+
+def flow_paths(face, *, stepover_mm, ball_radius_mm=_UNSAID, along="u", sample_mm=0.5, zigzag=True):
     """Flow passes for ``camlib.Project``: the face's own parameter lines
     (``along`` "u" or "v"), seen from above, at most ``stepover_mm`` apart.
 
+    ``ball_radius_mm`` (required) says where the ball goes on each line.
+    The ball's radius (the Project tool's): each pass point is the face
+    point moved out along the face's normal by that radius, seen from
+    above, so the ball resting there touches the face on its line (contact
+    lines, as ``Geodesic``'s contact mode). The lines then reach the face's
+    edges: a sloped face is finished down to its lower edge wherever the
+    ball can reach it (#584). The face must face up or sideways where a
+    line runs (a normal pointing down cannot be touched from above) and
+    have a normal at every sample (refused by name otherwise). ``None``:
+    the ball's **centre** on the lines; the ball then touches a sloped face
+    R x sin(slope) inward of them, and a band of about that width along the
+    face's lower edge is left untouched (no report says so).
+
     Each next line is the farthest one still within the stepover of the
-    previous (bisection on the parameter, the XY gap measured at
-    ``sample_mm`` along both lines). Project then follows the paths on the
-    surface mesh with its own proven clearance; the face only shapes them.
-    A line that coincides with the previous one (a closed face's seam, or
-    the last line reached but for rounding) is not repeated.
+    previous (bisection on the parameter, the XY gap between the face's
+    lines measured at ``sample_mm`` along both lines). Project then follows
+    the paths on the surface mesh with its own proven clearance; the face
+    only shapes them. A line that coincides with the previous one (a closed
+    face's seam, or the last line reached but for rounding) is not repeated.
     """
     from camlib.operations import TracePath, TraceLine
 
+    if ball_radius_mm is _UNSAID:
+        raise ValueError(
+            "flow_paths needs ball_radius_mm: the radius of the ball end mill the Project operation cuts with, so the "
+            "ball touches the face on its lines (or None to keep the ball's centre on them, which leaves a band along "
+            "a sloped face's lower edge untouched)"
+        )
     if along not in ("u", "v"):
         raise ValueError("along must be 'u' or 'v'")
     if not (stepover_mm > 0 and sample_mm > 0):
         raise ValueError("stepover_mm and sample_mm must be positive")
+    if ball_radius_mm is not None and (
+        isinstance(ball_radius_mm, bool)
+        or not isinstance(ball_radius_mm, (int, float))
+        or not math.isfinite(ball_radius_mm)
+        or ball_radius_mm <= 0
+    ):
+        raise ValueError("ball_radius_mm must be the ball's radius (positive, mm) or None for centre lines")
     u0, u1, v0, v1 = face._uvBounds()
     if along == "v":
         (u0, u1), (v0, v1) = (v0, v1), (u0, u1)
@@ -1341,6 +1370,7 @@ def flow_paths(face, *, stepover_mm, along="u", sample_mm=0.5, zigzag=True):
 
     lines = [line(v0, n)]
     t = v0
+    ts = [t]
     # A line within this of the previous one adds no pass (the bisection can
     # stop a rounding error short of the last line).
     same = 1e-6
@@ -1366,6 +1396,16 @@ def flow_paths(face, *, stepover_mm, along="u", sample_mm=0.5, zigzag=True):
                 # for rounding: take the last one itself.
                 t = v1
         lines.append(line(t, n))
+        ts.append(t)
+    if ball_radius_mm is not None:
+        contact = _ball_on_face(face, ball_radius_mm)
+        lines = [
+            [
+                contact(*((u0 + (u1 - u0) * i / n, t) if along == "u" else (t, u0 + (u1 - u0) * i / n)))
+                for i in range(n + 1)
+            ]
+            for t in ts
+        ]
     paths = []
     for k, points in enumerate(lines):
         if zigzag and k % 2:
@@ -1374,6 +1414,40 @@ def flow_paths(face, *, stepover_mm, along="u", sample_mm=0.5, zigzag=True):
         if segments:
             paths.append(TracePath(points[0], segments))
     return tuple(paths)
+
+
+def _ball_on_face(face, radius_mm):
+    """Where, seen from above, a ball of ``radius_mm`` has its centre when it
+    touches ``face`` at the face point (u, v): the point moved out along the
+    face's outward normal by the radius (flow_paths' contact lines, #584).
+    The normal is the surface's (BRepLProp_SLProps, which also gives it at
+    singular points such as a sphere's pole), reversed for a reversed face."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepLProp import BRepLProp_SLProps
+    from OCP.TopAbs import TopAbs_REVERSED
+
+    surface = BRepAdaptor_Surface(face.wrapped)
+    sign = -1.0 if face.wrapped.Orientation() == TopAbs_REVERSED else 1.0
+    props = BRepLProp_SLProps(surface, 2, 1e-9)
+
+    def centre(u, v):
+        props.SetParameters(u, v)
+        p = props.Value()
+        if not props.IsNormalDefined():
+            raise ValueError(
+                f"flow_paths: the face has no normal at ({p.X():.4f}, {p.Y():.4f}, {p.Z():.4f}), so the ball's "
+                "contact there is undefined: use ball_radius_mm=None (centre lines) or another face"
+            )
+        d = props.Normal()
+        nx, ny, nz = sign * d.X(), sign * d.Y(), sign * d.Z()
+        if nz < -1e-9:
+            raise ValueError(
+                f"flow_paths: the face faces down at ({p.X():.4f}, {p.Y():.4f}, {p.Z():.4f}) (an undercut): a ball "
+                "from above cannot touch it there; flow-finish the faces that face up"
+            )
+        return (p.X() + radius_mm * nx, p.Y() + radius_mm * ny)
+
+    return centre
 
 
 def _solids_mesh(solids, max_error_mm, source, cancel):

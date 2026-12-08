@@ -73,8 +73,12 @@ class MorphFlowTest(unittest.TestCase):
         face = max(
             solid.faces().vals(), key=lambda f: f.Center().z if f.normalAt().z > 0.5 and f.Center().x < 12 else -1
         )
-        paths = flow_paths(face, stepover_mm=0.6)
+        # The cutter's centre on the face's lines, as this test has always run it: the slope reaches the stock's edge,
+        # where the contact lines would take the tip outside the stock's XY (Project refuses such a path).
+        paths = flow_paths(face, stepover_mm=0.6, ball_radius_mm=None)
         self.assertGreater(len(paths), 5)
+        contact = flow_paths(face, stepover_mm=0.6, ball_radius_mm=tool.cutter.diameter_mm / 2)
+        self.assertLess(min(p.start_mm[0] for p in contact), 0)
         op = camlib.Project(
             "flow",
             tool,
@@ -107,7 +111,7 @@ class MorphFlowTest(unittest.TestCase):
         part = part.faces(">Z").workplane().center(40, 40).circle(25).extrude(12)
         solid = part.faces(">Z").edges().fillet(8).val()
         torus = next(f for f in solid.Faces() if f.geomType() == "TORUS")
-        paths = flow_paths(torus, stepover_mm=1, along="u")
+        paths = flow_paths(torus, stepover_mm=1, ball_radius_mm=None, along="u")
         starts = [p.start_mm for p in paths]
         self.assertEqual(len(paths), 9)
         self.assertTrue(all(math.dist(a, b) > 0.5 for a, b in zip(starts, starts[1:])), starts)
@@ -137,6 +141,130 @@ class MorphFlowTest(unittest.TestCase):
         report, moves, statuses, removed = run(config, op)
         self.assertNotIn("violation", statuses)
         self.assertEqual(report["rows_completed"], 2)
+
+    def test_flow_contact_lines_finish_a_sloped_face_down_to_its_foot(self):
+        """#584: a spherical cap (R40 about (40, 40, -15), trimmed at Z10: foot
+        radius 31.225, 51 degrees there) on a base, its stock 0.3 mm over the
+        cap. With the ball's contact on the face's lines the ball touches the
+        cap on every line it can reach (a 6 mm ball resting on the base can
+        touch it out to radius 30.358; the lines are 0.8 mm apart) and the
+        band below is left as a scallop; with its centre on them the
+        outermost contact was 29.04 and the band below was left at the full
+        allowance."""
+        import math
+
+        import cadquery as cq
+        from camlib.cadquery import export_surface_mesh, flow_paths
+
+        centre, sphere, ball = (40.0, 40.0, -15.0), 40.0, 3.0
+
+        def cap_on_base(radius):
+            base = cq.Workplane("XY").box(80, 80, 10, centered=False)
+            cap = (
+                cq.Workplane("XY")
+                .sphere(radius)
+                .translate(centre)
+                .intersect(cq.Workplane("XY").box(80, 80, 20, centered=False).translate((0, 0, 10)))
+            )
+            return base.union(cap).val()
+
+        part = cap_on_base(sphere)
+        face = max((f for f in part.Faces() if f.geomType() == "SPHERE"), key=lambda f: f.Area())
+        paths = flow_paths(face, stepover_mm=0.8, ball_radius_mm=ball)
+        tool = camlib.ToolAssembly(
+            "ball6",
+            camlib.BallEndMill("ball6", diameter=6, flute_length=24, overall_length=80),
+            50,
+            90,
+            (camlib.HolderSection(50, 90, 17.5, 17.5),),
+        )
+        op = camlib.Project(
+            "flow",
+            tool,
+            export_surface_mesh(part, max_error_mm=0.01),
+            10,
+            36,
+            paths,
+            entry=camlib.RampEntry(angle_deg=3, min_length_mm=1),
+            feed_mm_min=600,
+            plunge_mm_min=200,
+            spindle_rpm=7500,
+            tool_number=1,
+            length_register=1,
+            coolant="flood",
+        )
+        # The stock: the same part with a 40.3 mm sphere, as its own facets (export_stock_mesh takes flat-faced blanks
+        # only; this synthetic stock is the faceted solid itself, 0.29 to 0.3 mm over the cap).
+        blank = cap_on_base(sphere + 0.3)
+        vertices, triangles = blank.tessellate(0.01, 0.1)
+        stock = camlib.StockSpec.from_mesh(
+            camlib.StockMesh.from_triangles(
+                [tuple((vertices[i].x, vertices[i].y, vertices[i].z) for i in triangle) for triangle in triangles]
+            ),
+            0.25,
+        )
+        moves, statuses = [], set()
+        with Simulation(
+            stock=stock,
+            tools=(tool,),
+            operations=(op,),
+            revision="flow-foot",
+            initial_position_mm=(0, 0, 36),
+            verification=camlib.StreamChecks(stock_contact=camlib.StockContactOptions()),
+        ) as sim:
+            for update in sim.run_operations():
+                if isinstance(update, Update):
+                    moves.append(update.motion)
+                elif isinstance(update, VerificationUpdate):
+                    statuses.add(update.status)
+            state = sim.state
+            heights = [state.heights[2 * i + 1] for i in range(state.nx * state.ny)]
+            nx, ny, dx, dy = state.nx, state.ny, state.dx, state.dy
+        self.assertNotIn("violation", statuses)
+        # Where the ball touches the cap, from its tip positions (the sphere's
+        # own formula: the contact is on the line from the sphere's centre to
+        # the ball's centre).
+        outermost = 0.0
+        for motion in moves:
+            if motion["kind"] == "rapid":
+                continue
+            # Along the move, not only at its end: a pass that runs down the cap leaves it partway along a move.
+            start, end = motion["curve"]["start"], motion["curve"]["end"]
+            for k in range(1, 41):
+                x, y, z = (start[i] + (end[i] - start[i]) * k / 40 for i in range(3))
+                d = (x - centre[0], y - centre[1], z + ball - centre[2])
+                n = math.sqrt(sum(v * v for v in d))
+                contact = [centre[i] + sphere * d[i] / n for i in range(3)]
+                if n <= sphere + ball + 0.02 and contact[2] >= 10.0:
+                    outermost = max(outermost, math.hypot(contact[0] - 40, contact[1] - 40))
+        reach = math.sqrt((sphere + ball) ** 2 - (10 + ball - centre[2]) ** 2) * sphere / (sphere + ball)
+        self.assertAlmostEqual(reach, 30.358, places=3)
+        # The face's lines are 0.8 mm apart, and the ball touches the cap on
+        # every one it can reach: the outermost touched line is within one
+        # stepover of the reach. (The lines beyond it are run with the ball
+        # on the base, 0.06 mm off the cap at the nearest: what they leave is
+        # measured below.)
+        self.assertGreater(outermost, reach - 0.8)
+        # The stock left on the band the centre lines never touched (cap
+        # radius 29.2..30.2) is a scallop of the cap, not the 0.3 mm
+        # allowance (0.46 mm vertically on that slope). The bound, from the
+        # geometry alone: the lines are at most 0.8 mm apart seen from above,
+        # so at most 0.8 / cos(51.32 deg) = 1.28 mm apart along the slope; a
+        # 3 mm ball on the R40 cap leaves s^2 / 8 x (1/3 + 1/40) = 0.073 mm
+        # between two such passes; the outermost pass rides the base 0.056 mm
+        # off the cap; together 0.129 mm along the normal, 0.207 mm
+        # vertically, and 0.02 mm for the mesh and path errors. A cell's
+        # stock top is compared with the cap's highest point over the cell
+        # (its inner corner).
+        worst = 0.0
+        for j in range(ny):
+            for i in range(nx):
+                corners = [math.hypot(i * dx + a - 40, j * dy + b - 40) for a in (0, dx) for b in (0, dy)]
+                if not (29.2 <= min(corners) and max(corners) <= 30.2):
+                    continue
+                cap_top = centre[2] + math.sqrt(sphere**2 - min(corners) ** 2)
+                worst = max(worst, heights[j * nx + i] - cap_top)
+        self.assertLess(worst, 0.227)
 
 
 if __name__ == "__main__":
