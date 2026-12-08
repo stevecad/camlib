@@ -133,7 +133,9 @@ def _ended_without_output(process, operation):
     where = ""
     if operation is not None:
         where = f" while running operation {operation.get('id')!r} ({operation.get('kind', 'unknown kind')})"
-    if code is not None and code < 0:
+    # A negative return code is a signal's number on POSIX only (subprocess
+    # documents it so); on Windows it is an exit status like any other.
+    if code is not None and code < 0 and os.name == "posix":
         try:
             name = signal.Signals(-code).name
         except ValueError:

@@ -46,6 +46,14 @@ def facing():
 
 
 class EngineExitTest(unittest.TestCase):
+    def test_an_exit_status_and_the_operation_are_said(self):
+        self.assertEqual(
+            _ended_without_output(_Ended(3), dict(id="geo", kind="geodesic")),
+            "the native engine (cam-sim-stream) exited with status 3 while running operation 'geo' (geodesic) "
+            "without a message",
+        )
+
+    @unittest.skipIf(os.name == "nt", "a negative return code is a signal on POSIX only")
     def test_how_it_ended_and_the_operation_are_said(self):
         geo = dict(id="geo", kind="geodesic")
         killed = _ended_without_output(_Ended(-9), geo)
