@@ -138,7 +138,6 @@ class MorphFlowTest(unittest.TestCase):
         self.assertNotIn("violation", statuses)
         self.assertEqual(report["rows_completed"], 2)
 
-
     def test_flow_contact_lines_finish_a_sloped_face_down_to_its_foot(self):
         """#584: a spherical cap (R40 about (40, 40, -15), trimmed at Z10: foot
         radius 31.225, 51 degrees there) on a base, its stock 0.3 mm over the
