@@ -1981,12 +1981,11 @@ pub(crate) fn general_number(value: f64) -> String {
     if (-4..6).contains(&exponent) {
         let decimals = (5 - exponent).max(0) as usize;
         let text = format!("{value:.decimals$}");
-        let text = if text.contains('.') {
+        if text.contains('.') {
             text.trim_end_matches('0').trim_end_matches('.').to_string()
         } else {
             text
-        };
-        text
+        }
     } else {
         format!("{value:e}")
     }
