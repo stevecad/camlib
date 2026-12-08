@@ -2291,8 +2291,24 @@ Nothing is rescaled to fit. Limits, so that what it cuts is clean:
 - **Mesh.** The surface mesh must be a clean tessellation: triangles thinner
   than a thousandth of its surface error (a tessellator's fan of slivers at a
   sphere's pole, say) are refused with their location, since no distance
-  across them is reliable. Re-export or repair the mesh (for a sphere, put
-  its pole off the surface).
+  across them is reliable. So is a hole in the upward-facing surface made only
+  of triangles narrower than the surface error that do not face up (#583):
+  such a triangle's orientation is below the mesh's accuracy, so it is no
+  wall, and the hole it would leave would ring the passes round it, start the
+  boundary seed there, and make the ball touch hundreds of slivers at once.
+  `export_surface_mesh` puts a sphere's pole off its face when the face lies
+  within 80 degrees of it (see the CadQuery adapter); a face that reaches its
+  sphere's equator (a hemisphere) keeps it and is listed in the mesh's
+  `source["sphere_poles_kept"]`. Mesh a whole upper hemisphere with
+  `export_hemisphere_surface`, or repair the mesh.
+- **Memory.** The exact distance fields (the seed's, the fills', and the
+  verification's, one per level) are checked against the memory budget
+  (`CAMLIB_MEMORY_BUDGET_BYTES`, else the free memory of the system and the
+  container) while their sources are inserted and while they propagate; a
+  plan that does not fit is refused saying how much it needs, never killed
+  part way. If the engine process is killed anyway (by the system's
+  out-of-memory killer, say), the error says so and names the operation it
+  was running.
 - **Concave creases** narrower than the ball (a sharp internal corner) cannot
   be reached in contact mode: the passes are trimmed there and bridged
   straight (reported as `unreachable_samples` and `bridged_spans`). For such
