@@ -143,6 +143,18 @@ class SolidBoringBarTest(unittest.TestCase):
             solid_bar(head(clearance_deg=(20, 9, 8, 0, 0))).validate()
 
 
+class IndexableBarTest(unittest.TestCase):
+    def test_a_bar_states_its_minimum_bore_only_when_given(self):
+        # #593: an indexable bar's catalogue minimum bore travels with the bar; one that gives none is as before.
+        self.assertEqual(
+            camlib.TurningBar(16, 9, (1, 150), 0).to_dict(), dict(diameter_mm=16, axis_x_mm=9, z_mm=[1, 150])
+        )
+        self.assertEqual(
+            camlib.TurningBar(16, 9, (1, 150), 0, min_bore_diameter_mm=18).to_dict(),
+            dict(diameter_mm=16, axis_x_mm=9, z_mm=[1, 150], min_bore_diameter_mm=18.0),
+        )
+
+
 class DeclarationTest(unittest.TestCase):
     def test_the_head_is_the_whole_body(self):
         tool = solid_bar().validate()

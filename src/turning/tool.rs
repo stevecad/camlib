@@ -109,6 +109,11 @@ pub struct Bar {
     pub diameter_mm: f64,
     pub axis_x_mm: f64,
     pub z_mm: [f64; 2],
+    /// The catalogue's minimum bore diameter for the bar with its insert
+    /// (#593): held at every cutting move, besides the bar's shape. None:
+    /// the shape alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_bore_diameter_mm: Option<f64>,
 }
 
 /// The holder (or boring bar) in the tool frame of its insert.
@@ -1458,6 +1463,17 @@ impl TurningTool {
         {
             return Err(format!(
                 "tool {id}: a boring bar needs a positive diameter, a finite axis and z_mm from low to high"
+            ));
+        }
+        // A declared minimum bore (#593): a bore the bar itself would not
+        // pass into contradicts the bar.
+        if let Some(bar) = &self.holder.bar
+            && let Some(least) = bar.min_bore_diameter_mm
+            && !(least.is_finite() && least <= 1e4 && least > bar.diameter_mm)
+        {
+            return Err(format!(
+                "turning tool {id:?}: its bar's minimum bore (min_bore_diameter_mm, the catalogue's) is {least} mm, and the bar is {} mm across: the minimum bore is larger than the bar. Correct one of them, or leave the minimum out",
+                bar.diameter_mm
             ));
         }
         // A solid boring bar's ground head (#114): its declaration against

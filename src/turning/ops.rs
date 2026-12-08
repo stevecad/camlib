@@ -1088,6 +1088,9 @@ pub(crate) struct ToolGeom {
     /// A solid boring bar (#114): its catalogue minimum bore diameter and
     /// maximum bore depth, premises every move is held to.
     solid_bar: Option<[f64; 2]>,
+    /// The catalogue minimum bore held where the nose cuts: a solid bar's
+    /// (#114) or an indexable bar's where it declares one (#593).
+    min_bore: Option<f64>,
 }
 
 /// How far a flank (its body's vertices, as one piece) reaches into
@@ -1407,6 +1410,12 @@ pub(crate) fn tool_geometry(
             .as_ref()
             .and_then(|b| b.solid_bar.as_ref())
             .map(|h| [h.min_bore_diameter_mm, h.max_bore_depth_mm]),
+        min_bore: t
+            .body
+            .as_ref()
+            .and_then(|b| b.solid_bar.as_ref())
+            .map(|h| h.min_bore_diameter_mm)
+            .or(t.holder.bar.as_ref().and_then(|b| b.min_bore_diameter_mm)),
         tip,
         axial,
         inner: boring || is_drill,
@@ -2163,11 +2172,12 @@ impl Planner<'_> {
             }
             report.min_holder_clearance_mm =
                 report.min_holder_clearance_mm.min(-holder_hit - self.guard);
-            // A solid boring bar's minimum bore (#114), a catalogue premise
-            // held besides the geometry above: where its corner cuts, the
-            // bore this step leaves (as far as the stock may be open there)
-            // is at least the catalogue's.
-            if let Some([least, _]) = tool.solid_bar
+            // A boring bar's minimum bore (a solid bar's, #114; an indexable
+            // bar's where it declares one, #593), a catalogue premise held
+            // besides the geometry above: where its corner cuts, the bore
+            // this step leaves (as far as the stock may be open there) is
+            // at least the catalogue's.
+            if let Some(least) = tool.min_bore
                 && kind != MoveKind::Rapid
             {
                 let spec = after.spec();
@@ -2181,8 +2191,16 @@ impl Planner<'_> {
                     let bore = 2. * cell.inner.upper_mm;
                     if cell.outer.upper_mm > cell.inner.lower_mm && bore < least - 2. * self.guard {
                         return Err(format!(
-                            "{op}: the solid boring bar {:?} would cut in a bore of {bore:.3} mm at z {:.3}, below its declared minimum bore of {least} mm, moving to r {:.3}, z {:.3}; open the hole to at least the minimum first, or use a smaller bar",
-                            tool.id, c[0], to[1], to[0]
+                            "{op}: the {} {:?} would cut in a bore of {bore:.3} mm at z {:.3}, below its declared minimum bore of {least} mm, moving to r {:.3}, z {:.3}; open the hole to at least the minimum first, or use a smaller bar",
+                            if tool.solid_bar.is_some() {
+                                "solid boring bar"
+                            } else {
+                                "boring bar"
+                            },
+                            tool.id,
+                            c[0],
+                            to[1],
+                            to[0]
                         ));
                     }
                 }
@@ -11110,6 +11128,7 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                 diameter_mm: diameter,
                 axis_x_mm: 1. + diameter / 2.,
                 z_mm: [0., 80.],
+                min_bore_diameter_mm: None,
             }),
         };
         let mut fits = bore_job();
@@ -11126,6 +11145,54 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
         fat.tools.last_mut().unwrap().tool.holder = bar(17.);
         let err = plan_err(&fat);
         assert!(err.contains("the holder would hit the part"), "{err}");
+    }
+
+    #[test]
+    fn an_indexable_bar_is_held_to_the_minimum_bore_it_declares() {
+        // #593. The boring job: a 16 mm hole roughed to 17.6 and 21.6 mm,
+        // with its 10 mm bar declaring its catalogue's minimum bore.
+        let with = |least: Option<f64>| {
+            let mut j = bore_job();
+            // The bar of `a_boring_bar_outline_is_caught_in_a_small_bore`:
+            // a 10 mm round bar under a small head.
+            j.tools.last_mut().unwrap().tool.holder = Holder {
+                outline: crate::turning::tool::Outline {
+                    start_mm: [1., 0.5],
+                    segments: vec![
+                        crate::turning::tool::Segment::Line { to_mm: [6., 0.5] },
+                        crate::turning::tool::Segment::Line { to_mm: [6., 6.] },
+                        crate::turning::tool::Segment::Line { to_mm: [1., 6.] },
+                        crate::turning::tool::Segment::Line { to_mm: [1., 0.5] },
+                    ],
+                },
+                bar: Some(crate::turning::tool::Bar {
+                    diameter_mm: 10.,
+                    axis_x_mm: 6.,
+                    z_mm: [0., 80.],
+                    min_bore_diameter_mm: least,
+                }),
+            };
+            j
+        };
+        // No minimum, or one every cut stays above: the same plan.
+        let plain = plan(&with(None)).unwrap();
+        let held = plan(&with(Some(17.))).unwrap();
+        assert_eq!(plain.events.len(), held.events.len());
+        // A minimum above the bores it cuts: refused at the cut, by name.
+        let err = plan_err(&with(Some(20.)));
+        assert!(
+            err.contains("bore_rough: the boring bar \"bar\" would cut in a bore of")
+                && err.contains("below its declared minimum bore of 20 mm")
+                && err
+                    .contains("open the hole to at least the minimum first, or use a smaller bar"),
+            "{err}"
+        );
+        // A minimum the bar itself is larger than contradicts the bar.
+        let err = plan_err(&with(Some(9.)));
+        assert!(
+            err.contains("minimum bore") && err.contains("larger than the bar"),
+            "{err}"
+        );
     }
 
     #[test]
