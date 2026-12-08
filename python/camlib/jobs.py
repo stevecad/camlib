@@ -7,6 +7,7 @@ See docs/python.md for dependency/identity boundaries and current limits.
 from dataclasses import asdict, dataclass, is_dataclass
 import hashlib
 import json
+import math
 import re
 import threading
 from pathlib import Path
@@ -549,6 +550,7 @@ class Job:
             setup_id, machine=machine, cache=cache, executable=executable, on_operation=on_operation, **options
         ) as run:
             release = run.export(path, accept=accept)
+            adjustments = run.adjustments
         return PostedProgram(
             release["text"] or "",
             release["lines"],
@@ -559,18 +561,97 @@ class Job:
             unchecked=release["unchecked"],
             material=release["material"],
             machine=release["machine"],
+            adjustments=adjustments,
         )
 
     def post(self, setup_id, *, machine, cache=None, **options):
-        return self.compile().setup(setup_id).post(machine=machine, cache=cache, **options)
+        """Post one setup. Canned pecking cycles (G83/G73) are planned with the
+        peck the machine's Q word holds (``canned_pecks_at_output``) so the
+        control's pecks are the planned ones; each such change is reported in
+        the run's ``adjustments`` (and ``PostedProgram.adjustments``)."""
+        job, adjustments = canned_pecks_at_output(self, setup_id, machine)
+        run = job.compile().setup(setup_id).post(machine=machine, cache=cache, **options)
+        run.adjustments = adjustments
+        return run
+
+
+def canned_pecks_at_output(job, setup_id, machine):
+    """The job with each canned pecking hole (``Drilling(canned_cycle=True,
+    peck_mm=...)``) of the setup planned at the peck the machine writes, and
+    the list of changes.
+
+    A control pecks Q at a time from R until Z, reading Q at its input
+    resolution (FANUC 0i-MB B-63844EN/02 §13.1.6; Haas 96-8210 Rev N G83;
+    Centroid CNC12 12.35). A peck that is not a whole number of output steps
+    (2 mm in inches at 4 decimals is Q0.0787, 1.99898 mm) would make the
+    control's pecks differ from the plan's, by one whole peck where the
+    depth is near a multiple. The hole is therefore planned with the nearest
+    peck the Q word holds that is not deeper than asked (#581), and the
+    change is reported. Only holes the machine writes as a G83/G73 block are
+    changed: explicit pecks are ordinary moves."""
+    from dataclasses import replace
+
+    from .operations import Drilling
+    from .postprocessor import peck_on_output
+
+    dialect = getattr(machine, 'dialect', None)
+    effects = {c.effect for c in getattr(dialect, 'commands', ())}
+    adjustments = []
+
+    def planned(op):
+        if not (isinstance(op, Drilling) and op.canned_cycle and op.peck_mm is not None):
+            return op
+        effect = 'peck_cycle' if op.peck_mode == 'full_retract' else 'chip_break_cycle'
+        back = 'cycle_return_r' if op.r_plane_travel else 'cycle_return_initial'
+        if not {effect, back, 'cycles_off'} <= effects or isinstance(op.peck_mm, bool):
+            return op
+        if not isinstance(op.peck_mm, (int, float)) or not math.isfinite(op.peck_mm) or op.peck_mm <= 0:
+            return op  # refused by name when the hole is planned
+        peck = peck_on_output(machine, op.peck_mm)
+        step = f'{10.0**-machine.decimals:.{machine.decimals}f} {machine.output_units}'
+        if peck is None:
+            raise ValueError(
+                f'{op.id}: peck_mm {op.peck_mm!r} is less than one step of the Q word ({step}): '
+                'choose a deeper peck or drill without a canned cycle (canned_cycle=False)'
+            )
+        if peck == op.peck_mm:
+            return op
+        adjustments.append(
+            dict(
+                operation=op.id,
+                field='peck_mm',
+                requested=op.peck_mm,
+                planned=peck,
+                reason=f'the Q word holds whole steps of {step}: planned and posted at the nearest peck not deeper',
+            )
+        )
+        return replace(op, peck_mm=peck)
+
+    setups = []
+    for setup in job.setups:
+        if getattr(setup, 'id', None) == setup_id and getattr(setup, 'turning', None) is None:
+            before = len(adjustments)
+            operations = tuple(
+                replace(entry, operation=planned(entry.operation))
+                if isinstance(entry, OperationNode)
+                else planned(entry)
+                for entry in setup.operations
+            )
+            if len(adjustments) > before:
+                setup = replace(setup, operations=operations)
+        setups.append(setup)
+    if not adjustments:
+        return job, ()
+    return replace(job, setups=tuple(setups)), tuple(adjustments)
 
 
 @dataclass(frozen=True)
 class PostedProgram:
     """Checked NC program from Job.post_nc: ``text`` (or written to ``path``),
     its line and motion counts, actual decoded-output checks' findings, the
-    finding kinds that were accepted to release it, and the geometric checks
-    the setup did not configure (not run: no claim either way)."""
+    finding kinds that were accepted to release it, the geometric checks
+    the setup did not configure (not run: no claim either way), and the
+    ``adjustments`` posting made to the plan (canned pecks, #581)."""
 
     text: str
     lines: int
@@ -582,6 +663,10 @@ class PostedProgram:
     # A lathe setup's material check (the final stock against the part).
     material: dict | None = None
     machine: dict | None = None
+    # What posting planned differently from the operations as given, each a
+    # dict (operation, field, requested, planned, reason): canned pecks
+    # planned at the peck the Q word holds (Job.post).
+    adjustments: tuple = ()
 
 
 @dataclass(frozen=True)

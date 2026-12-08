@@ -1290,6 +1290,22 @@ refuses a mismatch. Posts without the cycle write the same moves explicitly.
 The stock checks prove each rapid inside a hole clear from the plunge that
 drilled it. Pecking with a dwell has no standard cycle and is refused.
 
+The control reads Q at its output resolution and pecks Q at a time from R
+until Z (FANUC 0i-MB B-63844EN/02 §13.1.6; Haas 96-8210 Rev N, G83/G73;
+Centroid CNC12 Milling Operators Manual 12.35/12.29). A `peck_mm` that is not
+a whole number of output steps would make the control peck differently from
+the plan: 2 mm in inches at 4 decimals is `Q0.0787` (1.99898 mm), and from R22
+to Z8 the control then makes eight pecks where 2 mm pecks make seven (#581).
+`Job.post` and `Job.post_nc` therefore plan each G83/G73 hole with the nearest
+peck the Q word holds that is **not deeper** than `peck_mm` (here 1.99898 mm,
+written `Q0.0787`) and report the change in `PostedProgram.adjustments` (and
+the run's `adjustments`): operation, field, requested and planned value, and
+why. A peck less than one output step is refused. Holes the machine does not
+write as a cycle keep their explicit pecks unchanged. A plan posted another way
+(a compiled setup's `post`, the Rust posting path) with a peck the Q word cannot
+hold is refused by name with the peck to set; so is a hole whose retract plane
+and depth, rounded to the output, would change the number of pecks.
+
 ### The R plane
 
 `retract_z_mm` is the R plane: where the rapid down from the clearance height

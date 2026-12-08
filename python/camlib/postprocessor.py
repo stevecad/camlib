@@ -10,6 +10,7 @@ from __future__ import annotations
 from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, localcontext
+from fractions import Fraction
 from itertools import islice
 import math
 import json
@@ -1257,6 +1258,28 @@ def _machine_memo(machine):
     return memo
 
 
+def _canned_peck_count(r_mm, z_mm, peck_mm):
+    """Intermediate pecks of a planned G83/G73 hole: the depths R - kQ above
+    Z, accumulated as the drilling planner does (holes.rs canned_moves)."""
+    count, depth = 0, r_mm - peck_mm
+    while depth > z_mm:
+        count += 1
+        depth -= peck_mm
+    return count
+
+
+def peck_on_output(machine, peck_mm):
+    """The canned-cycle peck (mm) a machine's Q word can hold that is
+    nearest ``peck_mm`` without being deeper: a whole number of output
+    steps (10^-decimals of the output unit), as the decoder reads that word
+    back. None when ``peck_mm`` is less than one step (#581)."""
+    inch = machine.output_units == 'inch'
+    steps = math.floor(Fraction(repr(float(peck_mm))) / Fraction('25.4' if inch else '1') * 10**machine.decimals)
+    if steps <= 0:
+        return None
+    return float(Decimal(steps).scaleb(-machine.decimals)) * (25.4 if inch else 1)
+
+
 def _dark_dwell(dialect, seconds):
     """The refusal of a dwell under a beam fired with M4 (beam_effect
     'spindle_ccw'): GRBL's dynamic laser power, where "When not in motion,
@@ -2096,12 +2119,63 @@ class GCodePost(PostProcessor):
                 q = self.word('Q', q)
                 # Always with a decimal point: no control reads it as an increment count.
                 words.append(q if '.' in q else q + '.')
+        if event.peck_mm is not None:
+            self._check_canned_pecks(event, d.code(effect), words[2], words[3], words[4])
         if event.dwell_s is not None:
             words.append(self.cycle_dwell(event.dwell_s))
         words.extend(self.words((d.feed_word,), (event.feed_mm_min,)))
         self.emit(d.code(effect), *words)
         self._cycle_open = True
         self._covered = event.covers
+
+    def _check_canned_pecks(self, event, code, z_word, r_word, q_word):
+        """A G83/G73 block drills as the plan only when the control's pecks
+        are the planned ones. The control pecks Q at a time from R, each peck
+        Q deeper than the last, until Z (FANUC 0i-MB B-63844EN/02 §13.1.6
+        G83 and §13.1 G73; Haas 96-8210 Rev N, G83/G73; Centroid CNC12
+        Milling Operators Manual 12.35 G83 and 12.29 G73), reading R, Z and Q
+        as written, at the output resolution. So the written Q must not peck
+        deeper than planned, and the written R, Z and Q must give the planned
+        number of pecks (#581): otherwise the block is refused here, by
+        name, instead of the decoded program disagreeing with the plan."""
+        m = self.machine
+        unit = 25.4 if m.output_units == 'inch' else 1
+        written = float(q_word[1:]) * unit
+        r, z, q = (Fraction(Decimal(w[1:])) for w in (r_word, z_word, q_word))
+        # Intermediate pecks the control makes: k >= 1 with R - kQ above Z.
+        control = math.ceil((r - z) / q) - 1 if r > z else 0
+        planned = _canned_peck_count(event.r_mm, event.z_mm, event.peck_mm)
+        if written <= event.peck_mm and control == planned:
+            return
+        op = getattr(self, '_operation', None)
+        where = f'{code} hole at {self.word(m.dialect.axes[0], event.center_mm[0])} '
+        where += self.word(m.dialect.axes[1], event.center_mm[1])
+        step = f'{10.0**-m.decimals:.{m.decimals}f} {m.output_units}'
+        prefix = f'{op}: ' if op else ''
+        fallback = 'or drill without a canned cycle (canned_cycle=False)'
+        if written == event.peck_mm:
+            # The peck is exact; R and Z, rounded to the output, change the count.
+            raise ValueError(
+                f'{prefix}{where}: cannot be written as planned: from {r_word} to {z_word} (the retract plane and '
+                f'depth rounded to {step}) the control makes {control + 1} pecks of {q_word} where the plan makes '
+                f'{planned + 1}; put retract_z_mm and depth_z_mm on the output resolution, choose another peck_mm, '
+                + fallback
+            )
+        suggested = peck_on_output(m, event.peck_mm)
+        fix = (
+            f'set peck_mm={suggested!r} (written {self.word("Q", suggested)}, the nearest peck not deeper; '
+            'Job.post and Job.post_nc plan canned pecks at it), '
+            if suggested
+            else ''
+        )
+        deeper = written > event.peck_mm
+        raise ValueError(
+            f'{prefix}{where}: peck_mm {event.peck_mm!r} is not a whole number of output steps ({step}): the '
+            f'control reads {q_word} as {written!r} mm'
+            + (', deeper than planned' if deeper else '')
+            + (f' and makes {control + 1} pecks where the plan makes {planned + 1}' if control != planned else '')
+            + f'; {fix}{fallback}'
+        )
 
     def cycle_plane(self):
         """Canned cycles (G73-G89, G84/G74) drill along the plane's normal: in
