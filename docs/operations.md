@@ -1970,7 +1970,11 @@ face on its line** (contact lines, as `Geodesic`'s contact mode); the passes
 then reach the face's lower edge and finish it wherever the ball can reach
 (#584: a 51-degree cap's foot was left at the roughing allowance over a band
 about 2 mm wide). A face that faces down where a line runs (an undercut), or
-has no normal at a sample, is refused by name. `ball_radius_mm=None` keeps
+has no normal at a sample, is refused by name. Contact lines along a sloped
+face's edge lie outside the face seen from above, by up to R x sin(slope):
+where the face reaches the stock's edge, such a line is outside the stock's
+XY and `Project` refuses it by name; give stock that covers those lines, or
+centre lines there. `ball_radius_mm=None` keeps
 the ball's centre on the lines: a band of about R x sin(slope) along a sloped
 face's lower edge is then never touched, and nothing reports it.
 
