@@ -213,3 +213,64 @@ fn missing_peck_return_distance_is_refused_without_nan() {
         assert!(!error.contains("NaN"));
     }
 }
+
+/// #581: a canned peck the inch Q word cannot hold (2 mm is Q0.0787, 1.99898
+/// mm) makes the control peck once more from R22 to Z8 than the plan; the
+/// post refuses by name and names the peck to set, and posts that peck.
+#[test]
+fn inch_canned_peck_not_held_by_the_q_word_is_refused_by_name() {
+    use camlib::gcode::controller::Controller;
+    use camlib::gcode::post::{DefaultPost, Hook};
+    use camlib::motion::{DrillCycle, Event};
+    let input: Value = serde_json::from_str(INPUT).unwrap();
+    let mut machine: Machine = serde_json::from_value(input["machine"].clone()).unwrap();
+    let Some(Controller::HaasNGC(h)) = &mut machine.controller else {
+        panic!("fixture controller")
+    };
+    h.setting_22_mm = Some(0.5);
+    h.setting_52_mm = Some(0.);
+    machine.output_units = "inch".into();
+    machine.decimals = 4;
+    machine.dialect.peck_reentry_mm = Some(0.5);
+    machine.dialect.chip_break_lift_mm = Some(0.5);
+    machine.dialect.commands.extend([
+        camlib::gcode::Command {
+            effect: "peck_cycle".into(),
+            code: "G83".into(),
+        },
+        camlib::gcode::Command {
+            effect: "chip_break_cycle".into(),
+            code: "G73".into(),
+        },
+    ]);
+    let event = |cycle, peck: f64| Event::Cycle {
+        cycle,
+        center_mm: [45., 70.],
+        z_mm: 8.,
+        r_mm: 22.,
+        initial_z_mm: 30.,
+        return_to_r: false,
+        feed_mm_min: 240.,
+        peck_mm: Some(peck),
+        dwell_s: None,
+        reentry_mm: (cycle == DrillCycle::Peck).then_some(0.5),
+        lift_mm: (cycle == DrillCycle::ChipBreak).then_some(0.5),
+        shift_mm: None,
+        covers: 1,
+    };
+    for (cycle, code) in [(DrillCycle::Peck, "G83"), (DrillCycle::ChipBreak, "G73")] {
+        let error = DefaultPost::new(machine.clone())
+            .call(Hook::Event(&event(cycle, 2.)), 8)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "{code} hole at X1.7717 Y2.7559: peck_mm 2.0 is not a whole number of output steps (0.0001 inch): the control reads Q0.0787 as 1.99898 mm and makes 8 pecks where the plan makes 7; set peck_mm=1.99898 (written Q0.0787, the nearest peck not deeper; Job.post and Job.post_nc plan canned pecks at it), or drill without a canned cycle (canned_cycle=False)"
+            )
+        );
+        // The peck the Q word holds posts.
+        DefaultPost::new(machine.clone())
+            .call(Hook::Event(&event(cycle, 0.0787 * 25.4)), 8)
+            .unwrap();
+    }
+}

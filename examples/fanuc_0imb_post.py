@@ -277,6 +277,12 @@ def define_machine(
 
 class Fanuc0iMBPost(GCodePost):
     version = 'fanuc-0imb-2003-1'
+    # What to declare to have this post write what a refusal names (#582).
+    machine_options = dict.fromkeys(
+        ('tapping', 'left_tapping'),
+        'declare the control\'s rigid tapping on the FANUC machine (define_machine): rigid_tapping=True if '
+        'parameter No. 5200#0 is 1, or rigid_tapping_m29=True if it is 0 (M29 S selects rigid mode)',
+    )
 
     def words(self, addresses, values, *, dimensional=True):
         result = super().words(addresses, values, dimensional=dimensional)

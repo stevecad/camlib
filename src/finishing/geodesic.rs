@@ -253,6 +253,9 @@ impl Drive {
         };
         let mut t: Vec<[u32; 3]> = vec![];
         let mut degenerate: Vec<Vec3> = vec![];
+        // Triangles that do not face up, with their widths (their least
+        // altitude): the walls and undersides, or slivers (below).
+        let mut others: Vec<([u32; 3], f64)> = vec![];
         let mut seen = std::collections::HashSet::new();
         for (k, tri) in mesh.triangles.iter().enumerate() {
             if k % 65536 == 0 && cancel.is_cancelled() {
@@ -283,6 +286,8 @@ impl Drive {
                 degenerate.push(tri[0]);
             } else if n[2] > 0. {
                 t.push(ids);
+            } else {
+                others.push((ids, norm(n) / longest));
             }
         }
         if t.is_empty() {
@@ -305,6 +310,14 @@ impl Drive {
                 let (a, b) = (tri[e], tri[(e + 1) % 3]);
                 *drive_edges.entry((a.min(b), a.max(b))).or_default() += 1;
             }
+        }
+        if let Some(hole) = sliver_hole(&others, &drive_edges, mesh.surface_error_mm) {
+            return Err(format!(
+                "geodesic finishing: the surface mesh has {} triangles narrower than its surface error ({} mm) that do not face up, enclosed by upward-facing triangles at {:?} (a tessellator's fan of slivers at a sphere's pole): they would leave a hole in the drive surface there, and the distances and contacts around it are not reliable. camlib.cadquery.export_surface_mesh puts a sphere's pole off its face when the face lies within 80 degrees of it; a face that reaches its sphere's equator (a hemisphere) keeps it, and the export's source lists it under sphere_poles_kept. Mesh a whole upper hemisphere with camlib.cadquery.export_hemisphere_surface, or give the part a cap smaller than a hemisphere",
+                hole.0,
+                mesh.surface_error_mm,
+                v[hole.1 as usize].map(|x| (x * 1e4).round() / 1e4)
+            ));
         }
         let mut boundary = vec![false; v.len()];
         for (&(a, b), &count) in &drive_edges {
@@ -631,6 +644,81 @@ impl Drive {
         }
         (hi > lo).then_some((lo, hi))
     }
+}
+
+/// A hole in the drive surface made only of slivers (#583): a set of
+/// triangles that do not face up, joined by their edges, each narrower than
+/// the mesh's surface error, and enclosed by upward-facing triangles (every
+/// edge of the set that is not between two of its own triangles is a drive
+/// triangle's). Such a triangle's orientation is below the mesh's accuracy
+/// (a surface within `surface_error` of it may face either way), so it is
+/// not a wall: it is a tessellator's fan at a sphere's pole, where the
+/// facets proven against the parametrization are slivers down to the
+/// numeric resolution. Left out of the drive surface they make a hole whose
+/// rim is a boundary (passes would ring it, and the boundary seed would
+/// start there), and the ball resting there touches hundreds of them at
+/// once: the verification then needs gigabytes. Returns the first such set's
+/// size and its vertex shared by most of it (the pole).
+fn sliver_hole(
+    others: &[([u32; 3], f64)],
+    drive_edges: &HashMap<(u32, u32), u32>,
+    surface_error: f64,
+) -> Option<(usize, u32)> {
+    let key = |a: u32, b: u32| (a.min(b), a.max(b));
+    let mut by_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (i, (tri, _)) in others.iter().enumerate() {
+        for e in 0..3 {
+            by_edge
+                .entry(key(tri[e], tri[(e + 1) % 3]))
+                .or_default()
+                .push(i);
+        }
+    }
+    let mut root: Vec<usize> = (0..others.len()).collect();
+    fn find(root: &mut [usize], mut i: usize) -> usize {
+        while root[i] != i {
+            root[i] = root[root[i]];
+            i = root[i];
+        }
+        i
+    }
+    for list in by_edge.values() {
+        for w in list.windows(2) {
+            let (a, b) = (find(&mut root, w[0]), find(&mut root, w[1]));
+            root[a.max(b)] = a.min(b);
+        }
+    }
+    let mut sets: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..others.len() {
+        let r = find(&mut root, i);
+        sets.entry(r).or_default().push(i);
+    }
+    let mut found: Vec<(usize, Vec<usize>)> = sets.into_iter().collect();
+    found.sort_by_key(|(r, _)| *r);
+    for (_, set) in found {
+        let enclosed = set.iter().all(|&i| {
+            let (tri, width) = others[i];
+            width < surface_error
+                && (0..3).all(|e| {
+                    let k = key(tri[e], tri[(e + 1) % 3]);
+                    by_edge[&k].len() > 1 || drive_edges.contains_key(&k)
+                })
+        });
+        if enclosed {
+            let mut count: HashMap<u32, usize> = HashMap::new();
+            for &i in &set {
+                for &k in &others[i].0 {
+                    *count.entry(k).or_default() += 1;
+                }
+            }
+            let pole = count
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+                .map(|x| x.0)?;
+            return Some((set.len(), pole));
+        }
+    }
+    None
 }
 
 /// The point of triangle (a, b, c) closest to p (Ericson, Real-Time
@@ -4529,5 +4617,40 @@ mod tests {
             let rim = v[0] == 0. || v[0] == 10. || v[1] == 0. || v[1] == 10.;
             assert_eq!(drive.boundary[k], rim, "{v:?}");
         }
+    }
+
+    /// Four triangles: three facing up round a sliver S = (B, O, A) whose
+    /// middle vertex A is `rise` above the chord OB and `aside` across it,
+    /// so that S faces down (its normal's Z is -aside) and is about
+    /// hypot(rise, aside) wide; the mesh's surface error is 0.01 mm.
+    fn sliver_mesh(rise: f64, aside: f64) -> SurfaceMesh {
+        let (o, b, a) = ([0., 0., 0.], [1., 0., 0.], [0.5, aside, rise]);
+        let (c, d) = ([0.5, 1., 0.], [0.5, -1., 0.]);
+        let mut m = mesh(vec![[o, b, c], [b, o, a], [a, o, d], [b, a, d]]);
+        m.surface_error_mm = 0.01;
+        m
+    }
+
+    #[test]
+    fn a_hole_of_slivers_in_the_drive_surface_is_refused() {
+        // #583: a tessellator's fan at a sphere's pole had slivers facing
+        // down by rounding; left out, they made holes in the drive surface
+        // there, and its verification ran out of memory. Below the surface
+        // error such a sliver is no wall: refused, at once, saying why.
+        let never = AtomicBool::new(false);
+        let Err(refusal) = Drive::build(&sliver_mesh(1e-3, 1e-3), &never) else {
+            panic!("a hole of slivers was taken as a boundary of the drive surface");
+        };
+        assert!(
+            refusal.contains(
+                "1 triangles narrower than its surface error (0.01 mm) that do not face up"
+            ) && refusal.contains("export_hemisphere_surface"),
+            "{refusal}"
+        );
+        // The same triangle wider than the surface error is a wall: the
+        // drive surface is bounded by it, as before.
+        assert!(Drive::build(&sliver_mesh(0.1, 1e-3), &never).is_ok());
+        // Facing up, the sliver is part of the drive surface.
+        assert!(Drive::build(&sliver_mesh(1e-3, -1e-3), &never).is_ok());
     }
 }

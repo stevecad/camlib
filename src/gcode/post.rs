@@ -589,7 +589,36 @@ impl DefaultPost {
                 if *rpm == 0. {
                     self.emit(&[d.code("spindle_off")?])?;
                 } else {
-                    let code = d.code(&format!("spindle_{}", direction_name(*direction)))?;
+                    let effect = format!("spindle_{}", direction_name(*direction));
+                    if !d.declares(&effect) {
+                        let ccw = effect == "spindle_ccw";
+                        let hand = if ccw {
+                            "counter-clockwise (M4)"
+                        } else {
+                            "clockwise (M3)"
+                        };
+                        return Err(self.unwritten(
+                            &format!(
+                                "the spindle turning {hand}{}",
+                                if ccw {
+                                    " (a left-hand tap, or a tool that cuts that way)"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            &format!("writes no {hand} spindle"),
+                            &[
+                                if ccw {
+                                    "use a tool that cuts the other way (a right-hand tap: hand=\"right\")"
+                                } else {
+                                    ""
+                                },
+                                "make the operation on a machine whose control turns the spindle that way",
+                            ],
+                            None,
+                        ));
+                    }
+                    let code = d.code(&effect)?;
                     let s = self.word(&d.speed_word, *rpm, false)?;
                     self.emit(&[code, &s])?;
                 }
@@ -795,6 +824,22 @@ impl DefaultPost {
                         .as_deref()
                         .map_or(String::new(), |op| format!("{op}: "));
                     return Err(format!("{prefix}{}", d.dark_dwell(*seconds)?));
+                }
+                if !d.declares("dwell") {
+                    let cycle = if d.declares("drill_dwell_cycle") && d.declares("cycles_off") {
+                        format!(
+                            "drill with canned_cycle=True, written as the {} cycle with its dwell",
+                            d.code("drill_dwell_cycle")?
+                        )
+                    } else {
+                        String::new()
+                    };
+                    return Err(self.unwritten(
+                        &format!("a dwell of {} s (dwell_s)", general_number(*seconds)),
+                        "writes no standalone dwell (G4)",
+                        &[&cycle, "plan the operation without dwell_s"],
+                        Some("dwell"),
+                    ));
                 }
                 let text = self.dwell_value(*seconds, false)?;
                 self.emit(&[d.code("dwell")?, &format!("{}{text}", d.dwell_word)])
@@ -1240,6 +1285,51 @@ impl DefaultPost {
         Ok(())
     }
 
+    /// What to declare on this controller's machine to have it write a
+    /// capability a refusal names (#582): `PostProcessor.machine_options` of
+    /// the Python reference posts.
+    fn machine_option(&self, option: &str) -> Option<&'static str> {
+        match (&self.machine.controller, option) {
+            (Some(Controller::HaasNGC(_)), "cutter_compensation") => Some(
+                "declare cutter_compensation=True on the Haas machine (define_machine), with D registers that hold only the wear",
+            ),
+            (Some(Controller::HaasNGC(_)), "tapping" | "left_tapping") => Some(
+                "declare rigid_tapping=True on the Haas machine if its rigid tapping option is installed",
+            ),
+            _ => None,
+        }
+    }
+
+    /// A refusal for an operation that asks for something this controller's
+    /// post does not write (#582): the operation, what it asked for, that the
+    /// post does not write it, and what to change. `PostProcessor.unwritten`.
+    fn unwritten(
+        &self,
+        asks: &str,
+        writes_none: &str,
+        changes: &[&str],
+        option: Option<&str>,
+    ) -> String {
+        let mut fixes: Vec<&str> = option
+            .and_then(|o| self.machine_option(o))
+            .into_iter()
+            .collect();
+        fixes.extend(changes.iter().copied().filter(|c| !c.is_empty()));
+        let prefix = self
+            .operation
+            .as_deref()
+            .map_or(String::new(), |op| format!("{op}: "));
+        let post = if self.machine.name.is_empty() {
+            "this controller's post".to_string()
+        } else {
+            format!("this controller's post ({})", self.machine.name)
+        };
+        format!(
+            "{prefix}the operation asks for {asks}, and {post} {writes_none}: {}",
+            fixes.join("; or ")
+        )
+    }
+
     fn on_cutter_compensation(&mut self, side: CompensationSide) -> Result<(), String> {
         let d = self.machine.dialect.clone();
         if side == CompensationSide::Off {
@@ -1250,13 +1340,20 @@ impl DefaultPost {
             }
             return Ok(());
         }
-        let code = d
-            .code(if side == CompensationSide::Left {
-                "radius_left"
-            } else {
-                "radius_right"
-            })?
-            .to_string();
+        let effect = if side == CompensationSide::Left {
+            "radius_left"
+        } else {
+            "radius_right"
+        };
+        if !d.declares(effect) {
+            return Err(self.unwritten(
+                "cutter compensation in the control (compensation=\"wear\": G41/G42, the wear in a D register)",
+                "writes no cutter compensation (G41/G42)",
+                &["plan the operation with compensation=\"computer\" (camlib offsets the path by the tool radius itself)"],
+                Some("cutter_compensation"),
+            ));
+        }
+        let code = d.code(effect)?.to_string();
         let words = if !d.compensation_register {
             vec![code]
         } else {
@@ -1424,6 +1521,14 @@ impl DefaultPost {
             // Always with a decimal point: no control reads it as an increment count.
             words.push(if q.contains('.') { q } else { q + "." });
         }
+        if let Some(peck) = peck_mm {
+            self.check_canned_pecks(
+                d.code(effect)?,
+                *center_mm,
+                [*r_mm, *z_mm, *peck],
+                [&words[3], &words[2], &words[4]],
+            )?;
+        }
         if let Some(s) = dwell_s {
             words.push(format!(
                 "P{}",
@@ -1437,6 +1542,93 @@ impl DefaultPost {
         self.cycle_open = true;
         self.covered = *covers;
         Ok(())
+    }
+
+    /// A G83/G73 block drills as the plan only when the control's pecks are
+    /// the planned ones (#581). The control pecks Q at a time from R, each
+    /// peck Q deeper than the last, until Z (FANUC 0i-MB B-63844EN/02
+    /// §13.1.6 G83 and §13.1 G73; Haas 96-8210 Rev N, G83/G73; Centroid
+    /// CNC12 Milling Operators Manual 12.35 G83 and 12.29 G73), reading R, Z
+    /// and Q as written. So the written Q must not peck deeper than planned,
+    /// and the written R, Z and Q must give the planned number of pecks;
+    /// otherwise the block is refused by name. `PostProcessor._check_canned_pecks`.
+    fn check_canned_pecks(
+        &self,
+        code: &str,
+        center_mm: [f64; 2],
+        [r_mm, z_mm, peck_mm]: [f64; 3],
+        [r_word, z_word, q_word]: [&str; 3],
+    ) -> Result<(), String> {
+        let m = &self.machine;
+        let unit = m.unit();
+        let value = |w: &str| {
+            w[1..]
+                .parse::<f64>()
+                .map_err(|_| format!("invalid word {w}"))
+        };
+        let written = value(q_word)? * unit;
+        let (r, z, q) = (
+            word_decimal(r_word)?,
+            word_decimal(z_word)?,
+            word_decimal(q_word)?,
+        );
+        let control = canned_control_pecks(r, z, q)?;
+        let planned = canned_peck_count(r_mm, z_mm, peck_mm);
+        if written <= peck_mm && control == planned {
+            return Ok(());
+        }
+        let prefix = self
+            .operation
+            .as_deref()
+            .map_or(String::new(), |op| format!("{op}: "));
+        let d = &m.dialect;
+        let at = format!(
+            "{code} hole at {} {}",
+            self.word(&d.axes[0], center_mm[0], true)?,
+            self.word(&d.axes[1], center_mm[1], true)?
+        );
+        let step = format!(
+            "{:.*} {}",
+            m.decimals as usize,
+            10f64.powi(-(m.decimals as i32)),
+            m.output_units
+        );
+        let fallback = "or drill without a canned cycle (canned_cycle=False)";
+        let suggested = peck_on_output(m, peck_mm)?;
+        if written == peck_mm {
+            return Err(format!(
+                "{prefix}{at}: cannot be written as planned: from {r_word} to {z_word} (the retract plane and depth rounded to {step}) the control makes {} pecks of {q_word} where the plan makes {}; put retract_z_mm and depth_z_mm on the output resolution, choose another peck_mm, {fallback}",
+                control + 1,
+                planned + 1
+            ));
+        }
+        let fix = match suggested {
+            Some(p) => format!(
+                "set peck_mm={} (written {}, the nearest peck not deeper; Job.post and Job.post_nc plan canned pecks at it), ",
+                python_float(p),
+                self.word("Q", p, true)?
+            ),
+            None => String::new(),
+        };
+        Err(format!(
+            "{prefix}{at}: peck_mm {} is not a whole number of output steps ({step}): the control reads {q_word} as {} mm{}{}; {fix}{fallback}",
+            python_float(peck_mm),
+            python_float(written),
+            if written > peck_mm {
+                ", deeper than planned"
+            } else {
+                ""
+            },
+            if control != planned {
+                format!(
+                    " and makes {} pecks where the plan makes {}",
+                    control + 1,
+                    planned + 1
+                )
+            } else {
+                String::new()
+            }
+        ))
     }
 
     /// Round up to the first controller tick whose written duration covers
@@ -1771,12 +1963,19 @@ impl DefaultPost {
             )?);
             self.emit_owned(all)
         } else if left {
-            Err("this machine dialect declares no left-hand tapping (tap_synchronized G33.1, or tap_cycle_left such as G74): a left-hand tap cannot be written for it".into())
+            Err(self.unwritten(
+                "a left-hand tap (hand=\"left\")",
+                "writes no left-hand tapping cycle (G74, or synchronized tapping)",
+                &["tap the holes on a machine whose post writes left-hand tapping"],
+                Some("left_tapping"),
+            ))
         } else {
-            Err(
-                "this machine dialect declares no tapping cycle (tap_synchronized or tap_cycle)"
-                    .into(),
-            )
+            Err(self.unwritten(
+                "a tapping cycle (Tapping)",
+                "writes no tapping cycle (G84, or synchronized tapping)",
+                &["tap the holes on a machine whose post writes a tapping cycle"],
+                Some("tapping"),
+            ))
         }
     }
 
@@ -1864,5 +2063,102 @@ impl DefaultPost {
             None | Some(Controller::Carvera(_)) => {}
         }
         Ok(())
+    }
+}
+
+/// A number as Python's `{:g}` writes it (6 significant digits), for
+/// messages that must read as the Python posts' do.
+pub(crate) fn general_number(value: f64) -> String {
+    if value == 0. || !value.is_finite() {
+        return format!("{value}");
+    }
+    let exponent = value.abs().log10().floor() as i32;
+    if (-4..6).contains(&exponent) {
+        let decimals = (5 - exponent).max(0) as usize;
+        let text = format!("{value:.decimals$}");
+        if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            text
+        }
+    } else {
+        format!("{value:e}")
+    }
+}
+
+/// A word's decimal value as (integer, decimals): exact, as the control reads it.
+fn word_decimal(word: &str) -> Result<(i128, u32), String> {
+    let text = word.get(1..).unwrap_or("");
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let digits = format!("{whole}{fraction}");
+    if digits.is_empty() || digits.len() > 30 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid word {word}"));
+    }
+    let value: i128 = digits.parse().map_err(|_| format!("invalid word {word}"))?;
+    Ok((if negative { -value } else { value }, fraction.len() as u32))
+}
+
+/// Intermediate pecks the control makes from R to Z, Q at a time: the k >= 1
+/// with R - kQ above Z, in exact decimal arithmetic.
+fn canned_control_pecks(r: (i128, u32), z: (i128, u32), q: (i128, u32)) -> Result<usize, String> {
+    let scale = r.1.max(z.1).max(q.1);
+    let at = |(v, d): (i128, u32)| v * 10i128.pow(scale - d);
+    let (r, z, q) = (at(r), at(z), at(q));
+    if q <= 0 {
+        return Err("pecking cycle needs a positive Q".into());
+    }
+    if r <= z {
+        return Ok(0);
+    }
+    usize::try_from((r - z + q - 1) / q - 1).map_err(|_| "too many pecks".to_string())
+}
+
+/// Intermediate pecks of a planned G83/G73 hole, accumulated as the drilling
+/// planner does (holes.rs `canned_moves`).
+fn canned_peck_count(r_mm: f64, z_mm: f64, peck_mm: f64) -> usize {
+    let (mut count, mut depth) = (0, r_mm - peck_mm);
+    while depth > z_mm {
+        count += 1;
+        depth -= peck_mm;
+    }
+    count
+}
+
+/// The canned-cycle peck (mm) the machine's Q word holds that is nearest
+/// `peck_mm` without being deeper (whole output steps, as the decoder reads
+/// the word back); None below one step. `postprocessor.peck_on_output`.
+fn peck_on_output(machine: &super::machine::Machine, peck_mm: f64) -> Result<Option<f64>, String> {
+    let (value, decimals) = word_decimal(&format!("Q{peck_mm}"))?;
+    let inch = machine.output_units == "inch";
+    // steps = floor(peck / unit * 10^decimals), unit 25.4 = 254 / 10.
+    let (numerator, denominator) = if inch {
+        (value * 10, 254 * 10i128.pow(decimals))
+    } else {
+        (value, 10i128.pow(decimals))
+    };
+    let numerator = numerator
+        .checked_mul(10i128.pow(machine.decimals))
+        .ok_or("peck_mm out of range")?;
+    let steps = numerator.div_euclid(denominator);
+    if steps <= 0 {
+        return Ok(None);
+    }
+    let held: f64 = format!("{steps}e-{}", machine.decimals)
+        .parse()
+        .map_err(|_| "peck_mm out of range".to_string())?;
+    Ok(Some(held * machine.unit()))
+}
+
+/// A float as Python's repr writes it, for messages that name a value to set.
+fn python_float(value: f64) -> String {
+    let text = format!("{value}");
+    if text.contains('.') || text.contains('e') || text.contains("inf") || text.contains("NaN") {
+        text
+    } else {
+        text + ".0"
     }
 }

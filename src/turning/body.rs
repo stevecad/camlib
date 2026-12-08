@@ -1498,6 +1498,7 @@ pub(crate) fn test_solid_bar(side_clearance_deg: f64, min_bore_diameter_mm: f64)
                 diameter_mm: 5.,
                 axis_x_mm: 2.34,
                 z_mm: [6., 30.],
+                min_bore_diameter_mm: None,
             }),
         },
         body: Some(ToolBody {
@@ -2168,6 +2169,7 @@ mod tests {
             diameter_mm: 10.,
             axis_x_mm: 6.,
             z_mm: [0., 60.],
+            min_bore_diameter_mm: None,
         });
         for axis_y in [0., 3., -2.5] {
             t.body.as_mut().unwrap().bar_axis_y_mm = axis_y;

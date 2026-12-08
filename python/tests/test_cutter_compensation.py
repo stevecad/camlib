@@ -272,7 +272,7 @@ class CutterCompensationTest(unittest.TestCase):
             flood=True,
             rapid_mm_min=6000,
         )
-        with self.assertRaisesRegex(Exception, "does not declare radius_left"):
+        with self.assertRaisesRegex(Exception, "writes no cutter compensation"):
             posted_text(j, h, haas.HaasNGCPost, haas.HaasNGCDecoder)
 
     def test_fanuc_and_haas_turn_it_on_and_off_in_the_move_block(self):

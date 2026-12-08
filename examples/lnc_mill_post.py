@@ -230,6 +230,11 @@ def define_machine(
 
 class LNCMillPost(GCodePost):
     version = 'lnc-mill-v01.02-1'
+    # What to declare to have this post write what a refusal names (#582).
+    machine_options = dict.fromkeys(
+        ('tapping', 'left_tapping'),
+        'declare rigid_tapping_m29=True on the LNC machine (define_machine) if the control taps rigidly with M29 S',
+    )
 
     def words(self, addresses, values, *, dimensional=True):
         # Decimal points on every dimensional word: no word depends on how the

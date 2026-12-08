@@ -1164,6 +1164,216 @@ def _divide_at_c0(shape):
     return result, len(result.Faces()) - len(faces)
 
 
+# A sphere face is put on a sphere with its axis turned only when the face lies
+# within this angle of a hemisphere about its pole (its trims at least this far
+# above the equator): the turned poles are then at least this far off it.
+_POLE_MARGIN_RAD = math.radians(10)
+# The most samples a turned face's pcurve is interpolated through (#583).
+_POLE_PCURVE_SAMPLES = 1 << 17
+
+
+def _sphere_pcurve(edge, sphere, tolerance, cancel):
+    """A pcurve of `edge` on `sphere` (a gp_Sphere) and a bound on how far it
+    lies from the edge: the C2 cubic through the exact sphere parameters of
+    the edge's points at its own parameters (so that the pcurve and the edge
+    curve correspond at every parameter, OpenCascade's same-parameter
+    tolerance), with as many samples as that bound needs to be within
+    `tolerance`. None where `_POLE_PCURVE_SAMPLES` do not reach it.
+
+    The bound, per span [t0, t1] between samples: g(t) = S(p(t)) - C(t) is
+    C2 there, so |g| <= max(|g(t0)|, |g(t1)|) + max|g''| (t1 - t0)^2 / 8
+    (linear interpolation's remainder). With w = p' and S the sphere of
+    radius r, |S_uu|, |S_uv|, |S_vv|, |S_u|, |S_v| <= r, so
+    |g''| <= r (|w_u| + |w_v|)^2 + r (|p''_u| + |p''_v|) + |C''|
+          <= 2 r |w|^2 + sqrt(2) r |p''| + |C''|,
+    with |w| and |p''| from the convex hulls of the span's Bezier
+    derivatives (`_bezier_bounds`) and |C''| from the edge curve's
+    (`_curve_bounds`). The edge's tolerance becomes this bound, which the
+    export charges as CAD tolerance like any other."""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.ElSLib import ElSLib
+    from OCP.Geom import Geom_SphericalSurface
+    from OCP.Geom2dAPI import Geom2dAPI_Interpolate
+    from OCP.Geom2dConvert import Geom2dConvert_BSplineCurveToBezierCurve
+    from OCP.gp import gp_Pnt2d
+
+    try:
+        from OCP.TColgp import TColgp_HArray1OfPnt2d as Points
+        from OCP.TColStd import TColStd_HArray1OfReal as Reals
+    except ImportError:  # OCP 8 moved collection aliases.
+        from OCP.collections import HArray1_double as Reals, HArray1_gp_Pnt2d as Points
+
+    curve = BRepAdaptor_Curve(edge)
+    t0, t1 = curve.FirstParameter(), curve.LastParameter()
+    accel = _curve_bounds(curve, 3)[1]
+    if accel is None or not t0 < t1:
+        return None, None
+    radius = sphere.Radius()
+    surface = Geom_SphericalSurface(sphere.Position(), radius)
+    count = 64
+    while count <= _POLE_PCURVE_SAMPLES:
+        _check_cancel(cancel)
+        params = [t0 + (t1 - t0) * k / count for k in range(count + 1)]
+        params[-1] = t1
+        uv = []
+        for t in params:
+            u, v = ElSLib.Parameters_s(sphere, curve.Value(t))
+            if uv:  # continuous in u (the face is far from the seam: no wrap)
+                u += round((uv[-1][0] - u) / math.tau) * math.tau
+            uv.append((u, v))
+        nodes, values = Points(1, count + 1), Reals(1, count + 1)
+        for k, ((u, v), t) in enumerate(zip(uv, params), 1):
+            nodes.SetValue(k, gp_Pnt2d(u, v))
+            values.SetValue(k, t)
+        interpolate = Geom2dAPI_Interpolate(nodes, values, False, 1e-12)
+        interpolate.Perform()
+        if not interpolate.IsDone():
+            return None, None
+        spline = interpolate.Curve()
+        arcs = Geom2dConvert_BSplineCurveToBezierCurve(spline)
+        if spline.IsRational() or arcs.NbArcs() != count:
+            return None, None
+        bound = 0.0
+        for k in range(count):
+            speed, second = _bezier_bounds(arcs.Arc(k + 1), params[k + 1] - params[k])
+            ends = max(surface.Value(*uv[j]).Distance(curve.Value(params[j])) for j in (k, k + 1))
+            most = 2 * radius * speed * speed + math.sqrt(2) * radius * second + accel
+            bound = max(bound, ends + most * (params[k + 1] - params[k]) ** 2 / 8)
+        if bound <= tolerance:
+            return spline, bound
+        count *= 2
+    return None, None
+
+
+def _turn_sphere_poles_off(shape, max_error_mm, cancel):
+    """The solid with each sphere face that holds one of its sphere's poles
+    put on the same sphere with its axis turned a quarter turn, so that
+    neither pole nor the seam is on the face (#583, #585). Returns the solid,
+    how many faces were turned, and why any face that holds a pole was not.
+
+    At a pole the sphere's parameter lines meet: there |F_uv| is r, so the
+    facets the parametric bound proves are a fan of slivers narrower than a
+    thousandth of a millimetre (1,244 at the top of an 80 mm cap), which no
+    later operation should have to handle. The same face on a sphere whose
+    axis is turned away has no such point. Only the parametrization changes:
+    the face is the same region of the same sphere, bounded by the same
+    edges, each given a pcurve on the turned sphere with its own bound
+    (`_sphere_pcurve`), which the export charges as CAD tolerance. The face
+    is checked (valid, its area, the solid's validity and volume) before it
+    replaces the original; a face that cannot be turned (one that reaches
+    the equator, or a check fails) keeps its pole and is reported."""
+    import cadquery as cq
+    from OCP.BRep import BRep_Builder, BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.BRepGProp import BRepGProp
+    from OCP.BRepTools import BRepTools, BRepTools_ReShape, BRepTools_WireExplorer
+    from OCP.Geom import Geom_SphericalSurface
+    from OCP.GeomAbs import GeomAbs_Sphere
+    from OCP.GProp import GProp_GProps
+    from OCP.TopAbs import TopAbs_REVERSED
+    from OCP.TopoDS import TopoDS
+    from OCP.gp import gp_Ax3
+
+    def area(face):
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props, 1e-9)
+        return props.Mass()
+
+    reshape = BRepTools_ReShape()
+    turned, kept = 0, []
+    for index, face in enumerate(shape.Faces()):
+        _check_cancel(cancel)
+        adaptor = BRepAdaptor_Surface(face.wrapped)
+        if adaptor.GetType() != GeomAbs_Sphere:
+            continue
+        u0, u1, v0, v1 = BRepTools.UVBounds_s(face.wrapped)
+        north, south = v1 >= math.pi / 2 - 1e-12, v0 <= -math.pi / 2 + 1e-12
+        if not north and not south:
+            continue
+        where = f'sphere face {index} (radius {adaptor.Sphere().Radius():g} mm)'
+        if north and south:
+            kept.append(f'{where} holds both poles of its sphere')
+            continue
+        if (v0 if north else -v1) < _POLE_MARGIN_RAD:
+            kept.append(
+                f'{where} reaches within {math.degrees(_POLE_MARGIN_RAD):g} degrees of its equator '
+                '(a hemisphere or more): no turn of its axis puts both poles off it'
+            )
+            continue
+        sphere = adaptor.Sphere()
+        position = sphere.Position()
+        # The new axis is square to the old one, and the new seam (u = 0)
+        # runs through the old opposite pole: the face, within 80 degrees of
+        # its pole, is at least 10 degrees from the new poles and 90 from
+        # the new seam.
+        axis = position.Direction()
+        sphere.SetPosition(gp_Ax3(sphere.Location(), position.XDirection(), axis.Reversed() if north else axis))
+        surface = Geom_SphericalSurface(sphere.Position(), sphere.Radius())
+        wires, curves, failed = [], [], None
+        for wire in face.Wires():
+            builder = BRepBuilderAPI_MakeWire()
+            explorer = BRepTools_WireExplorer(wire.wrapped, face.wrapped)
+            while explorer.More():
+                edge = explorer.Current()
+                # The pole's degenerated edge and the seam are the old
+                # parametrization's, not the face's boundary.
+                if not BRep_Tool.Degenerated_s(edge) and not BRep_Tool.IsClosed_s(edge, face.wrapped):
+                    spline, bound = _sphere_pcurve(edge, sphere, 1e-3 * max_error_mm, cancel)
+                    if spline is None:
+                        failed = 'no pcurve within a thousandth of the requested error'
+                    curves.append((edge, spline, bound))
+                    builder.Add(edge)
+                explorer.Next()
+            if not builder.IsDone():
+                failed = 'its boundary does not close without the seam'
+                break
+            wires.append(builder.Wire())
+        if failed is None and not wires:
+            failed = 'it has no boundary besides the seam'
+        if failed is not None:
+            kept.append(f'{where} keeps its pole: {failed}')
+            continue
+
+        def build(loops):
+            maker = BRepBuilderAPI_MakeFace(surface, loops[0], True)
+            for loop in loops[1:]:
+                maker.Add(loop)
+            if not maker.IsDone():
+                return None
+            made = maker.Face()
+            builder = BRep_Builder()
+            for edge, spline, bound in curves:
+                builder.UpdateEdge(edge, spline, made, max(bound, BRep_Tool.Tolerance_s(edge)))
+            return made
+
+        before = area(face.wrapped)
+        rebuilt = build(wires)
+        if rebuilt is not None and area(rebuilt) < 0:
+            # The same loops bound the other side of the sphere: reversed.
+            rebuilt = build([TopoDS.Wire(loop.Reversed()) for loop in wires])
+        if rebuilt is not None and face.wrapped.Orientation() == TopAbs_REVERSED:
+            rebuilt = TopoDS.Face(rebuilt.Reversed())
+        # The area is integrated numerically on each parametrization, to
+        # about 1e-5 of it; the other side of the sphere differs by far more.
+        if (
+            rebuilt is None
+            or not BRepCheck_Analyzer(rebuilt).IsValid()
+            or abs(abs(area(rebuilt)) - abs(before)) > 1e-3 * abs(before)
+        ):
+            kept.append(f'{where} keeps its pole: the face on the turned sphere did not check')
+            continue
+        reshape.Replace(face.wrapped, rebuilt)
+        turned += 1
+    if not turned:
+        return shape, 0, kept
+    result = cq.Shape.cast(reshape.Apply(shape.wrapped))
+    if not result.isValid() or abs(result.Volume() - shape.Volume()) > 1e-6 * max(1.0, abs(shape.Volume())):
+        return shape, 0, kept + ['the solid with its sphere faces turned did not check: all kept their poles']
+    return result, turned, kept
+
+
 def _straighten_line_pcurve(curve, first, last, axis, target):
     """Straighten a 2D line pcurve on [first, last] to constant `target` on `axis`.
     Returns `(new_curve, du, dv, hull_points)` before numerical guard inflation."""
@@ -1485,6 +1695,7 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
     shape = cq.Shape.cast(BRepBuilderAPI_Copy(shape.wrapped, True, False).Shape())
     if not shape.Faces():
         raise ValueError('CAD surface has no faces')
+    shape, poles_turned, poles_kept = _turn_sphere_poles_off(shape, max_error_mm, cancel)
     shape, divided = _divide_at_c0(shape)
     faces = shape.Faces()
     topology = max(
@@ -2028,6 +2239,8 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
             seed_deflection_mm=seed_deflection,
             tolerances_tightened_for_meshing=tightened,
             faces_divided_at_c0=divided,
+            sphere_poles_turned_off=poles_turned,
+            sphere_poles_kept=tuple(poles_kept),
             seams_straightened=straightened,
             cusp_trim_bisections=cusp_bisections,
             extraction_ms=(time.perf_counter() - started) * 1000,

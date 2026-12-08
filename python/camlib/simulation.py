@@ -119,6 +119,41 @@ class ReachRefused(SimulationError):
         self.refusal = refusal
 
 
+def _ended_without_output(process, operation):
+    """What to say when the native engine stopped without a message (#583):
+    how it ended (a signal: on Linux a SIGKILL is most often the
+    out-of-memory killer at the container's or system's memory limit) and
+    the operation it was running."""
+    import signal
+
+    try:
+        code = process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        code = None
+    where = ""
+    if operation is not None:
+        where = f" while running operation {operation.get('id')!r} ({operation.get('kind', 'unknown kind')})"
+    # A negative return code is a signal's number on POSIX only (subprocess
+    # documents it so); on Windows it is an exit status like any other.
+    if code is not None and code < 0 and os.name == "posix":
+        try:
+            name = signal.Signals(-code).name
+        except ValueError:
+            name = f"signal {-code}"
+        cause = (
+            ": most often the system's out-of-memory killer, when the process reached the memory limit "
+            "(a container's --memory, a cgroup's memory.max). Give it more memory, set "
+            "CAMLIB_MEMORY_BUDGET_BYTES below the limit so camlib refuses with what it needs, or make the "
+            "operation smaller"
+            if name == "SIGKILL"
+            else ""
+        )
+        return f"the native engine (cam-sim-stream) was killed by {name}{where}{cause}"
+    if code not in (None, 0):
+        return f"the native engine (cam-sim-stream) exited with status {code}{where} without a message"
+    return f"the native engine (cam-sim-stream) ended its output early{where} without a message"
+
+
 def _stream_error(diagnostic):
     """The error for a native stream's diagnostic: ``ReachRefused`` when the
     engine refused for reach (its marker line is removed from the message),
@@ -1964,9 +1999,10 @@ class Simulation:
         if self.cancelled:
             return "simulation cancelled; prefix remains partial"
         self._errors.seek(0)
-        return (
-            self._errors.read(4096).decode(errors="replace").strip() or "native simulation ended before expected output"
-        )
+        written = self._errors.read(4096).decode(errors="replace").strip()
+        if written:
+            return written
+        return _ended_without_output(self._process, getattr(self, "_operation", None))
 
     def _fill(self, count):
         """Buffer at least ``count`` unread bytes (reading what arrives, in
@@ -2228,6 +2264,9 @@ class Simulation:
         active_cuts = active_taps = 0
         checks = self._motion_checks()
         while True:
+            # The operation planned or run now, named if the engine stops
+            # without a message.
+            self._operation = definitions[completed_operations] if completed_operations < len(definitions) else None
             if active is not None:
                 # The buffered run of motion frames (and their verification
                 # records), accepted natively in one call.

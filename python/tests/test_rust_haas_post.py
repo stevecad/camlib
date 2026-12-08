@@ -5,6 +5,7 @@ import json
 import unittest
 
 from camlib._buffers import native
+from camlib.jobs import canned_pecks_at_output
 from camlib.post import LoweringOptions, post_job, post_job_input
 from test_rust_post import ROOT, example, plain, python_release
 
@@ -29,7 +30,10 @@ class RustHaasPostTest(unittest.TestCase):
             decoder=haas.HaasNGCDecoder,
             lowering=lowering,
         )
-        source = post_job_input(job, "top", machine=machine, accept=accept, lowering=lowering)
+        # The job as Job.post_nc plans it for this machine: canned pecks at the peck its Q word holds (#581). Posted
+        # as written, an inch machine's Q would hold a deeper peck than planned, which post_job refuses.
+        planned, _ = canned_pecks_at_output(job, "top", machine)
+        source = post_job_input(planned, "top", machine=machine, accept=accept, lowering=lowering)
         rust = post_job(source)
         self.assertEqual(rust["posting"]["definition"]["machine"], plain(machine.to_dict()))
         self.assertEqual(rust["posting"]["definition"]["post_version"], haas.HaasNGCPost.version)
@@ -250,7 +254,7 @@ class RustHaasPostTest(unittest.TestCase):
             (job(peck_mm=1.5), dict(setting_22_mm=0.254, setting_52_mm=2), "clears chips above R"),
             (job(peck_mm=1.5), dict(setting_22_mm=0.5, setting_52_mm=0), "differs from Setting 22"),
             (job(peck_mm=1.5, peck_mode="chip_break"), {}, "G73 needs Setting 22"),
-            (tap_job(tapping), {}, "declares no tapping cycle"),
+            (tap_job(tapping), {}, "writes no tapping cycle"),
         ):
             m = machine_for(j, **settings)
             with self.subTest(message=message):

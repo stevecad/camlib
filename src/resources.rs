@@ -87,13 +87,30 @@ pub fn memory_budget() -> Option<u64> {
 pub fn check_memory(bytes: u128, what: &str) -> Result<(), String> {
     match memory_budget() {
         Some(budget) if bytes > budget as u128 => Err(format!(
-            "{what} needs about {:.1} GiB but only {:.1} GiB is available; use a coarser \
+            "{what} needs about {} but only {} is available; use a coarser \
              resolution or larger step, split the job, or raise CAMLIB_MEMORY_BUDGET_BYTES",
-            bytes as f64 / (1u64 << 30) as f64,
-            budget as f64 / (1u64 << 30) as f64
+            amounts(bytes, budget as u128).0,
+            amounts(bytes, budget as u128).1
         )),
         _ => Ok(()),
     }
+}
+
+/// Two amounts of memory, in GiB with as many decimals as it takes (up to
+/// six, then in bytes) for them to read differently when they differ (#583:
+/// "needs about 1.1 GiB but only 1.1 GiB is available").
+fn amounts(need: u128, have: u128) -> (String, String) {
+    let gib = (1u64 << 30) as f64;
+    for decimals in 1..=6 {
+        let (a, b) = (
+            format!("{:.*} GiB", decimals, need as f64 / gib),
+            format!("{:.*} GiB", decimals, have as f64 / gib),
+        );
+        if a != b || need == have {
+            return (a, b);
+        }
+    }
+    (format!("{need} bytes"), format!("{have} bytes"))
 }
 
 #[cfg(test)]
@@ -110,5 +127,25 @@ mod tests {
         });
         // Outside a scope the budget is live free memory again (not a fixed value).
         assert_eq!(SCOPED.with(Cell::get), None);
+    }
+
+    #[test]
+    fn a_refusal_shows_the_two_amounts_differently() {
+        // #583: 1.14 and 1.06 GiB both printed as "1.1 GiB".
+        let gib = 1u64 << 30;
+        let budget = gib + gib / 16;
+        let message = with_memory_budget(budget, || {
+            check_memory(gib as u128 + gib as u128 / 7, "x").unwrap_err()
+        });
+        assert!(
+            message.contains("needs about 1.14 GiB but only 1.06 GiB"),
+            "{message}"
+        );
+        let message = with_memory_budget(gib, || check_memory(gib as u128 + 1, "x").unwrap_err());
+        assert!(
+            message.contains(&format!("{} bytes but only {gib} bytes", gib + 1)),
+            "{message}"
+        );
+        assert_eq!(amounts(5 * gib as u128, gib as u128).0, "5.0 GiB");
     }
 }

@@ -10,6 +10,7 @@ from __future__ import annotations
 from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, localcontext
+from fractions import Fraction
 from itertools import islice
 import math
 import json
@@ -678,6 +679,10 @@ class GCodeDialect:
             error <= 100 * self.radius_tolerance_mm and error <= self.radius_relative_tolerance * max(r1, r2)
         )
 
+    def declares(self, effect):
+        """Whether this dialect has a code for ``effect``."""
+        return any(command.effect == effect for command in self.commands)
+
     def code(self, effect):
         for command in self.commands:
             if command.effect == effect:
@@ -1257,6 +1262,49 @@ def _machine_memo(machine):
     return memo
 
 
+def _tool_table_mismatch(machine, tools):
+    """Which of the program's tools the machine's tool table does not hold,
+    and what to change (#582)."""
+    held = {s.tool: s.gauge_length_mm for s in machine.tools}
+    missing = []
+    for t in tools:
+        if t.id not in held:
+            missing.append(f'{t.id} (not in the table)')
+        elif held[t.id] != t.gauge_length_mm:
+            missing.append(f'{t.id} (gauge length {t.gauge_length_mm:g} mm, the table has {held[t.id]:g} mm)')
+    listed = ', '.join(missing)
+    have = ', '.join(f'{s.tool} ({s.gauge_length_mm:g} mm)' for s in machine.tools) or 'none'
+    message = f'the machine\'s tool table does not hold the program\'s tools {listed}; it holds {have}'
+    if not machine.tool_changes and len(tools) > 1:
+        return (
+            f'{message}. This machine changes no tools (tool_changes=False): post one tool per program, a setup '
+            f'for each tool ({", ".join(t.id for t in tools)})'
+        )
+    return f'{message}: add a ToolSetting for each tool, at its gauge length, to the machine\'s tools'
+
+
+def _canned_peck_count(r_mm, z_mm, peck_mm):
+    """Intermediate pecks of a planned G83/G73 hole: the depths R - kQ above
+    Z, accumulated as the drilling planner does (holes.rs canned_moves)."""
+    count, depth = 0, r_mm - peck_mm
+    while depth > z_mm:
+        count += 1
+        depth -= peck_mm
+    return count
+
+
+def peck_on_output(machine, peck_mm):
+    """The canned-cycle peck (mm) a machine's Q word can hold that is
+    nearest ``peck_mm`` without being deeper: a whole number of output
+    steps (10^-decimals of the output unit), as the decoder reads that word
+    back. None when ``peck_mm`` is less than one step (#581)."""
+    inch = machine.output_units == 'inch'
+    steps = math.floor(Fraction(repr(float(peck_mm))) / Fraction('25.4' if inch else '1') * 10**machine.decimals)
+    if steps <= 0:
+        return None
+    return float(Decimal(steps).scaleb(-machine.decimals)) * (25.4 if inch else 1)
+
+
 def _dark_dwell(dialect, seconds):
     """The refusal of a dwell under a beam fired with M4 (beam_effect
     'spindle_ccw'): GRBL's dynamic laser power, where "When not in motion,
@@ -1281,6 +1329,11 @@ class PostProcessor(_TransactionCopy):
     """
 
     version = '1'
+    # What to declare on this post's machine to have it write a capability
+    # it does not write as declared, as a phrase for refusals (#582): keys
+    # 'cutter_compensation', 'tapping', 'left_tapping', 'dwell'. A controller
+    # post fills in the options its own define_machine has; none by default.
+    machine_options = MappingProxyType({})
 
     def __init__(self, machine):
         self.machine = machine
@@ -1299,6 +1352,20 @@ class PostProcessor(_TransactionCopy):
         self._placed = (False, False, False)
         # The operation currently being posted (for dwell refusals that name it).
         self._operation = None
+
+    def unwritten(self, asks, writes_none, *changes, option=None):
+        """A refusal for an operation that asks for something this controller's
+        post does not write (#582): the operation, what it asked for, that the
+        post does not write it, and what to change (``changes``, plus the
+        post's own machine option for ``option`` when it has one)."""
+        op = getattr(self, '_operation', None)
+        changes = [c for c in changes if c]
+        if option is not None and self.machine_options.get(option):
+            changes.insert(0, self.machine_options[option])
+        fix = '; or '.join(changes)
+        name = getattr(self.machine, 'name', None)
+        post = f'this controller\'s post ({name})' if name else "this controller's post"
+        return ValueError(f'{op + ": " if op else ""}the operation asks for {asks}, and {post} {writes_none}: {fix}')
 
     def emit(self, *words):
         line = ' '.join(str(w) for w in words if w is not None and w != '')
@@ -1838,6 +1905,17 @@ class GCodePost(PostProcessor):
 
     def on_spindle(self, event):
         d = self.machine.dialect
+        if event.rpm != 0 and not d.declares('spindle_' + event.direction):
+            hand = 'counter-clockwise (M4)' if event.direction == 'ccw' else 'clockwise (M3)'
+            raise self.unwritten(
+                f'the spindle turning {hand}'
+                + (' (a left-hand tap, or a tool that cuts that way)' if event.direction == 'ccw' else ''),
+                f'writes no {hand} spindle',
+                'use a tool that cuts the other way (a right-hand tap: hand="right")'
+                if event.direction == 'ccw'
+                else '',
+                'make the operation on a machine whose control turns the spindle that way',
+            )
         if event.rpm != 0 and getattr(self, '_css', False):
             # Out of constant surface speed first: S is an rpm again.
             self.emit(d.code('rpm_mode'))
@@ -1900,6 +1978,13 @@ class GCodePost(PostProcessor):
             raise ValueError(
                 "this machine's controller applies the kerf from its own setup: it takes no wear compensation "
                 'from the program'
+            )
+        if event.side != 'off' and not d.declares('radius_' + event.side):
+            raise self.unwritten(
+                'cutter compensation in the control (compensation="wear": G41/G42, the wear in a D register)',
+                'writes no cutter compensation (G41/G42)',
+                'plan the operation with compensation="computer" (camlib offsets the path by the tool radius itself)',
+                option='cutter_compensation',
             )
         if event.side == 'off':
             if d.compensation_with_move:
@@ -2053,6 +2138,19 @@ class GCodePost(PostProcessor):
         if getattr(self, '_beam_on', False) and d.beam_effect == 'spindle_ccw':
             op = getattr(self, '_operation', None)
             raise ValueError((f'{op}: ' if op else '') + _dark_dwell(d, event.seconds))
+        if not d.declares('dwell'):
+            cycle = (
+                f'drill with canned_cycle=True, written as the {d.code("drill_dwell_cycle")} cycle with its dwell'
+                if d.declares('drill_dwell_cycle') and d.declares('cycles_off')
+                else ''
+            )
+            raise self.unwritten(
+                f'a dwell of {event.seconds:g} s (dwell_s)',
+                'writes no standalone dwell (G4)',
+                cycle,
+                'plan the operation without dwell_s',
+                option='dwell',
+            )
         self.emit(d.code('dwell'), d.dwell_word + self._dwell_value(event.seconds, milliseconds=False))
 
     def on_cycle(self, event):
@@ -2096,12 +2194,63 @@ class GCodePost(PostProcessor):
                 q = self.word('Q', q)
                 # Always with a decimal point: no control reads it as an increment count.
                 words.append(q if '.' in q else q + '.')
+        if event.peck_mm is not None:
+            self._check_canned_pecks(event, d.code(effect), words[2], words[3], words[4])
         if event.dwell_s is not None:
             words.append(self.cycle_dwell(event.dwell_s))
         words.extend(self.words((d.feed_word,), (event.feed_mm_min,)))
         self.emit(d.code(effect), *words)
         self._cycle_open = True
         self._covered = event.covers
+
+    def _check_canned_pecks(self, event, code, z_word, r_word, q_word):
+        """A G83/G73 block drills as the plan only when the control's pecks
+        are the planned ones. The control pecks Q at a time from R, each peck
+        Q deeper than the last, until Z (FANUC 0i-MB B-63844EN/02 §13.1.6
+        G83 and §13.1 G73; Haas 96-8210 Rev N, G83/G73; Centroid CNC12
+        Milling Operators Manual 12.35 G83 and 12.29 G73), reading R, Z and Q
+        as written, at the output resolution. So the written Q must not peck
+        deeper than planned, and the written R, Z and Q must give the planned
+        number of pecks (#581): otherwise the block is refused here, by
+        name, instead of the decoded program disagreeing with the plan."""
+        m = self.machine
+        unit = 25.4 if m.output_units == 'inch' else 1
+        written = float(q_word[1:]) * unit
+        r, z, q = (Fraction(Decimal(w[1:])) for w in (r_word, z_word, q_word))
+        # Intermediate pecks the control makes: k >= 1 with R - kQ above Z.
+        control = math.ceil((r - z) / q) - 1 if r > z else 0
+        planned = _canned_peck_count(event.r_mm, event.z_mm, event.peck_mm)
+        if written <= event.peck_mm and control == planned:
+            return
+        op = getattr(self, '_operation', None)
+        where = f'{code} hole at {self.word(m.dialect.axes[0], event.center_mm[0])} '
+        where += self.word(m.dialect.axes[1], event.center_mm[1])
+        step = f'{10.0**-m.decimals:.{m.decimals}f} {m.output_units}'
+        prefix = f'{op}: ' if op else ''
+        fallback = 'or drill without a canned cycle (canned_cycle=False)'
+        if written == event.peck_mm:
+            # The peck is exact; R and Z, rounded to the output, change the count.
+            raise ValueError(
+                f'{prefix}{where}: cannot be written as planned: from {r_word} to {z_word} (the retract plane and '
+                f'depth rounded to {step}) the control makes {control + 1} pecks of {q_word} where the plan makes '
+                f'{planned + 1}; put retract_z_mm and depth_z_mm on the output resolution, choose another peck_mm, '
+                + fallback
+            )
+        suggested = peck_on_output(m, event.peck_mm)
+        fix = (
+            f'set peck_mm={suggested!r} (written {self.word("Q", suggested)}, the nearest peck not deeper; '
+            'Job.post and Job.post_nc plan canned pecks at it), '
+            if suggested
+            else ''
+        )
+        deeper = written > event.peck_mm
+        raise ValueError(
+            f'{prefix}{where}: peck_mm {event.peck_mm!r} is not a whole number of output steps ({step}): the '
+            f'control reads {q_word} as {written!r} mm'
+            + (', deeper than planned' if deeper else '')
+            + (f' and makes {control + 1} pecks where the plan makes {planned + 1}' if control != planned else '')
+            + f'; {fix}{fallback}'
+        )
 
     def cycle_plane(self):
         """Canned cycles (G73-G89, G84/G74) drill along the plane's normal: in
@@ -2323,12 +2472,19 @@ class GCodePost(PostProcessor):
                 ),
             )
         elif left:
-            raise ValueError(
-                'this machine dialect declares no left-hand tapping (tap_synchronized G33.1, or tap_cycle_left '
-                'such as G74): a left-hand tap cannot be written for it'
+            raise self.unwritten(
+                'a left-hand tap (hand="left")',
+                'writes no left-hand tapping cycle (G74, or synchronized tapping)',
+                'tap the holes on a machine whose post writes left-hand tapping',
+                option='left_tapping',
             )
         else:
-            raise ValueError('this machine dialect declares no tapping cycle (tap_synchronized or tap_cycle)')
+            raise self.unwritten(
+                'a tapping cycle (Tapping)',
+                'writes no tapping cycle (G84, or synchronized tapping)',
+                'tap the holes on a machine whose post writes a tapping cycle',
+                option='tapping',
+            )
 
     def circular_values(self, curve):
         """Return representable endpoint and incremental IJK values in mm.
@@ -4137,6 +4293,9 @@ class PostEngine:
         self.machine = machine
         self.lowering = lowering
         self.setup_tolerance_mm = _setup_tolerance(setup_tolerance_mm)
+        # A streamed source's say of the operation whose first events it has
+        # just handed over (a callable, or None): `_track_operation`.
+        self.beginning_operation = None
         # Named pairs (including Haas NGC and Carvera) use the same contract
         # below; a declared machine never silently selects the default pair.
         # Started source events not yet fully checked, oldest first.
@@ -4175,7 +4334,7 @@ class PostEngine:
         if any(
             not any(t.id == s.tool and t.gauge_length_mm == s.gauge_length_mm for s in m.tools) for t in program.tools
         ):
-            raise ValueError('machine tool table does not match program assemblies/lengths')
+            raise ValueError(_tool_table_mismatch(m, program.tools))
         post = deepcopy(self.post, _machine_memo(m))
         decoder = self.decoder_type(m, program)
         post.geometry_tolerance_mm = program.tolerance_mm
@@ -4330,15 +4489,24 @@ class PostEngine:
         return native_post
 
     @staticmethod
-    def _track_operation(post, events, idx, event):
+    def _track_operation(post, events, idx, event, beginning=None):
         kind = event['kind']
         if kind == 'motion':
             post._operation = event['motion']['operation']
-        elif kind == 'cycle' or (kind == 'dwell' and getattr(post, '_operation', None) is None):
+        # A cycle, and the spindle start before an operation's first move,
+        # belong to the operation whose motion comes next (a refusal of the
+        # spindle's direction names that operation, #582). A streamed run
+        # hands an operation's first events over before its motions exist:
+        # its source then says which operation is beginning (``beginning``).
+        elif kind in ('cycle', 'spindle') or (kind == 'dwell' and getattr(post, '_operation', None) is None):
             for later in events[idx + 1 :]:
                 if later['kind'] == 'motion':
                     post._operation = later['motion']['operation']
                     break
+            else:
+                operation = beginning() if kind == 'spindle' and beginning is not None else None
+                if operation is not None:
+                    post._operation = operation
 
     def _format(self, events, originals, ranges, cancel, renumber=False):
         """renumber: a lowered batch's motion ids follow the decoded motions
@@ -4368,7 +4536,7 @@ class PostEngine:
                 and self.machine.traverse_feed_mm_min is not None
             ):
                 typed = replace(typed, feed_mm_min=self.machine.traverse_feed_mm_min)
-            self._track_operation(post, events, idx, event)
+            self._track_operation(post, events, idx, event, self.beginning_operation)
             post.position_mm = decoder.position
             post.source_event = _typed(original) if isinstance(original, dict) else original
             post.source_fraction = interval if kind == 'motion' else None
@@ -4476,7 +4644,7 @@ class PostEngine:
                 next_id = event['motion']['id'] if next_id is None else next_id
                 event = dict(event, motion=dict(event['motion'], id=next_id))
             typed = _typed(event) if self.lowering is not None or self.machine.schedule_post_feeds else original
-            self._track_operation(post, events, i, event)
+            self._track_operation(post, events, i, event, self.beginning_operation)
             post.position_mm = decoder.position
             post.source_event = _typed(original) if isinstance(original, dict) else original
             post.source_fraction = interval if kind == 'motion' else None

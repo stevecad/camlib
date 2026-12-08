@@ -57,7 +57,31 @@ SHAPES = {
         lambda: _filleted_box().rotate((0, 0, 0), (1, 2, 3), 31).translate((200, -50, 17)),
         0.005,
     ),
+    # A sphere face holding one pole, within 60 degrees of it: meshed on the
+    # same sphere with its axis turned off the face (#583), forward and
+    # reversed (the dish).
+    "spherical cap": (lambda: _spherical_cap(), 0.005),
+    "dish": (lambda: _dish(), 0.005),
 }
+
+
+def _spherical_cap():
+    return (
+        cq.Workplane("XY")
+        .sphere(6)
+        .translate((0, 0, -3))
+        .intersect(cq.Workplane("XY").box(20, 20, 10, centered=(True, True, False)))
+        .val()
+    )
+
+
+def _dish():
+    return (
+        cq.Workplane("XY")
+        .box(16, 16, 6, centered=(True, True, False))
+        .cut(cq.Workplane("XY").sphere(6).translate((0, 0, 9)))
+        .val()
+    )
 
 
 @lru_cache(None)
@@ -259,6 +283,41 @@ class WatertightCadMeshTest(unittest.TestCase):
                 for pole in poles:
                     near = [p for p in vertices if math.dist(p, pole) < 1e-6]
                     self.assertEqual(len(near), 1, near)
+
+    def test_a_pole_on_a_sphere_face_is_turned_off_it(self):
+        # #583: at a pole the sphere's parameter lines meet, and the facets
+        # the parametric bound proves there were a fan of slivers (1,244 at
+        # the top of an 80 mm cap, down to 1e-5 mm wide, some facing down),
+        # which Geodesic could not plan over. A face within 80 degrees of
+        # its pole is meshed on the same sphere with its axis turned: no
+        # facet meets at the pole, and none is a sliver.
+        for name, centre, pole in (("spherical cap", (0, 0, -3), (0, 0, 3)), ("dish", (0, 0, 9), (0, 0, 3))):
+            with self.subTest(shape=name):
+                surface = mesh(name)
+                self.assertEqual(surface.source["sphere_poles_turned_off"], 1)
+                self.assertEqual(surface.source["sphere_poles_kept"], ())
+                on_sphere = [t for t in surface.triangles if all(abs(math.dist(p, centre) - 6) < 1e-6 for p in t)]
+                self.assertGreater(len(on_sphere), 100)
+                # Before: 1,754 facets met at the cap's pole (2,469 at the
+                # dish's), the narrowest 1e-5 mm wide.
+                at_pole = [t for t in on_sphere if any(math.dist(p, pole) < 0.05 for p in t)]
+                self.assertLessEqual(len(at_pole), 12, len(at_pole))
+                array = np.array([t for t in on_sphere if min(math.dist(p, pole) for p in t) < 1.0])
+                sides = np.stack([np.linalg.norm(array[:, i] - array[:, (i + 1) % 3], axis=1) for i in range(3)])
+                widths = np.linalg.norm(np.cross(array[:, 1] - array[:, 0], array[:, 2] - array[:, 0]), axis=1)
+                self.assertGreater((widths / sides.max(0)).min(), 0.01)
+        # A face that reaches its equator (or holds both poles) keeps its
+        # pole, and the export says so.
+        hemisphere = (
+            cq.Workplane("XY")
+            .sphere(4)
+            .intersect(cq.Workplane("XY").box(10, 10, 5, centered=(True, True, False)))
+            .val()
+        )
+        kept = export_surface_mesh(hemisphere, max_error_mm=0.01).source
+        self.assertEqual(kept["sphere_poles_turned_off"], 0)
+        self.assertIn("reaches within 10 degrees of its equator", kept["sphere_poles_kept"][0])
+        self.assertIn("holds both poles", mesh("sphere").source["sphere_poles_kept"][0])
 
     def test_band_bounds_of_a_sphere_and_a_cone_cover_the_actual_interpolation_error(self):
         from OCP.BRepAdaptor import BRepAdaptor_Surface

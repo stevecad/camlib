@@ -510,6 +510,10 @@ class PostedRun(RecordedRun):
     Use OperationEvents for native operations. No machine connection is made.
     """
 
+    # What posting planned differently from the operations as given
+    # (Job.post: canned pecks at the peck the Q word holds, #581).
+    adjustments = ()
+
     def _planning_state(self):
         """Where the planning behind the posted program stands: its source's
         latest progress and operation boundary (``OperationEvents``), else the
@@ -596,6 +600,15 @@ class PostedRun(RecordedRun):
                 setup_tolerance_mm=setup_tolerance_mm,
             )
             self._output_tolerance_mm = machine.tolerance_mm
+
+            def beginning():
+                # The operation whose first events (tool change, spindle,
+                # coolant) the source has just handed over: the engine takes
+                # those before it asks the source for more.
+                said = getattr(owner, 'operation', None)
+                return said['operation'] if isinstance(said, dict) and said.get('stage') == 'begin' else None
+
+            self._engine.beginning_operation = beginning
             self._begin = self._engine.begin(self._source_header, run_id=run_id, cancel=self._post_cancel)
             begin = self._begin.data
             # A lathe whose tool change keeps the carriage within a bound

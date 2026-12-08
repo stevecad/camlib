@@ -1290,6 +1290,22 @@ refuses a mismatch. Posts without the cycle write the same moves explicitly.
 The stock checks prove each rapid inside a hole clear from the plunge that
 drilled it. Pecking with a dwell has no standard cycle and is refused.
 
+The control reads Q at its output resolution and pecks Q at a time from R
+until Z (FANUC 0i-MB B-63844EN/02 §13.1.6; Haas 96-8210 Rev N, G83/G73;
+Centroid CNC12 Milling Operators Manual 12.35/12.29). A `peck_mm` that is not
+a whole number of output steps would make the control peck differently from
+the plan: 2 mm in inches at 4 decimals is `Q0.0787` (1.99898 mm), and from R22
+to Z8 the control then makes eight pecks where 2 mm pecks make seven (#581).
+`Job.post` and `Job.post_nc` therefore plan each G83/G73 hole with the nearest
+peck the Q word holds that is **not deeper** than `peck_mm` (here 1.99898 mm,
+written `Q0.0787`) and report the change in `PostedProgram.adjustments` (and
+the run's `adjustments`): operation, field, requested and planned value, and
+why. A peck less than one output step is refused. Holes the machine does not
+write as a cycle keep their explicit pecks unchanged. A plan posted another way
+(a compiled setup's `post`, the Rust posting path) with a peck the Q word cannot
+hold is refused by name with the peck to set; so is a hole whose retract plane
+and depth, rounded to the output, would change the number of pecks.
+
 ### The R plane
 
 `retract_z_mm` is the R plane: where the rapid down from the clearance height
@@ -1973,10 +1989,28 @@ both followed from their starts), no two neighbouring passes more than
 `stepover_mm` apart anywhere: a blend between two edges or rails. Passes are
 followed on the surface like `Project`, with the same proofs.
 
-`camlib.cadquery.flow_paths(face, stepover_mm=..., along="u")` turns a CAD
-face's own parameter lines into XY paths at most `stepover_mm` apart, for
-`Project`: flow finishing that follows the face's shape. The face only shapes
-the passes; the surface mesh decides the heights and the clearance proof.
+`camlib.cadquery.flow_paths(face, stepover_mm=..., ball_radius_mm=..., along="u")`
+turns a CAD face's own parameter lines into XY paths at most `stepover_mm`
+apart (seen from above), for `Project`: flow finishing that follows the face's
+shape. The face only shapes the passes; the surface mesh decides the heights
+and the clearance proof.
+
+`ball_radius_mm` is required: it says where the ball goes on each line.
+`Project` puts the ball's centre on its paths, and on a sloped face the ball
+touches the face R x sin(slope) inward of its centre. With the ball's radius
+(the Project tool's), each path point is the face point moved out along the
+face's outward normal by that radius, so the ball resting there **touches the
+face on its line** (contact lines, as `Geodesic`'s contact mode); the passes
+then reach the face's lower edge and finish it wherever the ball can reach
+(#584: a 51-degree cap's foot was left at the roughing allowance over a band
+about 2 mm wide). A face that faces down where a line runs (an undercut), or
+has no normal at a sample, is refused by name. Contact lines along a sloped
+face's edge lie outside the face seen from above, by up to R x sin(slope):
+where the face reaches the stock's edge, such a line is outside the stock's
+XY and `Project` refuses it by name; give stock that covers those lines, or
+centre lines there. `ball_radius_mm=None` keeps
+the ball's centre on the lines: a band of about R x sin(slope) along a sloped
+face's lower edge is then never touched, and nothing reports it.
 
 ## Flat-area finishing: `Flat`
 
@@ -2275,8 +2309,24 @@ Nothing is rescaled to fit. Limits, so that what it cuts is clean:
 - **Mesh.** The surface mesh must be a clean tessellation: triangles thinner
   than a thousandth of its surface error (a tessellator's fan of slivers at a
   sphere's pole, say) are refused with their location, since no distance
-  across them is reliable. Re-export or repair the mesh (for a sphere, put
-  its pole off the surface).
+  across them is reliable. So is a hole in the upward-facing surface made only
+  of triangles narrower than the surface error that do not face up (#583):
+  such a triangle's orientation is below the mesh's accuracy, so it is no
+  wall, and the hole it would leave would ring the passes round it, start the
+  boundary seed there, and make the ball touch hundreds of slivers at once.
+  `export_surface_mesh` puts a sphere's pole off its face when the face lies
+  within 80 degrees of it (see the CadQuery adapter); a face that reaches its
+  sphere's equator (a hemisphere) keeps it and is listed in the mesh's
+  `source["sphere_poles_kept"]`. Mesh a whole upper hemisphere with
+  `export_hemisphere_surface`, or repair the mesh.
+- **Memory.** The exact distance fields (the seed's, the fills', and the
+  verification's, one per level) are checked against the memory budget
+  (`CAMLIB_MEMORY_BUDGET_BYTES`, else the free memory of the system and the
+  container) while their sources are inserted and while they propagate; a
+  plan that does not fit is refused saying how much it needs, never killed
+  part way. If the engine process is killed anyway (by the system's
+  out-of-memory killer, say), the error says so and names the operation it
+  was running.
 - **Concave creases** narrower than the ball (a sharp internal corner) cannot
   be reached in contact mode: the passes are trimmed there and bridged
   straight (reported as `unreachable_samples` and `bridged_spans`). For such
@@ -4006,7 +4056,12 @@ roughing setup its allowance.
     same frame, anywhere relative to the insert (a head ahead of it, a
     stepped head), its extent across the centre plane `y_mm=(low, high)`,
     and for a boring bar a `TurningBar(diameter_mm, axis_x_mm, z_mm,
-    axis_y_mm)`. `TurningHolder.rectangle(insert=, nose_radius_mm=, side=,
+    axis_y_mm, min_bore_diameter_mm=None)`. `min_bore_diameter_mm` is the
+    minimum bore its catalogue page gives for the bar with its insert:
+    where it is given, a cutting move that would leave a smaller bore
+    where the nose cuts is refused, naming the bar, the bore and the
+    minimum, besides the checks of the bar's shape (#593).
+    `TurningHolder.rectangle(insert=, nose_radius_mm=, side=,
     width_mm=, length_mm=, offset_mm=, y_mm=)` builds camlib's rectangle:
     outside, a shank behind the insert's reach (for a grooving blade, as
     wide as the blade: it cannot show the body behind a blade, whose

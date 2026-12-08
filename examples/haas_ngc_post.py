@@ -269,6 +269,15 @@ def define_machine(
 class HaasNGCPost(GCodePost):
     controller_name = 'haas_ngc'
     version = 'haas-ngc-2020-2'
+    # What to declare to have this post write what a refusal names (#582).
+    machine_options = {
+        'cutter_compensation': (
+            'declare cutter_compensation=True on the Haas machine (define_machine), with D registers that hold '
+            'only the wear'
+        ),
+        'tapping': 'declare rigid_tapping=True on the Haas machine if its rigid tapping option is installed',
+        'left_tapping': 'declare rigid_tapping=True on the Haas machine if its rigid tapping option is installed',
+    }
 
     def on_begin(self, program):
         self.emit('%')

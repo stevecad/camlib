@@ -148,6 +148,23 @@ solid, and reports in the mesh's `source`:
   move stays within the edge's tolerance (`seams_straightened`,
   `seam_straighten_error_mm`), charged to trim and surface error. Exact seams
   stay untouched; unstraightenable leaning seams are reported on mesher refusal.
+- A sphere face that holds one of its sphere's poles (a dome or a dish modelled
+  with an upright sphere) is meshed on the same sphere with its axis turned a
+  quarter turn, so that neither pole nor the seam is on it
+  (`sphere_poles_turned_off`, #583). At a pole the sphere's parameter lines
+  meet and its mixed derivative is the radius itself, so the facets the bound
+  proves there are a fan of slivers (1,244 of them, down to 1e-5 mm wide, at
+  the top of an 80 mm cap), which Geodesic cannot plan over. Only the
+  parametrization changes: the face is the same region of the same sphere with
+  the same edges. Each edge gets a pcurve on the turned sphere, a C2 cubic
+  through the exact sphere parameters of the edge's points at the edge's own
+  parameters, and the bound on its distance from the edge (from the
+  derivative bounds of each span, within a thousandth of `max_error_mm`)
+  becomes the edge's tolerance, charged as CAD tolerance below. The face is
+  checked (valid, same area, the solid valid with the same volume) before it
+  replaces the original. A face that reaches within 10 degrees of its
+  equator (a hemisphere) or holds both poles cannot be turned clear of them:
+  it keeps its pole, and `sphere_poles_kept` says which face and why.
 - The solid's own tolerances (`cad_topology_error_mm`, twice the largest) are
   part of the error. A solid whose tolerances alone exceed `max_error_mm` is
   refused; a loosely toleranced import needs a larger `max_error_mm`, or
@@ -340,8 +357,9 @@ decoded G-code.
   (`edge_weld_mm` per face in the mesh's `source`).
 - `export_stock_mesh(solid)`: a planar-faced solid (blank, casting envelope) as
   a `StockMesh` for `StockSpec.from_mesh`.
-- `flow_paths(face, ...)`: a face's parameter lines as XY passes for flow
-  finishing.
+- `flow_paths(face, stepover_mm=, ball_radius_mm=, ...)`: a face's parameter
+  lines as XY passes for flow finishing, placed so the ball's contact (or,
+  with `ball_radius_mm=None`, its centre) follows them.
 - `turning_section(solid)`: the turned profile and bore of a solid of
   revolution about Z for a lathe setup (`TurningSetup.from_section`), proven axisymmetric by its volume.
 - `tool_body_from_step(path, max_error_mm=, placement=, ...)` /

@@ -432,6 +432,18 @@ impl<'a> Field<'a> {
         let mut points: std::collections::HashSet<[u64; 3]> = std::collections::HashSet::new();
         let t_ins = std::time::Instant::now();
         for (n, &piece) in sources.iter().enumerate() {
+            // Inserting the sources makes windows too (a polygonal source
+            // of millions of pieces made 18.9 million before propagating,
+            // #583): checked here as in the propagation below.
+            if n % 1024 == 0 && n > 0 {
+                if cancel.is_cancelled() {
+                    return Err("geodesic planning cancelled".into());
+                }
+                crate::resources::check_memory(
+                    field.wins.len() as u128 * std::mem::size_of::<Win>() as u128 * 2,
+                    "geodesic distance windows",
+                )?;
+            }
             if trace::on() && n % 2000 == 0 && sources.len() > 1000 {
                 trace::line(|| {
                     format!(
@@ -2665,6 +2677,40 @@ mod tests {
             }
         }
         panic!("{p:?} off the mesh");
+    }
+
+    #[test]
+    fn inserting_sources_is_held_to_the_memory_budget() {
+        // #583: a verification level's source (millions of pieces at a
+        // sphere's pole) made 18.9 million windows while it was inserted,
+        // before the propagation's memory check ran, and the process was
+        // killed. Here 1,500 point sources in one face of a two-face mesh:
+        // thousands of windows, but too few propagation steps (16,384) for
+        // the propagation's own check to run.
+        let never = AtomicBool::new(false);
+        let (v, t) = grid(1, 10., |_, _| 0.);
+        let (v, t, topo) = build(v, t);
+        let [a, b, c] = t[0].map(|k| v[k as usize]);
+        let sources: Vec<Piece> = (0..1500)
+            .map(|k| {
+                let s = (k as f64 + 0.5) / 1500.;
+                let w = [0.75 - 0.5 * s, 0.5 * s, 0.25];
+                Piece::Point(
+                    0,
+                    [0, 1, 2].map(|i| w[0] * a[i] + w[1] * b[i] + w[2] * c[i]),
+                )
+            })
+            .collect();
+        assert!(Field::compute(&v, &t, &topo, &sources, f64::INFINITY, &never).is_ok());
+        let refused = crate::resources::with_memory_budget(1, || {
+            Field::compute(&v, &t, &topo, &sources, f64::INFINITY, &never).err()
+        });
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|e| e.contains("geodesic distance windows needs about")),
+            "{refused:?}"
+        );
     }
 
     #[test]
