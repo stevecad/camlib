@@ -584,6 +584,10 @@ pub struct ParallelReport {
     /// above the pass's entry height.
     #[serde(skip_serializing_if = "no_entries")]
     pub ramped_entries: usize,
+    /// Of those, passes too short to ramp on (or to reverse a ramp on)
+    /// entered by a ramp along their lead-in line instead (#586).
+    #[serde(skip_serializing_if = "no_entries")]
+    pub lead_in_ramps: usize,
     /// Passes entered by a plunge in air back along their first segment and
     /// a horizontal lead, because live stock stood above the air entry.
     #[serde(skip_serializing_if = "no_entries")]
@@ -1422,6 +1426,7 @@ impl ParallelPlan {
             transition_moves: 0,
             max_transition_height_mm: 0.,
             ramped_entries: 0,
+            lead_in_ramps: 0,
             side_entries: 0,
             max_admitted_plunge_mm: 0.,
             path_error_mm: op.path_error_mm,
@@ -2202,11 +2207,15 @@ impl ParallelPlan {
     /// row's line, or a pattern pass's polyline, as far as a ramp from the
     /// feed height would reach), from the stock's top over that path, never
     /// below the part's contact along it (z = max(planar ramp, contact)),
-    /// every move proven clear of the part (`ramped_entries`). No entry
-    /// declared, a one-way pass (a zigzag would cut back along the row),
-    /// stock above the feed height, a ramp that does not fit and one that is
-    /// not clear are refused, naming the pass: the cutter is never plunged
-    /// into stock. Sets `air_start`, `entry_target` and `ramp`.
+    /// every move proven clear of the part (`ramped_entries`). Where the
+    /// pass is too short for that ramp (it would have to reverse on a span
+    /// shorter than `min_length_mm`, #586) or the stock over it stands above
+    /// the feed height, the ramp runs along the pass's lead-in line instead
+    /// (`lead_in_ramp`, `lead_in_ramps`), with the same proofs. No entry
+    /// declared, a one-way pass (a zigzag would cut back along the row), and
+    /// a ramp that fits neither way or is not clear are refused, naming the
+    /// operation's pattern and the pass: the cutter is never plunged into
+    /// stock. Sets `air_start`, `entry_target` and `ramp`.
     fn plan_entry(
         &mut self,
         stock: &Stock,
@@ -2318,8 +2327,13 @@ impl ParallelPlan {
         }
         let b = line.last().copied().unwrap_or(a);
         let which = format!(
-            "parallel finishing {}: the pass entered at X{:.3} Y{:.3} Z{entry:.3} (its path runs towards X{:.3} Y{:.3}) has live stock {excess:.3} mm above the cutter there and up to Z{top:.3} along the path",
-            self.op.id, a[0], a[1], b[0], b[1]
+            "{} finishing {}: the pass entered at X{:.3} Y{:.3} Z{entry:.3} (its path runs towards X{:.3} Y{:.3}) has live stock {excess:.3} mm above the cutter there and up to Z{top:.3} along the path",
+            self.op.pattern.name(),
+            self.op.id,
+            a[0],
+            a[1],
+            b[0],
+            b[1]
         );
         let Some(ramp) = self.op.entry.as_ref().and_then(|e| e.ramp()) else {
             return Err(format!(
@@ -2331,24 +2345,164 @@ impl ParallelPlan {
                 "{which}: a one-way pass cannot ramp in (a zigzag would cut back along the row). Rough or rest-rough this area first, or cut the rows zigzag"
             ));
         }
-        if length <= 16. * self.op.tolerance_mm {
-            return Err(format!(
-                "{which}: the path is shorter than 16 tolerances, too short to ramp on. Rough or rest-rough this area first"
-            ));
-        }
-        if top > self.heights.feed {
-            return Err(format!(
+        // The ramp down the pass's own path, where it fits.
+        let along = if length <= 16. * self.op.tolerance_mm {
+            Err(format!(
+                "{which}: the path is shorter than 16 tolerances, too short to ramp on"
+            ))
+        } else if top > self.heights.feed {
+            Err(format!(
                 "{which}, above the feed height Z{:.3}: raise feed_z_mm/retract_z_mm or rough this area first",
                 self.heights.feed
-            ));
+            ))
+        } else {
+            ramp.zigzag(&chain, top, entry)
+                .map_err(|why| format!("{which}: {why}"))
+        };
+        let (curves, top) = match along {
+            Ok(curves) => (curves, top),
+            // A pass too short to ramp on, or to reverse a ramp on (#586):
+            // entered along its lead-in line instead, where that fits.
+            Err(refusal) => match self.lead_in_ramp(stock, &line, entry, excess, ramp, cancel)? {
+                Some(found) => {
+                    self.report.lead_in_ramps += 1;
+                    found
+                }
+                None => {
+                    return Err(format!(
+                        "{refusal}; nor does a ramp along its lead-in line (back along its first segment, at most {:.3} mm, or straight away from the stock) fit within the feed height, the machining limits and the declared angle and min_length_mm. Use a steeper declared angle, a longer pass, or rough this area first",
+                        self.lead_in_reach()
+                    ));
+                }
+            },
+        };
+        match self.follow_ramp(&curves, a, top, stock, work, cancel)? {
+            Ok(points) => {
+                self.entry_target = top;
+                self.ramp = points.into();
+                self.report.ramped_entries += 1;
+                Ok(())
+            }
+            Err(at) => Err(format!(
+                "{which}: the declared ramp down the pass's path is not clear of the part (a move reaches X{:.3} Y{:.3} Z{:.3}). Rough or rest-rough this area first",
+                at[0], at[1], at[2]
+            )),
         }
-        let curves = ramp.zigzag(&chain, top, entry).map_err(|why| {
-            format!(
-                "{which}: {why}. Use a steeper declared angle, a longer pass, or rough this area first"
-            )
-        })?;
-        // Each planar leg, sampled finely enough to follow the part, kept at
-        // or above the part's contact along it.
+    }
+    /// The longest lead-in a ramp may run along: as far back as a side
+    /// entry looks (four cutter radii). A declared reversal span longer
+    /// than that does not lengthen it: such a ramp fits the line only as
+    /// one leg, and is refused otherwise.
+    fn lead_in_reach(&self) -> f64 {
+        4. * self.radius
+    }
+    /// A ramp onto a pass too short to ramp on (#586), along its lead-in
+    /// line: the line back along the pass's first segment from its entry
+    /// (the line a side entry leads in along), or straight away from the
+    /// stock's box where the entry is beside it. As for Waterline's runs too
+    /// short to reverse a ramp on (#392), the ramp follows a longer path
+    /// that leads into the cut instead of refusing the operation: FreeCAD's
+    /// ramp entry dressup descends along "the path that comes after the
+    /// plunge" and turns back where it ends; here that path is the lead-in
+    /// line followed by the pass. The ramp zigzags on the line, every leg
+    /// within the declared angle and, where it turns back, at least
+    /// `min_length_mm` long (a one-leg ramp where the line is long enough),
+    /// and ends at the pass's entry at its height. Its top is the stock's
+    /// top over the line (the cutter's footprint), at or below the feed
+    /// height; the plunge to it and every leg are within the machining
+    /// limits; the legs are then followed above the part and proven clear
+    /// like any ramp (`follow_ramp`, by the caller). None where no
+    /// direction fits.
+    fn lead_in_ramp(
+        &self,
+        stock: &Stock,
+        line: &[[f64; 2]],
+        entry: f64,
+        excess: f64,
+        ramp: &crate::entry::RampEntry,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<(Vec<Curve>, f64)>, String> {
+        let a = line[0];
+        let Some(&b) = line.iter().find(|q| **q != a) else {
+            return Ok(None);
+        };
+        let d = metallic::hypot(b[0] - a[0], b[1] - a[1]);
+        let mut directions = vec![[(a[0] - b[0]) / d, (a[1] - b[1]) / d]];
+        let near = [
+            a[0].clamp(self.spec.min_mm[0], self.spec.max_mm[0]),
+            a[1].clamp(self.spec.min_mm[1], self.spec.max_mm[1]),
+        ];
+        let out = metallic::hypot(a[0] - near[0], a[1] - near[1]);
+        if out > 0. {
+            directions.push([(a[0] - near[0]) / out, (a[1] - near[1]) / out]);
+        }
+        let tan = ramp.angle_rad.tan();
+        let reach = self.lead_in_reach();
+        'direction: for back in directions {
+            // The line's length and the stock's top over it, raised until
+            // it no longer grows: a one-leg ramp where the angle needs no
+            // more than the reach, else a zigzag over the whole reach.
+            let mut top = entry + excess;
+            let mut span = 0.;
+            let mut settled = false;
+            for _ in 0..32 {
+                span = ((top - entry) / tan).min(reach);
+                let end = [a[0] + span * back[0], a[1] + span * back[1]];
+                let next = crate::flat::segment_stock_top(stock, a, end, self.radius, cancel)?
+                    .max(entry + excess);
+                if next <= top {
+                    settled = true;
+                    break;
+                }
+                top = next;
+            }
+            if !settled || top > self.heights.feed || span <= 16. * self.op.tolerance_mm {
+                continue;
+            }
+            let end = [a[0] + span * back[0], a[1] + span * back[1]];
+            let chain = [crate::pocket::Stroke::line(a, end)];
+            let Ok(curves) = ramp.zigzag(&chain, top, entry) else {
+                continue;
+            };
+            if let Some(l) = &self.limits {
+                // The plunge at the entry to the ramp's top, the move along
+                // the line to where the ramp starts, and its legs.
+                let first = curves.first().map_or([a[0], a[1], top], |c| c.start());
+                let plunge = Curve::Line {
+                    start: [a[0], a[1], self.heights.feed.max(top)],
+                    end: [a[0], a[1], top],
+                };
+                let over = Curve::Line {
+                    start: [a[0], a[1], top],
+                    end: [first[0], first[1], top],
+                };
+                if !l.allows_curve(&plunge, true)? || !l.allows_curve(&over, true)? {
+                    continue;
+                }
+                for c in &curves {
+                    if !l.allows_curve(c, true)? {
+                        continue 'direction;
+                    }
+                }
+            }
+            return Ok(Some((curves, top)));
+        }
+        Ok(None)
+    }
+    /// A ramp's planar legs followed by the cutter: sampled finely enough to
+    /// follow the part, each point kept at or above the part's contact; a
+    /// move that is not proven clear (the part bulges between samples, e.g.
+    /// over a convex edge) is halved, the midpoint lifted onto the contact,
+    /// down to a depth. The tip points, or where a move stays unclear.
+    fn follow_ramp(
+        &self,
+        curves: &[Curve],
+        a: [f64; 2],
+        top: f64,
+        stock: &Stock,
+        work: &mut SurfaceWork,
+        cancel: &impl CancelSignal,
+    ) -> Result<Result<Vec<Vec3>, Vec3>, String> {
         let [wx, wy] = stock.cell_widths_mm();
         let step = (0.5 * wx.min(wy))
             .min(self.radius / 4.)
@@ -2357,19 +2511,19 @@ impl ParallelPlan {
             let q = c.start();
             [q[0], q[1]]
         });
-        // (tip point, its planar ramp height): the planar legs sampled finely
-        // enough to follow the part, each kept at or above the part's
-        // contact; a move that is not proven clear (the part bulges between
-        // samples, e.g. over a convex edge) is halved, the midpoint lifted
-        // onto the contact, down to a depth.
+        // (tip point, its planar ramp height).
         let mut samples: Vec<(Vec3, f64)> = vec![([first[0], first[1], top], top)];
-        for c in &curves {
+        for c in curves {
             let (p, q) = (c.start(), c.end());
             let run = (q[0] - p[0]).hypot(q[1] - p[1]);
             let n = (run / step).ceil().max(1.);
             if n > 1e5 || samples.len() > 1_000_000 {
                 return Err(format!(
-                    "{which}: the ramp needs too many moves to follow the part; use a steeper declared angle or rough this area first"
+                    "{} finishing {}: the ramp into the pass at X{:.3} Y{:.3} needs too many moves to follow the part; use a steeper declared angle or rough this area first",
+                    self.op.pattern.name(),
+                    self.op.id,
+                    a[0],
+                    a[1]
                 ));
             }
             for k in 1..=n as usize {
@@ -2402,10 +2556,7 @@ impl ParallelPlan {
                 }
                 let run = (end.0[0] - previous.0[0]).hypot(end.0[1] - previous.0[1]);
                 if depth >= 24 || run <= 16. * self.op.tolerance_mm || points.len() > 1_000_000 {
-                    return Err(format!(
-                        "{which}: the declared ramp down the pass's path is not clear of the part (a move reaches X{:.3} Y{:.3} Z{:.3}). Rough or rest-rough this area first",
-                        end.0[0], end.0[1], end.0[2]
-                    ));
+                    return Ok(Err(end.0));
                 }
                 let xy = [
                     0.5 * (previous.0[0] + end.0[0]),
@@ -2418,10 +2569,7 @@ impl ParallelPlan {
                 pending.push((mid, depth + 1));
             }
         }
-        self.entry_target = top;
-        self.ramp = points.into();
-        self.report.ramped_entries += 1;
-        Ok(())
+        Ok(Ok(points))
     }
     /// `plunge_excess` at `xy` for a plunge to `tip`; a cell counts as at size
     /// where its upper bound is no higher than the part's highest point

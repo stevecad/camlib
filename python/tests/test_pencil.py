@@ -148,8 +148,9 @@ class PencilTest(unittest.TestCase):
             coolant="flood",
         )
         # Straight out of fresh 8 mm stock the entries would plunge ~4 mm
-        # into it, and no entry is declared (audit #22): refused by name.
-        with self.assertRaisesRegex(Exception, "parallel finishing pencil: the pass entered at .*declares no entry"):
+        # into it, and no entry is declared (audit #22): refused by name,
+        # and by its pattern (#586: this said "parallel finishing").
+        with self.assertRaisesRegex(Exception, "pencil finishing pencil: the pass entered at .*declares no entry"):
             with Simulation(
                 stock=camlib.StockSpec((0, 0, 0), (24, 16, 8), 0.25),
                 tools=(tool,),
