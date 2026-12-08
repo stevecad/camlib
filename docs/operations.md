@@ -3988,7 +3988,12 @@ roughing setup its allowance.
     same frame, anywhere relative to the insert (a head ahead of it, a
     stepped head), its extent across the centre plane `y_mm=(low, high)`,
     and for a boring bar a `TurningBar(diameter_mm, axis_x_mm, z_mm,
-    axis_y_mm)`. `TurningHolder.rectangle(insert=, nose_radius_mm=, side=,
+    axis_y_mm, min_bore_diameter_mm=None)`. `min_bore_diameter_mm` is the
+    minimum bore its catalogue page gives for the bar with its insert:
+    where it is given, a cutting move that would leave a smaller bore
+    where the nose cuts is refused, naming the bar, the bore and the
+    minimum, besides the checks of the bar's shape (#593).
+    `TurningHolder.rectangle(insert=, nose_radius_mm=, side=,
     width_mm=, length_mm=, offset_mm=, y_mm=)` builds camlib's rectangle:
     outside, a shank behind the insert's reach (for a grooving blade, as
     wide as the blade: it cannot show the body behind a blade, whose

@@ -386,15 +386,24 @@ class Bar:
     """A round boring bar: ``diameter_mm``, its axis at ``axis_x_mm`` in the
     tool frame (parallel to z) and ``axis_y_mm`` across the centre plane
     (the cutting face at 0, the insert below it), from ``z_mm[0]`` to
-    ``z_mm[1]``. Checked as the round body it is, off the centre plane too."""
+    ``z_mm[1]``. Checked as the round body it is, off the centre plane too.
+
+    ``min_bore_diameter_mm``: the minimum bore diameter the bar's catalogue
+    page gives for it with its insert. Where it is given, a cutting move that
+    would leave a smaller bore where the nose cuts is refused, besides the
+    checks of the bar's shape. Omitted: the shape alone."""
 
     diameter_mm: float
     axis_x_mm: float
     z_mm: tuple
     axis_y_mm: float
+    min_bore_diameter_mm: float | None = None
 
     def to_dict(self):
-        return dict(diameter_mm=self.diameter_mm, axis_x_mm=self.axis_x_mm, z_mm=list(_pair(self.z_mm, "Bar.z_mm")))
+        data = dict(diameter_mm=self.diameter_mm, axis_x_mm=self.axis_x_mm, z_mm=list(_pair(self.z_mm, "Bar.z_mm")))
+        if self.min_bore_diameter_mm is not None:
+            data["min_bore_diameter_mm"] = float(self.min_bore_diameter_mm)
+        return data
 
 
 @dataclass(frozen=True)
