@@ -153,7 +153,7 @@ class CentroidPostTest(unittest.TestCase):
             mist=True,
             rapid_mm_min=6000,
         )
-        with self.assertRaisesRegex(Exception, 'declares no tapping cycle'):
+        with self.assertRaisesRegex(Exception, 'writes no tapping cycle'):
             tapping.posted_text(job, plain, CentroidPost, CentroidDecoder)
 
     def test_decoder_refuses_dogleg_restart_and_undotted_lead(self):

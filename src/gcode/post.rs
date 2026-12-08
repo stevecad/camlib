@@ -589,7 +589,36 @@ impl DefaultPost {
                 if *rpm == 0. {
                     self.emit(&[d.code("spindle_off")?])?;
                 } else {
-                    let code = d.code(&format!("spindle_{}", direction_name(*direction)))?;
+                    let effect = format!("spindle_{}", direction_name(*direction));
+                    if !d.declares(&effect) {
+                        let ccw = effect == "spindle_ccw";
+                        let hand = if ccw {
+                            "counter-clockwise (M4)"
+                        } else {
+                            "clockwise (M3)"
+                        };
+                        return Err(self.unwritten(
+                            &format!(
+                                "the spindle turning {hand}{}",
+                                if ccw {
+                                    " (a left-hand tap, or a tool that cuts that way)"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            &format!("writes no {hand} spindle"),
+                            &[
+                                if ccw {
+                                    "use a tool that cuts the other way (a right-hand tap: hand=\"right\")"
+                                } else {
+                                    ""
+                                },
+                                "make the operation on a machine whose control turns the spindle that way",
+                            ],
+                            None,
+                        ));
+                    }
+                    let code = d.code(&effect)?;
                     let s = self.word(&d.speed_word, *rpm, false)?;
                     self.emit(&[code, &s])?;
                 }
@@ -795,6 +824,22 @@ impl DefaultPost {
                         .as_deref()
                         .map_or(String::new(), |op| format!("{op}: "));
                     return Err(format!("{prefix}{}", d.dark_dwell(*seconds)?));
+                }
+                if !d.declares("dwell") {
+                    let cycle = if d.declares("drill_dwell_cycle") && d.declares("cycles_off") {
+                        format!(
+                            "drill with canned_cycle=True, written as the {} cycle with its dwell",
+                            d.code("drill_dwell_cycle")?
+                        )
+                    } else {
+                        String::new()
+                    };
+                    return Err(self.unwritten(
+                        &format!("a dwell of {} s (dwell_s)", general_number(*seconds)),
+                        "writes no standalone dwell (G4)",
+                        &[&cycle, "plan the operation without dwell_s"],
+                        Some("dwell"),
+                    ));
                 }
                 let text = self.dwell_value(*seconds, false)?;
                 self.emit(&[d.code("dwell")?, &format!("{}{text}", d.dwell_word)])
@@ -1240,6 +1285,51 @@ impl DefaultPost {
         Ok(())
     }
 
+    /// What to declare on this controller's machine to have it write a
+    /// capability a refusal names (#582): `PostProcessor.machine_options` of
+    /// the Python reference posts.
+    fn machine_option(&self, option: &str) -> Option<&'static str> {
+        match (&self.machine.controller, option) {
+            (Some(Controller::HaasNGC(_)), "cutter_compensation") => Some(
+                "declare cutter_compensation=True on the Haas machine (define_machine), with D registers that hold only the wear",
+            ),
+            (Some(Controller::HaasNGC(_)), "tapping" | "left_tapping") => Some(
+                "declare rigid_tapping=True on the Haas machine if its rigid tapping option is installed",
+            ),
+            _ => None,
+        }
+    }
+
+    /// A refusal for an operation that asks for something this controller's
+    /// post does not write (#582): the operation, what it asked for, that the
+    /// post does not write it, and what to change. `PostProcessor.unwritten`.
+    fn unwritten(
+        &self,
+        asks: &str,
+        writes_none: &str,
+        changes: &[&str],
+        option: Option<&str>,
+    ) -> String {
+        let mut fixes: Vec<&str> = option
+            .and_then(|o| self.machine_option(o))
+            .into_iter()
+            .collect();
+        fixes.extend(changes.iter().copied().filter(|c| !c.is_empty()));
+        let prefix = self
+            .operation
+            .as_deref()
+            .map_or(String::new(), |op| format!("{op}: "));
+        let post = if self.machine.name.is_empty() {
+            "this controller's post".to_string()
+        } else {
+            format!("this controller's post ({})", self.machine.name)
+        };
+        format!(
+            "{prefix}the operation asks for {asks}, and {post} {writes_none}: {}",
+            fixes.join("; or ")
+        )
+    }
+
     fn on_cutter_compensation(&mut self, side: CompensationSide) -> Result<(), String> {
         let d = self.machine.dialect.clone();
         if side == CompensationSide::Off {
@@ -1250,13 +1340,20 @@ impl DefaultPost {
             }
             return Ok(());
         }
-        let code = d
-            .code(if side == CompensationSide::Left {
-                "radius_left"
-            } else {
-                "radius_right"
-            })?
-            .to_string();
+        let effect = if side == CompensationSide::Left {
+            "radius_left"
+        } else {
+            "radius_right"
+        };
+        if !d.declares(effect) {
+            return Err(self.unwritten(
+                "cutter compensation in the control (compensation=\"wear\": G41/G42, the wear in a D register)",
+                "writes no cutter compensation (G41/G42)",
+                &["plan the operation with compensation=\"computer\" (camlib offsets the path by the tool radius itself)"],
+                Some("cutter_compensation"),
+            ));
+        }
+        let code = d.code(effect)?.to_string();
         let words = if !d.compensation_register {
             vec![code]
         } else {
@@ -1866,12 +1963,19 @@ impl DefaultPost {
             )?);
             self.emit_owned(all)
         } else if left {
-            Err("this machine dialect declares no left-hand tapping (tap_synchronized G33.1, or tap_cycle_left such as G74): a left-hand tap cannot be written for it".into())
+            Err(self.unwritten(
+                "a left-hand tap (hand=\"left\")",
+                "writes no left-hand tapping cycle (G74, or synchronized tapping)",
+                &["tap the holes on a machine whose post writes left-hand tapping"],
+                Some("left_tapping"),
+            ))
         } else {
-            Err(
-                "this machine dialect declares no tapping cycle (tap_synchronized or tap_cycle)"
-                    .into(),
-            )
+            Err(self.unwritten(
+                "a tapping cycle (Tapping)",
+                "writes no tapping cycle (G84, or synchronized tapping)",
+                &["tap the holes on a machine whose post writes a tapping cycle"],
+                Some("tapping"),
+            ))
         }
     }
 
@@ -1959,6 +2063,26 @@ impl DefaultPost {
             None | Some(Controller::Carvera(_)) => {}
         }
         Ok(())
+    }
+}
+
+/// A number as Python's `{:g}` writes it (6 significant digits), for
+/// messages that must read as the Python posts' do.
+pub(crate) fn general_number(value: f64) -> String {
+    if value == 0. || !value.is_finite() {
+        return format!("{value}");
+    }
+    let exponent = value.abs().log10().floor() as i32;
+    if (-4..6).contains(&exponent) {
+        let decimals = (5 - exponent).max(0) as usize;
+        let text = format!("{value:.decimals$}");
+        if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            text
+        }
+    } else {
+        format!("{value:e}")
     }
 }
 
