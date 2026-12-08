@@ -1928,12 +1928,29 @@ it): the cutter comes down through air to the stock's top over the path the
 ramp follows (the raster row's line, or the pattern pass's own path), then
 zigzags down that path at the declared angle and feed, never below the
 part's contact along it, every move proven clear of the protected part; the
-report counts them as `ramped_entries`. There is no fallback to a plunge. The operation is refused, naming the pass, the stock
-above it and the fixes, when no entry is declared, when the pass is one-way
-(a zigzag would cut back along the row), when the stock stands above the
-feed height, when the ramp does not fit (the path is too short for the angle
-or shorter than `min_length_mm`) and when a ramp leg is not clear of the
-part. Rough or rest-rough the area first so the finishing pass starts in
+report counts them as `ramped_entries`. A pass too short for that ramp (it
+would have to turn back on a span shorter than `min_length_mm`: a fragment a
+fraction of a millimetre long where a pass meets the region's edge, #586), or
+whose path has stock above the feed height, is ramped into along its lead-in
+line instead, as Waterline enters its runs too short to reverse a ramp on
+(#392): the line back along the pass's first segment from its entry (or
+straight away from the stock's box when the entry is beside it), the line a
+side entry leads in along. That is FreeCAD's ramp entry dressup's "path that
+comes after the plunge", here the lead-in followed by the pass. The cutter
+comes down through air to the stock's top over that line (at or below the
+feed height), runs along it to where the ramp starts, and zigzags down it to
+the pass's entry: every leg within the declared angle and, where it turns
+back, at least `min_length_mm` long (one leg where the line is long enough:
+at most four cutter radii or `min_length_mm`, whichever is longer), never
+below the part's contact, every move proven clear of the protected part, and
+the plunge, the move along the line and every leg within the machining
+limits. The report counts them as `lead_in_ramps` (also in
+`ramped_entries`). There is no fallback to a plunge. The operation is
+refused, naming the operation's pattern (`geodesic finishing geo: ...`), the
+pass, the stock above it and the fixes, when no entry is declared, when the
+pass is one-way (a zigzag would cut back along the row), when the ramp fits
+neither down the pass's path nor along its lead-in line, and when a ramp leg
+is not clear of the part. Rough or rest-rough the area first so the finishing pass starts in
 cleared stock, declare an entry, or use finer stock cells when the cell bound
 is pessimistic (next to steep walls coarse cells can overstate the depth).
 
