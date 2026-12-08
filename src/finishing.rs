@@ -2371,7 +2371,7 @@ impl ParallelPlan {
                 None => {
                     return Err(format!(
                         "{refusal}; nor does a ramp along its lead-in line (back along its first segment, at most {:.3} mm, or straight away from the stock) fit within the feed height, the machining limits and the declared angle and min_length_mm. Use a steeper declared angle, a longer pass, or rough this area first",
-                        self.lead_in_reach(ramp)
+                        self.lead_in_reach()
                     ));
                 }
             },
@@ -2390,10 +2390,11 @@ impl ParallelPlan {
         }
     }
     /// The longest lead-in a ramp may run along: as far back as a side
-    /// entry looks (four cutter radii), or the declared reversal span where
-    /// that is longer.
-    fn lead_in_reach(&self, ramp: &crate::entry::RampEntry) -> f64 {
-        (4. * self.radius).max(ramp.min_length_mm.unwrap_or(0.))
+    /// entry looks (four cutter radii). A declared reversal span longer
+    /// than that does not lengthen it: such a ramp fits the line only as
+    /// one leg, and is refused otherwise.
+    fn lead_in_reach(&self) -> f64 {
+        4. * self.radius
     }
     /// A ramp onto a pass too short to ramp on (#586), along its lead-in
     /// line: the line back along the pass's first segment from its entry
@@ -2436,7 +2437,7 @@ impl ParallelPlan {
             directions.push([(a[0] - near[0]) / out, (a[1] - near[1]) / out]);
         }
         let tan = ramp.angle_rad.tan();
-        let reach = self.lead_in_reach(ramp);
+        let reach = self.lead_in_reach();
         'direction: for back in directions {
             // The line's length and the stock's top over it, raised until
             // it no longer grows: a one-leg ramp where the angle needs no

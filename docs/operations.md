@@ -1940,8 +1940,9 @@ comes after the plunge", here the lead-in followed by the pass. The cutter
 comes down through air to the stock's top over that line (at or below the
 feed height), runs along it to where the ramp starts, and zigzags down it to
 the pass's entry: every leg within the declared angle and, where it turns
-back, at least `min_length_mm` long (one leg where the line is long enough:
-at most four cutter radii or `min_length_mm`, whichever is longer), never
+back, at least `min_length_mm` long (one leg where the line is long enough;
+the line is at most four cutter radii long, so a `min_length_mm` longer than
+that leaves only a one-leg ramp), never
 below the part's contact, every move proven clear of the protected part, and
 the plunge, the move along the line and every leg within the machining
 limits. The report counts them as `lead_in_ramps` (also in

@@ -22,18 +22,28 @@ def ridge():
 
 
 def ramp_legs(plunges, angle_deg):
-    """Every travelling plunge (a ramp's move) within the angle, and the
-    lengths of the legs of every ramp that turns back: from the motions
-    alone, not the plan."""
+    """Every ramp (a chain of travelling plunges) never deeper than the angle
+    allows after the distance it has travelled, and the lengths of the legs
+    of every ramp that turns back: from the motions alone, not the plan.
+
+    A ramp's moves are kept at or above the part's contact (z = max(planar
+    ramp, contact)), so one move down the part's own slope may be steeper
+    than the angle; what the angle bounds is the depth reached: from the
+    ramp's top, no more than tan(angle) x the distance travelled so far."""
     legs, leg, last = [], [], None
+    top, travelled = None, 0.0
     for motion in plunges + [None]:
         start, end = (motion["curve"]["start"], motion["curve"]["end"]) if motion else (None, None)
         run = math.dist(start[:2], end[:2]) if motion else 0
         if run <= 1e-9:
             legs += leg if len(leg) > 1 else []
             leg, last = [], None
+            top, travelled = None, 0.0
             continue
-        assert start[2] - end[2] <= math.tan(math.radians(angle_deg)) * run + 1e-9, motion
+        if last is None or last[1] != start:
+            top, travelled = start[2], 0.0
+        travelled += run
+        assert top - end[2] <= math.tan(math.radians(angle_deg)) * travelled + 1e-9, (motion, top, travelled)
         direction = ((end[0] - start[0]) / run, (end[1] - start[1]) / run)
         if last is not None and last[1] == start and last[0][0] * direction[0] + last[0][1] * direction[1] >= -0.5:
             leg[-1] += run
