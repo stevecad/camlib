@@ -510,6 +510,10 @@ class PostedRun(RecordedRun):
     Use OperationEvents for native operations. No machine connection is made.
     """
 
+    # What posting planned differently from the operations as given
+    # (Job.post: canned pecks at the peck the Q word holds, #581).
+    adjustments = ()
+
     def _planning_state(self):
         """Where the planning behind the posted program stands: its source's
         latest progress and operation boundary (``OperationEvents``), else the
