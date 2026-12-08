@@ -64,6 +64,23 @@ TAP = asm("tap8", Tap("tap8", drill_diameter=6.8, thread_length=20, overall_leng
 BOSS = PlanarRegion("boss", (Component(Boundary.polygon(((60, 10), (90, 10), (90, 40), (60, 40)))),))
 
 
+def pilot(clearance, coolant):
+    """The tap's hole, drilled first: a tap is planned only into a hole the stock has open."""
+    return Drilling(
+        "pilot",
+        DRILL,
+        ((85.0, 60.0),),
+        depth_z_mm=4,
+        clearance_z_mm=clearance,
+        feed_mm_min=150,
+        retract_feed_mm_min=600,
+        spindle_rpm=3000,
+        tool_number=3,
+        length_register=3,
+        coolant=coolant,
+    )
+
+
 def table(*tools, reg=None, gauge=TOP):
     return tuple(
         ToolSetting.for_tool(
@@ -235,8 +252,8 @@ class UnwrittenRefusalTest(unittest.TestCase):
         decl.pop("max_sweep_rad")
         m = carvera.define_machine(
             "Carvera",
-            table((TAP, 4), gauge=167.0),
-            initial_gauge_length_mm=105,
+            table((DRILL, 3), (TAP, 4), gauge=167.0),
+            initial_gauge_length_mm=115,
             unmodified_coordinates=True,
             automatic_tool_length=True,
             work_to_machine=frame,
@@ -279,9 +296,9 @@ class UnwrittenRefusalTest(unittest.TestCase):
                     m,
                     carvera.CarveraPost,
                     carvera.CarveraDecoder,
-                    (TAP,),
-                    (tapping,),
-                    (0, 0, 62),
+                    (DRILL, TAP),
+                    (pilot(52, "mist"), tapping),
+                    (0, 0, 52),
                     tool_change=ToolChangeTable.from_machine(m),
                     end_position=EndPosition(gauge_z_mm=167.0),
                 )
@@ -291,7 +308,7 @@ class UnwrittenRefusalTest(unittest.TestCase):
         fanuc = example("fanuc_0imb_post")
         m = fanuc.define_machine(
             "FANUC",
-            table((TAP, 4)),
+            table((DRILL, 3), (TAP, 4)),
             startup_units="mm",
             startup_standard_modes=True,
             g92_shift_mm=(0, 0, 0),
@@ -319,9 +336,9 @@ class UnwrittenRefusalTest(unittest.TestCase):
             m,
             fanuc.Fanuc0iMBPost,
             fanuc.Fanuc0iMBDecoder,
-            (TAP,),
-            (tapping,),
-            (0, 0, TOP - 105),
+            (DRILL, TAP),
+            (pilot(30, "flood"), tapping),
+            (0, 0, TOP - 115),
             tool_change=ToolChangeTable.from_machine(m),
         )
         self.assertNames(

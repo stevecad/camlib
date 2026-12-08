@@ -4293,6 +4293,9 @@ class PostEngine:
         self.machine = machine
         self.lowering = lowering
         self.setup_tolerance_mm = _setup_tolerance(setup_tolerance_mm)
+        # A streamed source's say of the operation whose first events it has
+        # just handed over (a callable, or None): `_track_operation`.
+        self.beginning_operation = None
         # Named pairs (including Haas NGC and Carvera) use the same contract
         # below; a declared machine never silently selects the default pair.
         # Started source events not yet fully checked, oldest first.
@@ -4486,15 +4489,24 @@ class PostEngine:
         return native_post
 
     @staticmethod
-    def _track_operation(post, events, idx, event):
+    def _track_operation(post, events, idx, event, beginning=None):
         kind = event['kind']
         if kind == 'motion':
             post._operation = event['motion']['operation']
-        elif kind == 'cycle' or (kind == 'dwell' and getattr(post, '_operation', None) is None):
+        # A cycle, and the spindle start before an operation's first move,
+        # belong to the operation whose motion comes next (a refusal of the
+        # spindle's direction names that operation, #582). A streamed run
+        # hands an operation's first events over before its motions exist:
+        # its source then says which operation is beginning (``beginning``).
+        elif kind in ('cycle', 'spindle') or (kind == 'dwell' and getattr(post, '_operation', None) is None):
             for later in events[idx + 1 :]:
                 if later['kind'] == 'motion':
                     post._operation = later['motion']['operation']
                     break
+            else:
+                operation = beginning() if kind == 'spindle' and beginning is not None else None
+                if operation is not None:
+                    post._operation = operation
 
     def _format(self, events, originals, ranges, cancel, renumber=False):
         """renumber: a lowered batch's motion ids follow the decoded motions
@@ -4524,7 +4536,7 @@ class PostEngine:
                 and self.machine.traverse_feed_mm_min is not None
             ):
                 typed = replace(typed, feed_mm_min=self.machine.traverse_feed_mm_min)
-            self._track_operation(post, events, idx, event)
+            self._track_operation(post, events, idx, event, self.beginning_operation)
             post.position_mm = decoder.position
             post.source_event = _typed(original) if isinstance(original, dict) else original
             post.source_fraction = interval if kind == 'motion' else None
@@ -4632,7 +4644,7 @@ class PostEngine:
                 next_id = event['motion']['id'] if next_id is None else next_id
                 event = dict(event, motion=dict(event['motion'], id=next_id))
             typed = _typed(event) if self.lowering is not None or self.machine.schedule_post_feeds else original
-            self._track_operation(post, events, i, event)
+            self._track_operation(post, events, i, event, self.beginning_operation)
             post.position_mm = decoder.position
             post.source_event = _typed(original) if isinstance(original, dict) else original
             post.source_fraction = interval if kind == 'motion' else None

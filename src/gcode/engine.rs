@@ -270,7 +270,10 @@ impl Engine {
                 Event::Motion { motion } => {
                     self.post.operation = Some(motion.operation.clone());
                 }
-                Event::Cycle { .. } => {
+                // A cycle, and the spindle start before an operation's
+                // first move, belong to the operation whose motion comes
+                // next (a refusal of the spindle's direction names it, #582).
+                Event::Cycle { .. } | Event::Spindle { .. } => {
                     if let Some(op) = events[idx + 1..].iter().find_map(|e| match e {
                         Event::Motion { motion } => Some(motion.operation.clone()),
                         _ => None,
