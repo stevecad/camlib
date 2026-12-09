@@ -11,6 +11,11 @@ the STEP files in fixtures/geodesic/ (regenerate those with `export_steps`).
 - v_groove_block: a 40 x 30 x 10 mm block with a 90-degree V-groove 4 mm deep
   along X in its top: a sharp internal corner (concave crease) along the
   groove's bottom, which a ball cannot reach into.
+- holed_dome (no STEP file): an 80 x 80 mm dome (a 40 mm sphere's cap on a
+  10 mm base) with three 8 mm through holes and a 6 mm slot down to Z 14.
+  The slot's flat floor ends where it meets the dome, so each of its two
+  edges lies under the edge along the top of the slot's wall, the two
+  leaving one point where the wall's height runs out (#598).
 """
 
 from pathlib import Path
@@ -49,6 +54,19 @@ def v_groove_block():
     block = cq.Workplane("XY").box(40, 30, 10, centered=False)
     groove = cq.Workplane("YZ").polyline([(11, 10), (15, 6), (19, 10)]).close().extrude(40)
     return block.cut(groove)
+
+
+def holed_dome():
+    import cadquery as cq
+
+    def box(x0, y0, z0, x1, y1, z1):
+        return cq.Workplane("XY").box(x1 - x0, y1 - y0, z1 - z0, centered=False).translate((x0, y0, z0))
+
+    cap = cq.Workplane("XY").sphere(40).translate((40, 40, -15)).intersect(box(0, 0, 10, 80, 80, 30))
+    body = box(0, 0, 0, 80, 80, 10).union(cap)
+    for x, y in ((40, 40), (25, 40), (55, 55)):
+        body = body.cut(cq.Workplane("XY").circle(4).extrude(40).translate((x, y, -1)))
+    return body.cut(box(15, 18, 14, 65, 24, 40))
 
 
 PARTS = {

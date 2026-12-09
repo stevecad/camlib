@@ -571,6 +571,15 @@ impl Drive {
         })
     }
 
+    /// The lowest-numbered drive triangle both points lie on, within `tol`
+    /// of each in space.
+    fn shared_face(&self, a: Vec3, b: Vec3, tol: f64) -> Option<u32> {
+        self.within(a, tol).into_iter().find(|&ti| {
+            let [p, q, s] = self.t[ti as usize].map(|k| self.v[k as usize]);
+            norm(sub(closest_on_triangle(b, p, q, s), b)) <= tol
+        })
+    }
+
     /// The triangles within distance `r` of `c`, sorted.
     fn within(&self, c: Vec3, r: f64) -> Vec<u32> {
         let (a, b) = (self.key(c[0] - r, c[1] - r), self.key(c[0] + r, c[1] + r));
@@ -1336,7 +1345,24 @@ fn paths_field<'a>(
         let mut prev: Option<(u32, Vec3)> = None;
         for &(q, _) in path.iter() {
             let here = drive.locate(q, 1e-6).map(|(f, _)| (f, q));
+            // Both ends on one face: the chord is on it, as it is in space.
+            // (A walk follows the chord's plan view, and where two sheets of
+            // the surface share a line in plan, a floor's edge under a
+            // vertical wall and the edge along the wall's top, both leaving
+            // one vertex where the wall's height runs out, the plan view
+            // cannot tell which sheet the chord is on.)
+            let direct = match (prev, here) {
+                (Some((_, a)), Some(_)) => drive.shared_face(a, q, 1e-6).map(|g| (g, a)),
+                _ => None,
+            };
             match (prev, here) {
+                _ if direct.is_some() => {
+                    if let Some((g, a)) = direct
+                        && norm(sub(q, a)) > 0.
+                    {
+                        sources.push(Piece::Segment(g, a, q));
+                    }
+                }
                 (Some((f, a)), Some(_)) => {
                     let t = std::time::Instant::now();
                     let r = walk(
@@ -4616,6 +4642,55 @@ mod tests {
             assert_eq!(v[2], 5.);
             let rim = v[0] == 0. || v[0] == 10. || v[1] == 0. || v[1] == 10.;
             assert_eq!(drive.boundary[k], rim, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_floor_edge_under_a_wall_is_a_pass_of_its_own() {
+        // A plate at Z 0 with a tent on one half: the tent's ridge end T is
+        // 2 mm above the middle of the line B-C, and the wall under it
+        // (B, C, T) is vertical. The floor's edge B-C and the tent's edges
+        // B-T and T-C are three boundary edges on one line in plan, leaving
+        // the vertices B and C together (a slot through a dome: the slot
+        // floor's edge under the edge along the top of its wall, the wall's
+        // height running out at both ends). Each is a pass of its own: the
+        // distance from the boundary passes is zero along all three, and
+        // the plan covers the surface, whichever sheet's faces come first.
+        let never = AtomicBool::new(false);
+        let (a, b, c, d) = ([-3., 0., 0.], [0., 0., 0.], [10., 0., 0.], [13., 0., 0.]);
+        let (e, f) = ([13., 4., 0.], [-3., 4., 0.]);
+        let (g, h, i, j) = (
+            [-3., -4., 0.],
+            [0., -4., 0.],
+            [10., -4., 0.],
+            [13., -4., 0.],
+        );
+        let t = [5., 0., 2.];
+        let floor = vec![[a, b, f], [b, c, f], [c, e, f], [c, d, e]];
+        let tent = vec![[h, i, t], [h, t, b], [i, c, t]];
+        let rest = vec![[g, h, b], [g, b, a], [i, j, d], [i, d, c], [b, c, t]];
+        let (stepover, tol) = (1.0, 0.005);
+        for order in [[&floor, &tent, &rest], [&tent, &floor, &rest]] {
+            let tris: Vec<[Vec3; 3]> = order.into_iter().flatten().copied().collect();
+            let drive = Drive::build(&mesh(tris), &never).unwrap();
+            let loops = boundary_loops(&drive);
+            let paths: Vec<&ContactPath> = loops.iter().collect();
+            let near = paths_field(&drive, &paths, 5., &never).unwrap();
+            for (name, at) in [
+                ("the floor's edge", [5., 0., 0.]),
+                ("the floor's edge", [2., 0., 0.]),
+                ("the tent's edge", [2.5, 0., 1.]),
+                ("the tent's edge", [7.5, 0., 1.]),
+            ] {
+                let (face, _) = drive.locate(at, 1e-9).unwrap();
+                let far = near.at(face, at);
+                assert!(
+                    far < 1e-9,
+                    "{name} at {at:?} is {far} mm from the boundary passes"
+                );
+            }
+            let planned = plan(&drive, &GeodesicSeed::Boundary, stepover, tol, &never).unwrap();
+            assert!(planned.coverage <= stepover / 2. + tol + 1e-9);
         }
     }
 

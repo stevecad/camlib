@@ -19,7 +19,7 @@ from camlib.material import SurfaceTarget
 from camlib.simulation import OperationUpdate, Simulation
 from camlib.tools import BallEndMill, HolderSection, ToolAssembly
 
-from support.geodesic_parts import PARTS, STEP_DIR, bowl, plate_with_hole, rounded_block, v_groove_block
+from support.geodesic_parts import PARTS, STEP_DIR, bowl, holed_dome, plate_with_hole, rounded_block, v_groove_block
 
 try:
     import cadquery as cq
@@ -257,6 +257,17 @@ class GeodesicCadTest(unittest.TestCase):
                 near += 1
         self.assertGreater(near, 50)
         self.check(plate_with_hole(), "boundary")
+
+    def test_dome_with_holes_and_a_slot_from_its_boundary(self):
+        # #598: the slot floor's edges lie under the edges along the top of
+        # its walls. Each is a boundary pass of its own; the plan stopped
+        # with "a point 0.0000 mm from the seed is ... from every pass".
+        _, report, material, _ = run(holed_dome(), "boundary")
+        g = report["geodesic"]
+        self.assertGreater(g["samples"], 1000)
+        self.assertLessEqual(g["planned_coverage_mm"], STEPOVER / 2 + PATH_ERROR + 1e-9)
+        self.assertEqual(report["rows_completed"], report["rows"])
+        self.assertEqual(material["gouge"]["definite_cells"], 0)
 
 
 if __name__ == "__main__":
