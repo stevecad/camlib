@@ -137,9 +137,12 @@ class ReferenceMachine(Machine):
             raise ValueError('reference uses G17 and explicit G1 traverse/curve lowering')
         # M06 runs the machine tool builder's tool-change macro (B-63844EN/02
         # pages 114-116: M functions are the builder's), so where it leaves
-        # the spindle is a declared premise: each tool's measured tip pose
-        # ("table"), or the gauge line's machine Z with X and Y unmoved
-        # ("z_home"), from which each tip follows by its gauge length.
+        # the spindle is a declared premise: each tool's tip pose ("table"),
+        # or the gauge line's machine Z with X and Y unmoved ("z_home"), from
+        # which each tip follows by its gauge length. The pose is the one
+        # after M06 and the G43 block: where M06 itself leaves the spindle
+        # higher (at the end of Z travel), the block is the move down to it
+        # (docs/fanuc-0imb-post.md, "Tool change pose").
         if self.tool_change_position_mode not in ('table', 'z_home'):
             raise ValueError(
                 'declare where M06 leaves the spindle: tool_change_position_mode="z_home" with '

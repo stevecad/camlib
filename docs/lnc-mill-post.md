@@ -21,7 +21,7 @@ machine builder's PLC configuration, and it has not run on a real LNC control
 | Arc end-point check | 7 | Alarm 510204 when the radii differ by more than parameter 50048: declared as `arc_radius_tolerance_mm`, with no relative allowance |
 | G04 | 9 | Not written (X is seconds but X is an axis word; P is integer ms). Drilling dwell uses G82/G89 P (declare `dwell_max_s` on `define_machine`; unset by default) |
 | G40/G41/G42 | 27–37 | Starts and cancels compensation in a straight XY block. A bounded wear contour can switch at clearance and use up to eight consecutive axial blocks with compensation active. |
-| G43/G49 | 38 | `G1 G43 H Z F` and `G1 G49 Z F`, the Z keeping the physical tip still. H is 1..400 |
+| G43/G49 | 38 | `G1 G43 H Z F` and `G1 G49 Z F`, the Z stating the tip's declared pose (see [Tool change pose](#tool-change-pose)). H is 1..400 |
 | G52 | 48 | `G52 X0. Y0. Z0.` clears the local coordinate system at the start |
 | G53 | 50 | Not written: G53 **cancels the active tool length compensation**. The decoder refuses it |
 | G54–G59 | 51 | The setup's work offset |
@@ -105,9 +105,10 @@ builder's.
 
 `startup_standard_modes=True` declares that the control starts in G49, G40,
 G15, G50, G50.1, G69, G67 and G64 with no G92 shift. The H register at each
-tool's `length_register` must hold that tool's declared gauge length. The
-tool table states the actual tip pose after M6; the builder's tool-change
-route itself is a machine premise for your crash model.
+tool's `length_register` must hold that tool's declared gauge length. Where
+the tool change leaves the tip is declared as described under
+[Tool change pose](#tool-change-pose); the builder's tool-change route itself
+is a machine premise for your crash model.
 
 A program looks like:
 
@@ -138,6 +139,40 @@ G1 G49 Z63. F3000.
 M30
 ```
 
+## Tool change pose
+
+M6 runs the machine builder's tool-change function, so the manual does not say
+where the spindle is afterwards. The first block after `M6` is
+`G1 G43 H… Z… F…` (p.38), whose Z word is the tip's declared position. Declare
+it in one of two ways; any other `tool_change_position_mode` is refused.
+
+| Declaration | What it states | Each tool's tip after the change |
+| --- | --- | --- |
+| `tool_change_position_mode="z_home"`, `tool_change_home_z_mm=<Z>` | One fact about the machine: the gauge line is at this machine Z, and X and Y where they were | work Z = `tool_change_home_z_mm` − work offset Z − the tool's gauge length |
+| `tool_change_position_mode="table"` | One pose per tool: `ToolSetting.position_after_mm` | as stated |
+
+With `z_home`, a tool table entry needs only the tool, its T and H numbers and
+its gauge length, and the job is planned with the matching
+`Setup(tool_change=ToolChangePosition(gauge_z_mm=<home Z minus work offset Z>))`.
+An entry that also states `position_after_mm` must state the same tip Z; if
+the two disagree, posting stops and names the tool and both values. A `table`
+entry without `position_after_mm` is refused. The decoder places the tip from
+the same machine declaration at `M6` and refuses a `G43 H Z` block whose Z
+differs from it.
+
+What is declared is where the spindle is when the tool change **and its `G43`
+block** are done. On a machine whose M6 leaves the gauge line below the end of
+the Z travel, that is where M6 leaves it, and the block moves nothing. On a
+machine that exchanges tools with Z at the very end of its travel, a block
+that states the limit itself cannot be shown inside the travel (its Z word is
+a work coordinate, reached through the work offset and the H register as they
+were measured), and the machine check refuses it. Declare the gauge line below
+the limit instead, by a clearance you choose: the block is then the move down
+to it, straight along Z at the traverse feed with the spindle stopped (p.38:
+G43 with a Z word moves to the offset position). State that move in the crash
+model: the tool-change route's `before_index_mm` ends where M6 exchanges the
+tools, and its `after_index_mm` is the waypoint the block moves to.
+
 ## Program end position
 
 With `Setup(end_position=EndPosition(gauge_z_mm=..., xy_mm=...))` the planned
@@ -152,7 +187,7 @@ reference-point return is written. See [Posts](posts.md#program-end-position).
 
 Every posted block is read back by `LNCMillDecoder`, which imports no
 formatter code, and compared with the plan. It refuses G20, G53, G0, bare
-G43/G44/G49, a compensation block that would move the tip, an arc whose end
+G43/G44/G49, a compensation block whose Z is not the declared pose, an arc whose end
 point is off the circle by more than parameter 50048, a dimensional word
 without a decimal point, a P word with a decimal point, a canned cycle outside
 G17, G84/G74 without the `M29 S` block directly before it (repeating the
