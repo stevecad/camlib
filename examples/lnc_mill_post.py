@@ -137,8 +137,18 @@ class ReferenceMachine(Machine):
         if self.arcs and self.max_sweep_rad > math.pi:
             # Full circles (end = start) are not described on p.7: at most 180 degrees per block.
             raise ValueError('LNC native arcs are limited to 180 degrees per block (max_sweep_rad <= pi)')
-        if self.tool_change_position_mode != 'table':
-            raise ValueError('declare physical post-M6 tip poses in the tool table')
+        # M6 runs the machine tool builder's tool-change macro (M functions
+        # are the builder's PLC functions), so where the spindle is when the
+        # change and its G43 block are done is a declared premise: each
+        # tool's tip pose ("table"), or the gauge line's machine Z with X and
+        # Y unmoved ("z_home"), from which each tip follows by its gauge
+        # length.
+        if self.tool_change_position_mode not in ('table', 'z_home'):
+            raise ValueError(
+                'declare where the tool change leaves the spindle: tool_change_position_mode="z_home" with '
+                "tool_change_home_z_mm (the gauge line's machine Z after M6 and the G43 block; X and Y stay), or "
+                'tool_change_position_mode="table" with each ToolSetting.position_after_mm (the tip pose then)'
+            )
         if self.decimals > 3:
             raise ValueError('the least input increment is 0.001 mm (p.18): at most 3 decimals')
         if self.max_length_register > 400:
@@ -164,11 +174,30 @@ class ReferenceMachine(Machine):
         ):
             raise ValueError('reference dialect differs from the declared LNC/builder subset')
         for tool in self.tools:
-            # Explicit compensation blocks preserve the physical spindle pose:
-            # require exact output-grid values rather than hide a tiny move.
-            for value in (*tool.position_after_mm, tool.gauge_length_mm):
+            # The compensation blocks state the spindle pose: require exact
+            # output-grid values rather than hide a tiny move.
+            after_z = self.tip_z_after_change_mm(tool)
+            stated = tool.position_after_mm
+            if self.tool_change_position_mode == 'z_home' and stated is not None and abs(stated[2] - after_z) > 1e-9:
+                # Two declarations of the same tip: never pick one.
+                raise ValueError(
+                    f'tool {tool.tool!r}: position_after_mm states the tip at Z {stated[2]} after M6, but '
+                    f'tool_change_home_z_mm {self.tool_change_home_z_mm} (work Z '
+                    f'{after_z + tool.gauge_length_mm}) less its gauge length {tool.gauge_length_mm} is Z '
+                    f'{after_z}: correct the gauge length or the home Z, or leave position_after_mm out '
+                    '(z_home derives it)'
+                )
+            for value in (*(stated or ()), after_z, tool.gauge_length_mm):
                 if abs(round(value, self.decimals) - value) > 1e-9:
                     raise ValueError('tool table poses and gauge lengths must be representable at output precision')
+
+    def tip_z_after_change_mm(self, tool):
+        """Work Z of ``tool``'s tip after M6 and the G43 block: its table
+        pose, or (z_home) the gauge line's declared Z less the tool's gauge
+        length."""
+        if self.tool_change_position_mode == 'z_home':
+            return self.tool_change_home_z_mm - self.work_to_machine.origin_mm[2] - tool.gauge_length_mm
+        return tool.position_after_mm[2]
 
 
 def define_machine(
@@ -193,8 +222,14 @@ def define_machine(
 
     m_codes binds the builder's PLC functions. arc_radius_tolerance_mm is
     parameter 50048. peck_return_mm / chip_break_return_mm are parameters
-    160031 / 160030. H values equal the declared physical gauge lengths; table
-    entries state actual tip poses after M6.
+    160031 / 160030. H values equal the declared physical gauge lengths.
+    Declare where the spindle is after M6 and the G43 block that follows it:
+    tool_change_position_mode="table" (each ToolSetting.position_after_mm is
+    the tip pose), or "z_home" with tool_change_home_z_mm (the gauge line's
+    machine Z, X and Y unmoved): each tip is then that Z less the tool's gauge
+    length, and position_after_mm is left out. Where M6 itself leaves the
+    spindle higher (at the end of Z travel, say), the G43 block is the move
+    down to the declared Z (docs/lnc-mill-post.md, "Tool change pose").
     """
     planes = ('xy', 'xz', 'yz') if arcs else ('xy',)
     return ReferenceMachine(
@@ -262,13 +297,17 @@ class LNCMillPost(GCodePost):
         )
         self.emit('T' + str(event.number))
         self.emit(self.machine.dialect.code('tool_change'))
-        # p.38: G43 H; the Z word in the same block keeps the physical tip
-        # where it is (a zero-length move), whatever the control does with a
-        # bare G43.
+        # p.38: G43 H with the Z word in the same block: the tip is at the
+        # declared pose when the block is done, whatever the control does
+        # with a bare G43 (a zero-length move where M6 leaves the spindle
+        # there; else the move down to it, straight along Z).
         self.emit(
             'G1 G43',
             'H' + str(event.length_register),
-            *self.words(('Z', 'F'), (self.active_tool.position_after_mm[2], self.machine.traverse_feed_mm_min)),
+            *self.words(
+                ('Z', 'F'),
+                (self.machine.tip_z_after_change_mm(self.active_tool), self.machine.traverse_feed_mm_min),
+            ),
         )
 
     def tap(self, motion):

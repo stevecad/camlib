@@ -138,9 +138,11 @@ The profile does not alter controller parameters or offsets.
 M06 runs the machine tool builder's tool-change macro (M functions are the
 builder's, pages 114–116), so the manual does not say where the spindle is
 afterwards. camlib needs it: the first block after `M6` is the `G1 G43 H… Z…`
-block, whose Z word must be the tip's position at that moment so that
-activating the offset moves nothing. Declare it in one of two ways; any other
-`tool_change_position_mode` is refused.
+block, whose Z word is the tip's declared position, so that activating the
+offset moves nothing where M06 leaves the spindle there (and is the move down
+to it where M06 leaves it higher: see
+[below](#a-machine-that-changes-tools-at-the-end-of-its-z-travel)). Declare it
+in one of two ways; any other `tool_change_position_mode` is refused.
 
 | Declaration | What it states | Each tool's tip after M6 |
 | --- | --- | --- |
@@ -178,6 +180,40 @@ The decoder does not take the pose from the post: it places the tip from the
 same machine declaration at `M6` and refuses a `G43 H Z` block whose Z differs
 from it, and the posted-output check compares each decoded tool change with
 the planned one.
+
+### A machine that changes tools at the end of its Z travel
+
+What is declared is where the spindle is when the tool change **and its `G43`
+block** are done, which is where the planned program continues from. On a
+machine whose M06 leaves the gauge line below the end of the Z travel, that is
+where M06 leaves it, and the block moves nothing.
+
+Many machining centres exchange tools with Z at the very end of its travel.
+There the block cannot be shown to move nothing: its Z word is a work
+coordinate, the control moves to it through the work offset and the H
+register, and those hold what was measured, not the declared values exactly.
+A block that states the limit itself may ask for a position past it by that
+error, and the machine check refuses it (`axis Z ... straddles the maximum ...
+of declared ... machine travel`). Declare the gauge line below the limit
+instead (`tool_change_home_z_mm`, or each `position_after_mm`, lower by a
+clearance you choose): the `G1 G43 H… Z… F…` block is then the move down to it
+from where M06 left the spindle, straight along Z at the traverse feed with
+the spindle stopped, as G43 with a Z word in length-offset A moves to the
+offset position (pages 199–206). State that move in the crash model, so it is
+checked like every other: the tool-change route's `before_index_mm` ends where
+M06 exchanges the tools, and its `after_index_mm` is the waypoint the block
+moves to.
+
+```python
+# M06 exchanges tools with the gauge line at machine Z 0, the end of Z travel.
+declared = dict(tool_change_position_mode="z_home", tool_change_home_z_mm=-5.0)
+route = ToolChangeRoute(reference, ((None, None, 0.0),), envelopes, ("@tool",),
+                        ((None, None, -5.0),))
+setup = Setup(..., tool_change=ToolChangePosition(gauge_z_mm=-5.0 - work_offset_z))
+```
+
+The plan, the decoder and the stock replay all start the new tool at the
+declared pose; the move down to it is the machine check's, from the route.
 
 Output uses G17/G90/G94/G40/G49/G80, explicit G52 zero, G54–G59, G61, and G1.
 Curves/helixes in any source plane are lowered with the existing adjustable
