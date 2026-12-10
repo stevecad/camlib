@@ -2201,7 +2201,11 @@ impl ParallelPlan {
                     self.op.path_error_mm,
                     s.a,
                     s.b,
-                    if clear { "clear of the part" } else { "not clear of the part" },
+                    if clear {
+                        "clear of the part"
+                    } else {
+                        "not clear of the part"
+                    },
                 ));
             }
             let mid = [xy[0], xy[1], mid_z];
