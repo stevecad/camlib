@@ -288,7 +288,13 @@ class GeodesicCadTest(unittest.TestCase):
         g = report["geodesic"]
         self.assertGreater(g["samples"], 1000)
         self.assertLessEqual(g["planned_coverage_mm"], STEPOVER / 2 + PATH_ERROR + 1e-9)
-        self.assertEqual(g["unmeasured_samples"], 0)
+        lo, _, hi = g["spacing_mm"]
+        miss = g["max_level_miss_mm"]
+        self.assertLessEqual(hi, STEPOVER + 2 * miss + PATH_ERROR + 1e-9)
+        # The plate's passes nearest the dome's foot cannot be touched (the
+        # ball meets the dome first), so the next ones out have no
+        # neighbour to be measured from: both are counted, not hidden.
+        self.assertGreater(g["unreachable_samples"], 0)
         self.assertEqual(report["rows_completed"], report["rows"])
         self.assertEqual(material["gouge"]["definite_cells"], 0)
 
