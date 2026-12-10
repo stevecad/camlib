@@ -16,6 +16,9 @@ the STEP files in fixtures/geodesic/ (regenerate those with `export_steps`).
   The slot's flat floor ends where it meets the dome, so each of its two
   edges lies under the edge along the top of the slot's wall, the two
   leaving one point where the wall's height runs out (#598).
+- hemisphere (no STEP file): a 24 mm hemisphere on a 40 x 40 x 6 mm plate, its
+  sphere upright: the pole is on the face, at its top, and the face reaches
+  its equator at its foot (#599).
 """
 
 from pathlib import Path
@@ -67,6 +70,14 @@ def holed_dome():
     for x, y in ((40, 40), (25, 40), (55, 55)):
         body = body.cut(cq.Workplane("XY").circle(4).extrude(40).translate((x, y, -1)))
     return body.cut(box(15, 18, 14, 65, 24, 40))
+
+
+def hemisphere():
+    import cadquery as cq
+
+    plate = cq.Workplane("XY").box(40, 40, 6, centered=False)
+    upper = cq.Workplane("XY").box(40, 40, 20, centered=False).translate((0, 0, 6))
+    return plate.union(cq.Workplane("XY").sphere(12).translate((20, 20, 6)).intersect(upper))
 
 
 PARTS = {

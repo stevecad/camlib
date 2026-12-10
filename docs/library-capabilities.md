@@ -162,9 +162,16 @@ solid, and reports in the mesh's `source`:
   derivative bounds of each span, within a thousandth of `max_error_mm`)
   becomes the edge's tolerance, charged as CAD tolerance below. The face is
   checked (valid, same area, the solid valid with the same volume) before it
-  replaces the original. A face that reaches within 10 degrees of its
-  equator (a hemisphere) or holds both poles cannot be turned clear of them:
-  it keeps its pole, and `sphere_poles_kept` says which face and why.
+  replaces the original; a face with holes in it (a dome with a slot) has
+  each loop run the way round that makes the same area (#599). A face that
+  reaches within 10 degrees of its equator (a hemisphere) or holds both poles
+  cannot be turned clear of them as it is: it is first cut along the circle
+  45 degrees from each pole it holds (the face's exact section with the plane
+  square to the sphere's axis, an edge of the solid like any other, checked
+  by the solid's validity, volume and sphere area; `sphere_pole_caps_cut`),
+  so that each pole is on a cap that is turned and the band between holds
+  none. A face neither can be done to keeps its pole, and
+  `sphere_poles_kept` says which face and why.
 - The solid's own tolerances (`cad_topology_error_mm`, twice the largest) are
   part of the error. A solid whose tolerances alone exceed `max_error_mm` is
   refused; a loosely toleranced import needs a larger `max_error_mm`, or

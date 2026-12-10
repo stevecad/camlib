@@ -41,6 +41,16 @@ use std::{
 
 pub(super) const NONE: u32 = u32::MAX;
 
+/// How many cells of one face's peak search may be split below a
+/// thousandth of the face (`face_peaks_above`).
+const DEEP_CELLS: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    /// Triples of functions the peak searches of this thread have solved.
+    static TRIPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn scale(a: Vec3, k: f64) -> Vec3 {
     [a[0] * k, a[1] * k, a[2] * k]
 }
@@ -439,9 +449,10 @@ impl<'a> Field<'a> {
                 if cancel.is_cancelled() {
                     return Err("geodesic planning cancelled".into());
                 }
-                crate::resources::check_memory(
+                crate::resources::check_growing(
                     field.wins.len() as u128 * std::mem::size_of::<Win>() as u128 * 2,
                     "geodesic distance windows",
+                    || format!("after {n} of {} source pieces", sources.len()),
                 )?;
             }
             if trace::on() && n % 2000 == 0 && sources.len() > 1000 {
@@ -518,9 +529,21 @@ impl<'a> Field<'a> {
                 if cancel.is_cancelled() {
                     return Err("geodesic planning cancelled".into());
                 }
-                crate::resources::check_memory(
+                crate::resources::check_growing(
                     field.wins.len() as u128 * std::mem::size_of::<Win>() as u128 * 2,
                     "geodesic distance windows",
+                    || {
+                        let to = if field.limit.is_finite() {
+                            format!(" of the {:.3} mm to cover", field.limit)
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "{:.3} mm{to} out from its {} source pieces",
+                            key.max(0.),
+                            sources.len()
+                        )
+                    },
                 )?;
             }
             if vertex {
@@ -1696,6 +1719,86 @@ fn dist_to_polygon(c: [f64; 2], poly: &[[f64; 2]]) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// The functions that can be the least of `funcs` somewhere in the triangle
+/// `cell` (their indices): a superset, exact in what it leaves out.
+///
+/// About the cell's centroid q each function is bounded by planes: a cone
+/// s + |p - c| lies on or above its tangent plane at q (it is convex), and,
+/// with d = |q - c| more than twice the cell's reach r from q, at most
+/// r^2 / (2 (d - r)) above it (its curvature along any line is at most one
+/// over its distance from c); a line's function is its own plane. Function
+/// i is the least at p only if its lower plane is not above any other's
+/// upper plane there, which leaves i a convex polygon of the cell: each
+/// other function cuts it by a half-plane, and i is dropped when nothing is
+/// left. A function cuts only if it holds over the whole cell (`whole`: one
+/// of its regions contains the cell) and its cone's apex is far enough for
+/// the bound. The margin is twice the tolerance a peak's value is checked
+/// to, so a triple that would be accepted is never lost.
+fn nearest_somewhere(cell: &[[f64; 2]; 3], funcs: &[F2], whole: &[bool]) -> Vec<usize> {
+    let q = [0, 1].map(|k| (cell[0][k] + cell[1][k] + cell[2][k]) / 3.);
+    let reach = cell
+        .iter()
+        .map(|p| (p[0] - q[0]).hypot(p[1] - q[1]))
+        .fold(0., f64::max);
+    // (value at q, gradient, how far above its plane it can rise; None
+    // where no plane bounds it from above).
+    let planes: Vec<(f64, [f64; 2], Option<f64>)> = funcs
+        .iter()
+        .map(|func| match *func {
+            F2::Circle(c, s) => {
+                let d = (q[0] - c[0]).hypot(q[1] - c[1]);
+                if d > 2. * reach && d > 0. {
+                    let g = [(q[0] - c[0]) / d, (q[1] - c[1]) / d];
+                    (s + d, g, Some(reach * reach / (2. * (d - reach))))
+                } else {
+                    // The apex is at hand: no plane below it either (the
+                    // tangent at q is still one, but q may be the apex).
+                    (s + d, [0., 0.], None)
+                }
+            }
+            F2::Line(u, k) => (k + u[0] * q[0] + u[1] * q[1], u, Some(0.)),
+        })
+        .collect();
+    let mut out = vec![];
+    let mut poly: Vec<[f64; 2]> = Vec::with_capacity(16);
+    let mut next: Vec<[f64; 2]> = Vec::with_capacity(16);
+    'each: for (i, &(ai, gi, bound)) in planes.iter().enumerate() {
+        if bound.is_none() {
+            out.push(i);
+            continue;
+        }
+        poly.clear();
+        poly.extend(cell.iter().map(|p| [p[0] - q[0], p[1] - q[1]]));
+        for (j, &(aj, gj, above)) in planes.iter().enumerate() {
+            let Some(above) = above else { continue };
+            if j == i || !whole[j] {
+                continue;
+            }
+            // (gi - gj) . x <= aj - ai + above + margin.
+            let n = [gi[0] - gj[0], gi[1] - gj[1]];
+            let c = aj - ai + above + 2e-9 * (1. + ai.abs().max(aj.abs()));
+            next.clear();
+            for k in 0..poly.len() {
+                let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+                let (sa, sb) = (n[0] * a[0] + n[1] * a[1] - c, n[0] * b[0] + n[1] * b[1] - c);
+                if sa <= 0. {
+                    next.push(a);
+                }
+                if (sa < 0. && sb > 0.) || (sa > 0. && sb < 0.) {
+                    let w = sa / (sa - sb);
+                    next.push([a[0] + w * (b[0] - a[0]), a[1] + w * (b[1] - a[1])]);
+                }
+            }
+            std::mem::swap(&mut poly, &mut next);
+            if poly.is_empty() {
+                continue 'each;
+            }
+        }
+        out.push(i);
+    }
+    out
+}
+
 /// The distance from `p` to a source piece.
 fn piece_dist(piece: &Piece, p: Vec3) -> f64 {
     match *piece {
@@ -2066,6 +2169,8 @@ pub(super) trait Distance {
         let all: Vec<usize> = (0..with.len()).collect();
         let mut stack = vec![(tri.map(to2), vals, all)];
         let size = (0..3).map(r).fold(0., f64::max);
+        // Cells still split below a thousandth of the face (see below).
+        let mut deep = DEEP_CELLS;
         while let Some((cell, d, parent)) = stack.pop() {
             let cr = |i: usize| {
                 (0..3)
@@ -2132,7 +2237,7 @@ pub(super) trait Distance {
                 })
             };
             let diameter = (0..3).map(cr).fold(0., f64::max);
-            if active.len() > 12 && diameter > 1e-3 * size {
+            let bisect = |stack: &mut Vec<_>, picked: Vec<usize>| {
                 // Longest-edge bisection (Rivara): slivers are cut along
                 // their length into fat cells, one exact value per split.
                 let len2 = |k: usize| {
@@ -2148,6 +2253,39 @@ pub(super) trait Distance {
                 let dm = at_(to3(m));
                 stack.push(([cell[k], m, cell[k2]], [d[k], dm, d[k2]], picked.clone()));
                 stack.push(([m, cell[k1], cell[k2]], [dm, d[k1], d[k2]], picked));
+            };
+            if active.len() > 12 && diameter > 1e-3 * size {
+                bisect(&mut stack, picked);
+                continue;
+            }
+            // Where many functions are still possible in a cell this small
+            // they nearly tie there (the top of a dome is as far from every
+            // piece of its rim: 450 functions, 15 million triples to solve
+            // in each such cell, seven minutes for a hemisphere, #599).
+            // Only those nearest somewhere in the cell can tie at a peak.
+            let live: Vec<usize> = if active.len() > 12 {
+                let whole: Vec<bool> = (0..active.len())
+                    .map(|i| {
+                        with[picked[i]].1.iter().any(|r| {
+                            cell.iter().all(|p| {
+                                r.iter()
+                                    .flatten()
+                                    .all(|(n, c)| n[0] * p[0] + n[1] * p[1] >= *c)
+                            })
+                        })
+                    })
+                    .collect();
+                nearest_somewhere(&cell, &active, &whole)
+            } else {
+                (0..active.len()).collect()
+            };
+            // Still many: they tie closer than the cell is wide. Smaller
+            // cells part them, for a bounded number of cells (where the
+            // cells that survive do not thin out, splitting on would only
+            // multiply them), down to a billionth of the face.
+            if live.len() > 12 && diameter > 1e-9 * size && deep > 0 {
+                deep -= 1;
+                bisect(&mut stack, live.iter().map(|&i| picked[i]).collect());
                 continue;
             }
             let area = ((cell[1][0] - cell[0][0]) * (cell[2][1] - cell[0][1])
@@ -2160,9 +2298,14 @@ pub(super) trait Distance {
                 let e = -1e-12 * area.max(1e-300);
                 c(cell[0], cell[1]) >= e && c(cell[1], cell[2]) >= e && c(cell[2], cell[0]) >= e
             };
-            for i in 0..active.len() {
-                for j in i + 1..active.len() {
-                    for k in j + 1..active.len() {
+            #[cfg(test)]
+            TRIPLES.with(|n| {
+                let m = live.len();
+                n.set(n.get() + m * m.saturating_sub(1) * m.saturating_sub(2) / 6)
+            });
+            for (a, &i) in live.iter().enumerate() {
+                for (b, &j) in live.iter().enumerate().skip(a + 1) {
+                    for &k in &live[b + 1..] {
                         for (p, v) in triple(&active[i], &active[j], &active[k]) {
                             // A peak is where three functions realized there tie.
                             if v <= lb + tol
@@ -2708,7 +2851,7 @@ mod tests {
         assert!(
             refused
                 .as_deref()
-                .is_some_and(|e| e.contains("geodesic distance windows needs about")),
+                .is_some_and(|e| e.contains("geodesic distance windows outgrew the")),
             "{refused:?}"
         );
     }
@@ -2916,6 +3059,54 @@ mod tests {
         );
         let (m, at) = field.face_max(0, &peaks);
         assert!((m - inradius).abs() < 1e-9 && norm(sub(at, centre)) < 1e-9);
+    }
+
+    #[test]
+    fn a_peak_where_hundreds_of_sources_nearly_tie_is_not_searched_by_every_triple() {
+        // #599: the top of a dome is as far from every piece of its rim.
+        // Here 300 points on a ring of radius 5 (each off it by up to
+        // 1e-4, as a mesh's facets make them) inside one triangle whose
+        // sides are sources too: the distance peaks beside the ring's
+        // centre, where all 300 are within 2e-4 of each other. Cells a
+        // thousandth of the face across still held them all, and each such
+        // cell solved its 4.5 million triples.
+        let never = AtomicBool::new(false);
+        let v = vec![[0., 0., 0.], [30., 0., 0.], [0., 30., 0.]];
+        let (v, t, topo) = build(v, vec![[0, 1, 2]]);
+        let centre = [8., 8., 0.];
+        let mut sources: Vec<Piece> = (0..3)
+            .map(|k| Piece::Segment(0, v[k], v[(k + 1) % 3]))
+            .collect();
+        for k in 0..300 {
+            let a = std::f64::consts::TAU * k as f64 / 300.;
+            let r = 5. + 1e-4 * (12.9898 * k as f64).sin();
+            sources.push(Piece::Point(
+                0,
+                [centre[0] + r * a.cos(), centre[1] + r * a.sin(), 0.],
+            ));
+        }
+        let field = Field::compute(&v, &t, &topo, &sources, f64::INFINITY, &never).unwrap();
+        TRIPLES.with(|n| n.set(0));
+        let peaks = field.face_peaks(0);
+        let solved = TRIPLES.with(|n| n.get());
+        let top = peaks
+            .iter()
+            .filter(|(p, _)| norm(sub(*p, centre)) < 1e-3)
+            .map(|x| x.1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!((top - 5.).abs() < 2e-4, "{top} of {} peaks", peaks.len());
+        // The value there is the distance to the nearest source, whatever
+        // the search did.
+        for (p, d) in &peaks {
+            let near = sources
+                .iter()
+                .map(|s| piece_dist(s, *p))
+                .fold(f64::INFINITY, f64::min);
+            assert!((near - d).abs() < 1e-9, "{p:?}: {d} against {near}");
+        }
+        // 9.3 million here; every triple of each small cell was over 100
+        // million.
+        assert!(solved < 30_000_000, "{solved} triples solved");
     }
 
     #[test]

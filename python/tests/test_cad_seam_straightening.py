@@ -441,8 +441,11 @@ class SeamStraighteningTest(unittest.TestCase):
                 self.assertEqual(unmatched_edges(mesh.triangles), [])
                 self.assertLessEqual(mesh.surface_error_mm, 0.02)
                 if curved:
-                    # The seam pass ran over every face of the solid ...
-                    self.assertEqual(len(examined), len(solid.Faces()), examined)
+                    # The seam pass ran over every face of the solid (a
+                    # sphere's face is cut round each pole first, #599: one
+                    # more face for each circle cut) ...
+                    faces = len(solid.Faces()) + mesh.source["sphere_pole_caps_cut"]
+                    self.assertEqual(len(examined), faces, examined)
                     self.assertEqual(mesh.source["seams_straightened"], 0)
                 # ... and found the seam of each closed round face.
                 self.assertEqual(any(n > 0 for _, n in examined), has_seam, examined)
