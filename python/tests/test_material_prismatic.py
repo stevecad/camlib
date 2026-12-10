@@ -81,7 +81,18 @@ def cut(tool):
     )
 
 
-def run(cell, *, solid=None, face_z=20, outline=None, tolerance=None, gouge_tolerance=None, export=False, inspect=None):
+def run(
+    cell,
+    *,
+    solid=None,
+    face_z=20,
+    outline=None,
+    tolerance=None,
+    gouge_tolerance=None,
+    export=False,
+    inspect=None,
+    inch=False,
+):
     from camlib.cadquery import export_floor_region, export_inner_patches, export_surface_mesh
     from camlib.material import SurfaceTarget
 
@@ -182,8 +193,8 @@ def run(cell, *, solid=None, face_z=20, outline=None, tolerance=None, gouge_tole
             for t in header.tools
         ),
         dialect=GCodeDialect.linuxcnc(),
-        output_units="mm",
-        decimals=3,
+        output_units="inch" if inch else "mm",
+        decimals=4 if inch else 3,
         max_feed_mm_min=10000,
         max_spindle_rpm=12000,
         rapid_mm_min=10000,
@@ -379,6 +390,37 @@ class PrismaticMaterialTest(unittest.TestCase):
         self.assertEqual(decided["gouge"]["definite_cells"], 0)
         self.assertEqual(proof["decided_cells"], decided["gouge"]["possible_only_cells"])
         self.assertTrue(decided["exported"])
+
+    def test_an_inch_control_names_its_resolution_and_the_tolerance_that_decides_the_floor(self):
+        # #596: the same plate on a control that writes 0.0001 in. Its words
+        # put the pocket's floor and the faced top up to 0.00127 mm low,
+        # which the default 0.001 mm gouge tolerance calls a definite gouge.
+        # The refusal names the resolution and the value that decides it;
+        # with that value the program is released, as it is in mm.
+        material, _ = run(0.5, export=True, inch=True)
+        self.assertFalse(material["exported"])
+        refusal = material["refusal"]
+        self.assertIn("the control's words are written to 0.0001 inch", refusal)
+        self.assertIn("set that gouge tolerance, or fix the job", refusal)
+        needed = re.search(r"gouge_tolerance_mm=([0-9.]+)\)", refusal)
+        self.assertIsNotNone(needed, refusal)
+        tolerance = float(needed.group(1))
+        self.assertLess(tolerance, 0.006)
+        decided, _ = run(0.5, gouge_tolerance=tolerance, export=True, inch=True)
+        self.assertEqual(decided["gouge"]["definite_cells"], 0)
+        self.assertTrue(decided["exported"], decided.get("refusal"))
+
+    def test_a_floor_cut_into_the_part_is_refused_on_either_control_at_that_tolerance(self):
+        # The tolerance that passes rounding does not pass a real cut: the
+        # top faced 0.005 mm into the part stays a definite gouge, in mm at
+        # 3 decimals and in inches at 4, with no tolerance offered.
+        for inch in (False, True):
+            with self.subTest(inch=inch):
+                material, _ = run(0.5, face_z=19.995, gouge_tolerance=0.003, export=True, inch=inch)
+                self.assertGreater(material["gouge"]["definite_cells"], 0)
+                self.assertFalse(material["exported"])
+                self.assertNotIn("gouge_tolerance_mm", material["refusal"])
+                self.assertIn("or by a larger tolerance", material["refusal"])
 
     def test_a_profile_cut_into_the_walls_is_never_proven(self):
         inner = cq.Workplane("XY").box(99.8, 59.8, 1, centered=False).translate((0.1, 0.1, 0)).val()
