@@ -73,12 +73,11 @@ class MorphFlowTest(unittest.TestCase):
         face = max(
             solid.faces().vals(), key=lambda f: f.Center().z if f.normalAt().z > 0.5 and f.Center().x < 12 else -1
         )
-        # The cutter's centre on the face's lines, as this test has always run it: the slope reaches the stock's edge,
-        # where the contact lines would take the tip outside the stock's XY (Project refuses such a path).
-        paths = flow_paths(face, stepover_mm=0.6, ball_radius_mm=None)
+        # Contact lines: the slope reaches the stock's edge, so the lowest line lies just outside the stock's XY.
+        # Project refused such a path whole ("is outside the stock XY", #595).
+        paths = flow_paths(face, stepover_mm=0.6, ball_radius_mm=tool.cutter.diameter_mm / 2)
         self.assertGreater(len(paths), 5)
-        contact = flow_paths(face, stepover_mm=0.6, ball_radius_mm=tool.cutter.diameter_mm / 2)
-        self.assertLess(min(p.start_mm[0] for p in contact), 0)
+        self.assertLess(min(p.start_mm[0] for p in paths), 0)
         op = camlib.Project(
             "flow",
             tool,
@@ -98,6 +97,32 @@ class MorphFlowTest(unittest.TestCase):
         report, moves, statuses, removed = run(config, op)
         self.assertNotIn("violation", statuses)
         self.assertGreater(removed, 0.5)
+        self.assertEqual(report["rows_completed"], len(paths))
+
+    def test_a_project_path_beyond_the_cutters_reach_of_the_stock_is_refused_with_the_fix(self):
+        config = roof().parallel_job()
+        tool, surface = config["tools"][0], config["operations"][0].surface
+        radius = tool.cutter.diameter_mm / 2
+        far = camlib.TracePath((-radius - 0.5, 8.0), (camlib.TraceLine((6.0, 8.0)),))
+        op = camlib.Project(
+            "flow",
+            tool,
+            surface,
+            0,
+            12,
+            (far,),
+            feed_mm_min=600,
+            plunge_mm_min=150,
+            spindle_rpm=12000,
+            tool_number=1,
+            length_register=1,
+            coolant="flood",
+        )
+        with self.assertRaises(Exception) as caught:
+            run(config, op)
+        message = str(caught.exception)
+        self.assertIn("more than the cutter's radius", message)
+        self.assertIn("end the path within a radius of the stock", message)
 
     def test_flow_rows_are_not_repeated(self):
         # A torus fillet's u lines: the bisection stops a rounding error short
