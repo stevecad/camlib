@@ -150,7 +150,8 @@ fn rows_that_meet_a_step_edge_at_the_balls_widest_point_are_followed() {
             continue;
         }
         let (a, b) = (motion.curve.start(), motion.curve.end());
-        if !(1. ..=23.).contains(&b[0]) || b[1] > 2.5 {
+        // Over the face only: off its sides the ball hangs on its border.
+        if !(1. ..=23.).contains(&b[0]) || !(0. ..=2.5).contains(&b[1]) {
             continue;
         }
         let d = |p: [f64; 3]| (24. * (3. - p[1]) + 0.1 * p[0]) / length;
