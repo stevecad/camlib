@@ -3917,6 +3917,33 @@ impl Checked<'_> {
                         }
                     }
                 }
+                if trace::on() {
+                    let of: Vec<&Vec<Set>> = fits
+                        .iter()
+                        .zip(&contacts)
+                        .filter(|(p, _)| p.0 == level - 1 && !p.1)
+                        .map(|(_, c)| c)
+                        .collect();
+                    let vertices: usize = of.iter().map(|c| c.len()).sum();
+                    let touching: usize = of.iter().flat_map(|c| c.iter().flatten()).count();
+                    let most = of
+                        .iter()
+                        .flat_map(|c| c.iter().flatten())
+                        .map(Vec::len)
+                        .max()
+                        .unwrap_or(0);
+                    let points = sources
+                        .iter()
+                        .filter(|p| matches!(p, Piece::Point(..)))
+                        .count();
+                    trace::line(|| {
+                        format!(
+                            "verify level {level}: sources from {} passes, {vertices} vertices, {touching} touching, most contacts at one {most}; {} pieces, {points} of them points",
+                            of.len(),
+                            sources.len()
+                        )
+                    });
+                }
                 let field = Field::compute(
                     &drive.v,
                     &drive.t,
