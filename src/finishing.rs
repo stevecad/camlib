@@ -2174,9 +2174,34 @@ impl ParallelPlan {
                     return Ok(Some((s, None)));
                 }
                 let clear = self.clear(s.a, s.b, work, cancel)?;
+                // The support under the chord's middle need not reach its
+                // ends: where the cutter rests on an edge at its widest
+                // point, the cap about that edge stops within the chord.
+                // The supports under the two ends are part points too, so
+                // each bounds the whole chord just as soundly.
+                if clear && self.flat.is_none() {
+                    let mut best: Option<f64> = None;
+                    for end in [s.a, s.b] {
+                        let contact =
+                            self.surface
+                                .contact([end[0], end[1]], self.inflated, work, cancel)?;
+                        if let Some(e) = self.path_excess(s.a, s.b, contact, work, cancel)? {
+                            best = Some(best.map_or(e, |b| b.min(e)));
+                        }
+                    }
+                    if let Some(error) = best.filter(|e| *e <= self.op.path_error_mm) {
+                        return Ok(Some((s, Some(error))));
+                    }
+                }
                 return Err(format!(
-                    "parallel segment cannot meet continuous clearance/path error within subdivision limit: a={:?}, b={:?}, excess={excess:?}, clear={clear}, midpoint_z={mid_z}",
-                    s.a, s.b
+                    "the cutter's path at X{:.3} Y{:.3} Z{:.3} cannot be proven within path_error_mm={} of the surface: the cutter rests on an edge at its widest point there, as a ball does in a slot or beside a step of its own width; use a cutter of another diameter, keep the passes off that edge, or raise path_error_mm (the move from {:?} to {:?} is {}; error bound {excess:?})",
+                    xy[0],
+                    xy[1],
+                    mid_z - self.tip_offset,
+                    self.op.path_error_mm,
+                    s.a,
+                    s.b,
+                    if clear { "clear of the part" } else { "not clear of the part" },
                 ));
             }
             let mid = [xy[0], xy[1], mid_z];
