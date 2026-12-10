@@ -2323,8 +2323,13 @@ Nothing is rescaled to fit. Limits, so that what it cuts is clean:
   verification's, one per level) are checked against the memory budget
   (`CAMLIB_MEMORY_BUDGET_BYTES`, else the free memory of the system and the
   container) while their sources are inserted and while they propagate; a
-  plan that does not fit is refused saying how much it needs, never killed
-  part way. If the engine process is killed anyway (by the system's
+  plan that does not fit is refused, never killed part way. A field grows as
+  it is built, so the refusal says what there is and how far the field had
+  come (`geodesic distance windows outgrew the 1.5 GiB available after
+  920000 of 5470648 source pieces`), not a need. The verification's sources
+  are the points where the ball touches the surface, one per place it
+  touches: on a fan of slivers (a sphere's pole kept on its face) it
+  touches once, not every sliver within its tolerance (#599). If the engine process is killed anyway (by the system's
   out-of-memory killer, say), the error says so and names the operation it
   was running.
 - **Concave creases** narrower than the ball (a sharp internal corner) cannot

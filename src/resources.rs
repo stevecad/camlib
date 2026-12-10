@@ -96,6 +96,28 @@ pub fn check_memory(bytes: u128, what: &str) -> Result<(), String> {
     }
 }
 
+/// The same check for a structure that grows as it is built, whose final
+/// size is not known when it passes the budget: the message says what there
+/// is and how far the work had come (`progress`, such as "after 920000 of
+/// 5470648 source pieces"), not a need that is only the budget plus one
+/// step (#599).
+pub fn check_growing(
+    bytes: u128,
+    what: &str,
+    progress: impl FnOnce() -> String,
+) -> Result<(), String> {
+    match memory_budget() {
+        Some(budget) if bytes > budget as u128 => Err(format!(
+            "{what} outgrew the {} available {} (the whole needs more than that); use a \
+             coarser resolution or larger step, split the job, or raise \
+             CAMLIB_MEMORY_BUDGET_BYTES",
+            amounts(budget as u128, budget as u128).0,
+            progress()
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Two amounts of memory, in GiB with as many decimals as it takes (up to
 /// six, then in bytes) for them to read differently when they differ (#583:
 /// "needs about 1.1 GiB but only 1.1 GiB is available").

@@ -599,13 +599,22 @@ impl Drive {
         out
     }
 
-    /// The points of the drive surface within `tol` of the sphere of
-    /// radius `r` about `c` (the ball resting there touches nowhere
-    /// nearer): per triangle, its closest point to `c`.
+    /// The points where the sphere of radius `r` about `c` touches the
+    /// drive surface (the ball resting there touches nowhere nearer): the
+    /// surface's points nearest `c` within `tol` of the sphere, one per
+    /// place it touches. Per triangle that is its closest point to `c`,
+    /// kept only where it is nearest on the surface around it: a triangle's
+    /// closest point that also lies on another triangle with a nearer one
+    /// (on the edge or vertex they share) is not a contact, since the
+    /// distance falls from it along that triangle. Without this a ball on a
+    /// flat or convex patch of facets narrower than sqrt(2 r tol) (the fan
+    /// at a sphere's pole) "touches" every one of them, and each pass
+    /// vertex there becomes dozens of sources of the verification's
+    /// distance field (#599).
     fn touching(&self, c: Vec3, r: f64, tol: f64) -> Vec<(u32, Vec3)> {
         let (a, b) = (self.key(c[0] - r, c[1] - r), self.key(c[0] + r, c[1] + r));
         let mut seen = std::collections::HashSet::new();
-        let mut out = vec![];
+        let mut near: Vec<(f64, u32, Vec3)> = vec![];
         for x in a.0..=b.0 {
             for y in a.1..=b.1 {
                 for &ti in self.buckets.get(&(x, y)).map_or(&[][..], Vec::as_slice) {
@@ -613,11 +622,29 @@ impl Drive {
                         continue;
                     }
                     let [p, q, s] = self.t[ti as usize].map(|k| self.v[k as usize]);
-                    let near = closest_on_triangle(c, p, q, s);
-                    if norm(sub(near, c)) <= r + tol {
-                        out.push((ti, near));
+                    let at = closest_on_triangle(c, p, q, s);
+                    let d = norm(sub(at, c));
+                    if d <= r + tol {
+                        near.push((d, ti, at));
                     }
                 }
+            }
+        }
+        near.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.cmp(&q.1)));
+        // On the same point of the surface: within the triangle's own
+        // numeric resolution of it.
+        let on = |ti: u32, q: Vec3| {
+            let [p0, p1, p2] = self.t[ti as usize].map(|k| self.v[k as usize]);
+            let size = diameter([p0, p1, p2]);
+            norm(sub(closest_on_triangle(q, p0, p1, p2), q)) <= 1e-9 * (1. + size)
+        };
+        let mut out: Vec<(u32, Vec3)> = vec![];
+        for (i, &(d, ti, at)) in near.iter().enumerate() {
+            let falls = near[..i]
+                .iter()
+                .any(|&(e, tj, _)| e < d - 1e-12 * (1. + d) && on(tj, at));
+            if !falls {
+                out.push((ti, at));
             }
         }
         // One point per contact: triangles sharing an edge or vertex give
@@ -4691,6 +4718,60 @@ mod tests {
             }
             let planned = plan(&drive, &GeodesicSeed::Boundary, stepover, tol, &never).unwrap();
             assert!(planned.coverage <= stepover / 2. + tol + 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_ball_touches_a_fan_of_slivers_once() {
+        // #599: a tessellator's fan at a sphere's pole, here 720 slivers
+        // round the origin in the plane Z 0. A 3 mm ball resting 0.003 mm
+        // from the pole touches the plane at one point; every sliver's
+        // closest point is within 1e-5 of the ball too (they are all
+        // within sqrt(2 r tol) = 0.0077 mm of its foot), and each is on an
+        // edge shared with a sliver that has a nearer one.
+        let never = AtomicBool::new(false);
+        let n = 720;
+        let rim = |k: usize| {
+            let a = std::f64::consts::TAU * (k % n) as f64 / n as f64;
+            [5. * a.cos(), 5. * a.sin(), 0.]
+        };
+        let fan: Vec<[Vec3; 3]> = (0..n).map(|k| [[0., 0., 0.], rim(k), rim(k + 1)]).collect();
+        let drive = Drive::build(&mesh(fan), &never).unwrap();
+        let foot = [0.003 * 0.3f64.cos(), 0.003 * 0.3f64.sin(), 0.];
+        let set = drive.touching([foot[0], foot[1], 3.], 3., TOUCH);
+        assert_eq!(set.len(), 1, "{} contacts on a plane", set.len());
+        assert!(norm(sub(set[0].1, foot)) < 1e-12);
+        // At the pole itself: the one vertex, once.
+        let set = drive.touching([0., 0., 3.], 3., TOUCH);
+        assert_eq!(set.len(), 1);
+        assert!(norm(set[0].1) < 1e-12);
+    }
+
+    #[test]
+    fn a_ball_in_a_valley_touches_both_sides() {
+        // Two planes meeting in a valley along Y at 30 degrees each: the
+        // ball rests on both, away from the edge they share, and both
+        // contacts stay. On the same planes as a ridge it rests on the
+        // edge: one contact.
+        let never = AtomicBool::new(false);
+        let rise = 30f64.to_radians().tan() * 10.;
+        for (z, contacts) in [(rise, 2), (-rise, 1)] {
+            let (a, b) = ([0., -10., 0.], [0., 10., 0.]);
+            let (l0, l1) = ([-10., -10., z], [-10., 10., z]);
+            let (r0, r1) = ([10., -10., z], [10., 10., z]);
+            let tris = vec![[a, b, l1], [a, l1, l0], [a, r0, r1], [a, r1, b]];
+            let drive = Drive::build(&mesh(tris), &never).unwrap();
+            // The ball's centre over the edge, at the height it rests.
+            let h = if z > 0. {
+                3. / 30f64.to_radians().cos()
+            } else {
+                3.
+            };
+            let set = drive.touching([0., 0., h], 3., TOUCH);
+            assert_eq!(set.len(), contacts, "{set:?}");
+            for (_, p) in &set {
+                assert!((norm(sub(*p, [0., 0., h])) - 3.).abs() < 1e-9);
+            }
         }
     }
 

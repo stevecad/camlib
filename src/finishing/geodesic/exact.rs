@@ -439,9 +439,10 @@ impl<'a> Field<'a> {
                 if cancel.is_cancelled() {
                     return Err("geodesic planning cancelled".into());
                 }
-                crate::resources::check_memory(
+                crate::resources::check_growing(
                     field.wins.len() as u128 * std::mem::size_of::<Win>() as u128 * 2,
                     "geodesic distance windows",
+                    || format!("after {n} of {} source pieces", sources.len()),
                 )?;
             }
             if trace::on() && n % 2000 == 0 && sources.len() > 1000 {
@@ -518,9 +519,21 @@ impl<'a> Field<'a> {
                 if cancel.is_cancelled() {
                     return Err("geodesic planning cancelled".into());
                 }
-                crate::resources::check_memory(
+                crate::resources::check_growing(
                     field.wins.len() as u128 * std::mem::size_of::<Win>() as u128 * 2,
                     "geodesic distance windows",
+                    || {
+                        let to = if field.limit.is_finite() {
+                            format!(" of the {:.3} mm to cover", field.limit)
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "{:.3} mm{to} out from its {} source pieces",
+                            key.max(0.),
+                            sources.len()
+                        )
+                    },
                 )?;
             }
             if vertex {
@@ -2708,7 +2721,7 @@ mod tests {
         assert!(
             refused
                 .as_deref()
-                .is_some_and(|e| e.contains("geodesic distance windows needs about")),
+                .is_some_and(|e| e.contains("geodesic distance windows outgrew the")),
             "{refused:?}"
         );
     }
