@@ -5,6 +5,7 @@ example's cutting path.
 """
 
 from dataclasses import replace
+import math
 import importlib.util
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -258,6 +259,68 @@ class DescribeTest(unittest.TestCase):
             "103, 104, 105, 114, 115, 116, 117, 118 and 2 more; change the tool, its offset or allowance, or the "
             "operation that cuts there",
         )
+
+    def rounded_floor(self, low, high, **more):
+        return dict(
+            target_id="part",
+            complete=True,
+            comparison_tolerance_mm=0.001,
+            gouge=self.summary("definite_excess", definite=5672, possible=2092),
+            residual=self.summary("within_tolerance"),
+            deepest_gouge=dict(
+                cell_index=7,
+                xy_mm=[26.5, 15.5, 27.0, 16.0],
+                actual_height_mm=[11.998, 11.999],
+                gouge_height_mm=[low, high],
+            ),
+            **more,
+        )
+
+    def test_a_gouge_no_deeper_than_the_controls_words_names_the_resolution_and_the_tolerance(self):
+        # #596: at 0.0001 in a posted point is up to sqrt(3)/2 x 0.00254 =
+        # 0.0022 mm from its planned one, more than the default 0.001 mm
+        # gouge tolerance: a floor on the part's surface, posted low, is a
+        # definite gouge. The refusal names the resolution and the setting.
+        inch = dict(units="inch", decimals=4)
+        report = self.rounded_floor(0.001, 0.002, posted_words=inch)
+        result = dict(completed=325, status="violation", findings=[report])
+        text = describe(result)
+        self.assertIn("the control's words are written to 0.0001 inch (0.00254 mm)", text)
+        self.assertIn("up to 0.0022 mm from its planned one", text)
+        self.assertIn("more than the gouge tolerance of 0.001 mm", text)
+        self.assertIn("MaterialCheck(options=Options(gouge_tolerance_mm=0.0022))", text)
+        self.assertIn("a deeper cut stays refused", text)
+        refusal = str(ExportRefused([result], {"violation"}))
+        self.assertIn("set that gouge tolerance, or fix the job", refusal)
+        self.assertNotIn("or by a larger tolerance", refusal)
+        self.assertNotIn("accept=", refusal)
+        # With the walls' proof beside it, the value covers them too:
+        # e + sqrt(2)(e + d), d that same distance.
+        e = 0.0008
+        proof = dict(tolerance_mm=0.001, surface_error_mm=e, proven_moves=9, unproven_moves=2, decided_cells=0)
+        needed = e + math.sqrt(2) * (e + math.sqrt(3) * 0.00127)
+        self.assertEqual(math.ceil(needed * 1e4) / 1e4, 0.0051)
+        text = describe(dict(status="violation", findings=[{**report, "sweep_proof": proof}]))
+        self.assertIn(f"gouge_tolerance_mm={math.ceil(needed * 1e4) / 1e4:.4f}", text)
+        # An uncertain result on that control names the same resolution.
+        unsure = {
+            **self.rounded_floor(0.001, 0.002, posted_words=inch, sweep_proof=proof),
+            "gouge": self.summary("possible_excess", possible=40),
+        }
+        text = describe(dict(status="uncertain", findings=[unsure]))
+        self.assertIn(f"{needed:.4f} mm at this control's 0.0001 inch words (d up to 0.00220 mm)", text)
+        # Not offered where it does not apply: a deeper gouge, a tolerance
+        # already above the resolution, a resolution within the tolerance, or
+        # a report that is not of a posted program.
+        for other in (
+            self.rounded_floor(0.005, 0.006, posted_words=inch),
+            self.rounded_floor(0.001, 0.002, posted_words=inch, gouge_tolerance_mm=0.003),
+            self.rounded_floor(0.001, 0.002, posted_words=dict(units="mm", decimals=3)),
+            self.rounded_floor(0.001, 0.002),
+        ):
+            result = dict(completed=325, status="violation", findings=[other])
+            self.assertNotIn("gouge_tolerance_mm", describe(result))
+            self.assertIn("or by a larger tolerance", str(ExportRefused([result], {"violation"})))
 
     def test_tangent_moves_name_the_gouge_tolerance_that_proves_them(self):
         # The per-move proof shrinks the tool by a = (t - e) / sqrt(2) and

@@ -463,7 +463,16 @@ none (its columns reach its box's faces).
   (e 0.00007 mm) still left 20 of 291 moves unproven at 0.001 mm, as
   rounding alone needs t above sqrt(2) d = 0.001 mm. The refusal names the
   value for the target at hand; set `Options(gouge_tolerance_mm=...)` at or
-  above it and no deeper than the part may be cut. Stock and
+  above it and no deeper than the part may be cut. A control with coarser
+  words needs more, and for floors too: a posted point is up to half a step
+  on each axis (sqrt(3)/2 steps) from its planned one, so at 0.0001 in
+  (0.00254 mm) a floor that is the part's own surface can be posted
+  0.00127 mm low, which the default 0.001 mm calls a definite gouge (#596).
+  The check does not widen its own tolerance for the control: the refusal of
+  such a program names the control's resolution and the value that decides
+  it (0.0022 mm at 0.0001 in, or the walls' value when that is larger), and
+  only while the certain depth of the deepest gouge is within that
+  distance; a deeper cut is refused as any other. Stock and
   target approximations also add up: the stock sweep's
   `SweepOptions.chord_error_mm` (0.002 mm by default) and the target's
   `surface_error_mm` both widen "possible" bounds against the comparison

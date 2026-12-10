@@ -38,6 +38,10 @@ class ExportRefused(ValueError):
                 "move the parts, the setup's work offset or its start inside the machine's travel, or declare "
                 "the machine's real travel if this one is wrong"
             )
+        elif "violation" in self.statuses and rounding_gouge(first) is not None:
+            # The one violation a tolerance decides: a cut no deeper than the
+            # control's own word resolution can put it (#596).
+            remedy = "set that gouge tolerance, or fix the job: a violation is not released by accepting it"
         elif "violation" in self.statuses:
             remedy = "fix the job: a violation is not released by accepting it or by a larger tolerance"
         else:
@@ -129,15 +133,17 @@ def _material(report):
             text += f" ({stop['message']})"
     proof = report.get("sweep_proof")
     if gouge["definite_cells"]:
-        # A definite gouge: where, how deep, which moves; no tolerance hint.
-        return text + _definite_gouge(report.get("deepest_gouge"), proof)
+        # A definite gouge: where, how deep, which moves; a tolerance only
+        # where the control's word resolution alone explains the depth.
+        return text + _definite_gouge(report.get("deepest_gouge"), proof, _rounding(report))
     if proof is not None and proof["decided_cells"] != gouge["possible_only_cells"]:
         if proof.get("unavailable"):
             text += f"; per-move proof unavailable: {proof['unavailable']}"
         else:
             text += (
                 f"; per-move proof: {proof['unproven_moves']} of {proof['proven_moves'] + proof['unproven_moves']} "
-                f"moves not proven within {proof['tolerance_mm']} mm{_tangent_bound(proof)}"
+                f"moves not proven within {proof['tolerance_mm']} mm"
+                f"{_tangent_bound(proof, report.get('posted_words'))}"
             )
     return text
 
@@ -147,7 +153,60 @@ def _material(report):
 _ROUNDING_3_DECIMALS_MM = math.hypot(0.0005, 0.0005)
 
 
-def _tangent_bound(proof):
+def word_step_mm(units, decimals):
+    """One step of a control's coordinate words, in mm."""
+    return (25.4 if units == "inch" else 1.0) * 10.0**-decimals
+
+
+def _rounding(report):
+    """The gouge tolerance that decides a definite gouge no deeper than the
+    control's word resolution can make it, or None (#596).
+
+    A posted coordinate is the planned one rounded to the control's words:
+    up to half a step on each axis, sqrt(3)/2 steps in all, from the planned
+    point. Where that is more than the gouge tolerance, a floor that is the
+    part's own surface, posted low, is a definite gouge by rounding alone.
+    Only a report of a posted program (``posted_words``: the machine's
+    output units and decimals) can say so, and only while the certain depth
+    of the deepest gouge is within that distance."""
+    words, cell = report.get("posted_words"), report.get("deepest_gouge")
+    if words is None or cell is None or not report["gouge"]["definite_cells"]:
+        return None
+    step = word_step_mm(words["units"], words["decimals"])
+    reach = math.sqrt(3) * step / 2
+    tolerance = report.get("gouge_tolerance_mm")
+    tolerance = report["comparison_tolerance_mm"] if tolerance is None else tolerance
+    if reach <= tolerance or cell["gouge_height_mm"][0] > reach:
+        return None
+    needed = reach
+    proof = report.get("sweep_proof")
+    if proof is not None and proof.get("surface_error_mm") is not None:
+        # And what the same program's tangent walls and floors need
+        # (_tangent_bound), with d the whole of that distance: measured on
+        # the plate of test_material_prismatic at 0.0001 in, the XY part of
+        # it alone (0.0047 mm) left 24 moves unproven and this (0.0053 mm)
+        # none.
+        e = proof["surface_error_mm"]
+        needed = max(needed, e + math.sqrt(2) * (e + reach))
+    return dict(
+        units=words["units"],
+        decimals=words["decimals"],
+        step_mm=step,
+        reach_mm=reach,
+        tolerance_mm=tolerance,
+        needed_mm=math.ceil(needed * 1e4) / 1e4,
+    )
+
+
+def rounding_gouge(result):
+    """`_rounding` of a gated result's material report, or None."""
+    detail = next(iter(result.get("findings") or ()), None)
+    if not isinstance(detail, dict) or "gouge" not in detail or "residual" not in detail:
+        return None
+    return _rounding(detail)
+
+
+def _tangent_bound(proof, words=None):
     """Which setting decides moves tangent to the part, and why (#495).
 
     The per-move proof (src/material/sweep_proof.rs, docs/ARCHITECTURE.md)
@@ -161,18 +220,25 @@ def _tangent_bound(proof):
     k = math.sqrt(2)
     exact = e + k * e
     rounded = e + k * (e + _ROUNDING_3_DECIMALS_MM)
+    at, d = "at 3 decimals", _ROUNDING_3_DECIMALS_MM
+    if words is not None and (words["units"], words["decimals"]) != ("mm", 3):
+        # Another resolution: d is the farthest a posted point can be from
+        # its planned one, half a step on each axis (see _rounding).
+        d = math.sqrt(3) * word_step_mm(words["units"], words["decimals"]) / 2
+        rounded = e + k * (e + d)
+        at = f"at this control's {10.0 ** -words['decimals']:g} {words['units']} words"
     return (
         f". A flat end mill run tangent to the part's wall or floor is proven only above a gouge tolerance of "
         f"e + sqrt(2)(e + d), with this target's surface error e {e:.6f} mm and d the program's rounding into "
-        f"the part: {exact:.4f} mm on exact coordinates, {rounded:.4f} mm at 3 decimals (d up to "
-        f"{_ROUNDING_3_DECIMALS_MM:.5f} mm). MaterialCheck(options=Options(gouge_tolerance_mm=...)) decides those "
+        f"the part: {exact:.4f} mm on exact coordinates, {rounded:.4f} mm {at} (d up to "
+        f"{d:.5f} mm). MaterialCheck(options=Options(gouge_tolerance_mm=...)) decides those "
         "moves when set at or above that and no deeper than the part may be cut: the proof then shows no move "
         "cuts deeper than it into the part, and a gouge deeper than it stays refused. A move that cuts into the "
         "part stays unproven at any tolerance"
     )
 
 
-def _definite_gouge(cell, proof):
+def _definite_gouge(cell, proof, rounding=None):
     if cell is None:
         return "; change the tool, its offset or allowance, or the operation that cuts the part"
     x0, y0, x1, y1 = cell["xy_mm"]
@@ -185,6 +251,16 @@ def _definite_gouge(cell, proof):
     if moves:
         shown = ", ".join(str(m) for m in moves[:8]) + (f" and {len(moves) - 8} more" if len(moves) > 8 else "")
         text += f"; the moves not proven to clear the part that reach that deep there: {shown}"
+    if rounding is not None:
+        native = 10.0 ** -rounding["decimals"]
+        return text + (
+            f"; the control's words are written to {native:g} {rounding['units']} ({rounding['step_mm']:g} mm), so a "
+            f"posted point is up to {rounding['reach_mm']:.4f} mm from its planned one: more than the gouge tolerance "
+            f"of {rounding['tolerance_mm']:g} mm, and this cut is no deeper than that, so the control's resolution "
+            f"alone can put it there. MaterialCheck(options=Options(gouge_tolerance_mm={rounding['needed_mm']:.4f})) "
+            "or more decides it, where the part may be cut that deep; a deeper cut stays refused. Otherwise change "
+            "the tool, its offset or allowance, or the operation that cuts there"
+        )
     return text + "; change the tool, its offset or allowance, or the operation that cuts there"
 
 

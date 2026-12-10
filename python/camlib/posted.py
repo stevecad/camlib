@@ -541,6 +541,9 @@ class PostedRun(RecordedRun):
     ):
         if not isinstance(machine, Machine):
             raise ValueError('PostedRun requires an ordinary Python Machine')
+        # What the control's words can resolve: a material refusal names it
+        # where it alone explains a gouge (#596).
+        self._posted_words = dict(units=machine.output_units, decimals=machine.decimals)
         if set(options) & {'motions', 'revision', 'initial_position_mm', 'tools', 'operations', 'tool_change'}:
             raise ValueError('posted tools/revision/pose come from the checked program; operations use OperationEvents')
         if 'rapid_mm_min' in options and options['rapid_mm_min'] != machine.rapid_mm_min:
@@ -1176,7 +1179,13 @@ class PostedRun(RecordedRun):
                     # The material report itself is the finding (as for a lathe).
                     report, proof = update.check["report"], update.check.get("sweep_proof")
                     status = material_status(report, proof)
-                    detail = [report if proof is None else {**report, "sweep_proof": proof}]
+                    detail = [
+                        {
+                            **report,
+                            **({} if proof is None else {"sweep_proof": proof}),
+                            "posted_words": self._posted_words,
+                        }
+                    ]
                 if status not in (None, "clear"):
                     findings.append(dict(completed=update.completed, status=status, findings=detail))
             start += len(page)

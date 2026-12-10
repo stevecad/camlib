@@ -134,7 +134,12 @@ your target. Set it no deeper than the part may be cut, for example
 `MaterialCheck(target, options=camlib.material.Options(gouge_tolerance_mm=0.005))`.
 A definite gouge (a cut deeper than the tolerance) is refused with where, how
 deep and which moves; it is fixed in the job, never by a tolerance or an
-acceptance. A lathe setup's material check runs with
+acceptance. The one exception is named in the refusal itself: on a control
+whose words are coarser than the gouge tolerance (0.0001 in is 0.00254 mm, so
+a posted point is up to 0.0022 mm from its planned one), a floor on the
+part's surface can be posted lower than the tolerance by rounding alone; the
+refusal then gives the control's resolution and the `gouge_tolerance_mm` that
+decides it. A lathe setup's material check runs with
 every operation, so `job.post_nc` reports it too (`program.material`).
 
 Lathe setups work the same way: a `Setup` with turning stock and
