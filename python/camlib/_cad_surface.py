@@ -1245,11 +1245,104 @@ def _sphere_pcurve(edge, sphere, tolerance, cancel):
     return None, None
 
 
+_POLE_CAP_RAD = math.radians(45)
+
+
+def _split_sphere_caps(shape, cancel):
+    """The solid with each sphere face that holds a pole and reaches its
+    equator (a hemisphere, a whole sphere) cut along the circle of latitude
+    45 degrees from that pole, so that the pole is on a cap that can be
+    turned (`_turn_sphere_poles_off`) and the rest is a band with no pole on
+    it (#599). Returns the solid, how many circles were cut, and why any
+    face was left whole.
+
+    The circle is the face's exact section with the plane square to the
+    sphere's axis there, an edge of the solid like any other (its tolerance
+    is charged as CAD tolerance). Nothing else changes: the split solid is
+    checked (valid, the same volume, the same sphere area) before it
+    replaces the original."""
+    import cadquery as cq
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Section
+    from OCP.BRepFeat import BRepFeat_SplitShape
+    from OCP.BRepTools import BRepTools
+    from OCP.GeomAbs import GeomAbs_Sphere
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    from OCP.gp import gp_Pln, gp_Pnt
+
+    def sphere_area(solid):
+        return sum(
+            face.Area() for face in solid.Faces() if BRepAdaptor_Surface(face.wrapped).GetType() == GeomAbs_Sphere
+        )
+
+    splitter = BRepFeat_SplitShape(shape.wrapped)
+    cut, notes = 0, []
+    for index, face in enumerate(shape.Faces()):
+        _check_cancel(cancel)
+        adaptor = BRepAdaptor_Surface(face.wrapped)
+        if adaptor.GetType() != GeomAbs_Sphere:
+            continue
+        _, _, v0, v1 = BRepTools.UVBounds_s(face.wrapped)
+        north, south = v1 >= math.pi / 2 - 1e-12, v0 <= -math.pi / 2 + 1e-12
+        if not (north or south) or not (north and south or (v0 if north else -v1) < _POLE_MARGIN_RAD):
+            continue
+        sphere = adaptor.Sphere()
+        centre, axis, radius = sphere.Location(), sphere.Position().Direction(), sphere.Radius()
+        where = f'sphere face {index} (radius {radius:g} mm)'
+        for sign in ([1] if north else []) + ([-1] if south else []):
+            height = sign * radius * math.sin(_POLE_CAP_RAD)
+            plane = gp_Pln(
+                gp_Pnt(centre.X() + axis.X() * height, centre.Y() + axis.Y() * height, centre.Z() + axis.Z() * height),
+                axis,
+            )
+            try:
+                section = BRepAlgoAPI_Section(face.wrapped, plane, False)
+                section.ComputePCurveOn1(True)
+                section.Approximation(False)
+                section.Build()
+                edges = []
+                explorer = TopExp_Explorer(section.Shape(), TopAbs_EDGE) if section.IsDone() else None
+                while explorer is not None and explorer.More():
+                    edges.append(TopoDS.Edge(explorer.Current()))
+                    explorer.Next()
+                if not edges:
+                    raise ValueError('no section')
+                for edge in edges:
+                    splitter.Add(edge, face.wrapped)
+            except Exception:
+                notes.append(f'{where} could not be cut along its circle 45 degrees from its pole')
+                continue
+            cut += 1
+    if not cut:
+        return shape, 0, notes
+    failed = notes + ['the solid with its sphere faces cut 45 degrees from their poles did not check: left whole']
+    try:
+        splitter.Build()
+        result = cq.Shape.cast(splitter.Shape())
+    except Exception:
+        return shape, 0, failed
+    if not isinstance(shape, cq.Compound) and isinstance(result, cq.Compound) and len(result.Solids()) == 1:
+        result = result.Solids()[0]
+    before = sphere_area(shape)
+    if (
+        not result.isValid()
+        or len(result.Faces()) <= len(shape.Faces())
+        or abs(result.Volume() - shape.Volume()) > 1e-6 * max(1.0, abs(shape.Volume()))
+        or abs(sphere_area(result) - before) > 1e-6 * max(1.0, before)
+    ):
+        return shape, 0, failed
+    return result, cut, notes
+
+
 def _turn_sphere_poles_off(shape, max_error_mm, cancel):
     """The solid with each sphere face that holds one of its sphere's poles
     put on the same sphere with its axis turned a quarter turn, so that
-    neither pole nor the seam is on the face (#583, #585). Returns the solid,
-    how many faces were turned, and why any face that holds a pole was not.
+    neither pole nor the seam is on the face (#583, #585). A face that
+    reaches its equator is first cut into a cap round its pole and the rest
+    (`_split_sphere_caps`). Returns the solid, how many faces were turned,
+    why any face that holds a pole was not, and how many circles were cut.
 
     At a pole the sphere's parameter lines meet: there |F_uv| is r, so the
     facets the parametric bound proves are a fan of slivers narrower than a
@@ -1281,8 +1374,9 @@ def _turn_sphere_poles_off(shape, max_error_mm, cancel):
         BRepGProp.SurfaceProperties_s(face, props, 1e-9)
         return props.Mass()
 
+    shape, cut, kept = _split_sphere_caps(shape, cancel)
     reshape = BRepTools_ReShape()
-    turned, kept = 0, []
+    turned = 0
     for index, face in enumerate(shape.Faces()):
         _check_cancel(cancel)
         adaptor = BRepAdaptor_Surface(face.wrapped)
@@ -1312,7 +1406,10 @@ def _turn_sphere_poles_off(shape, max_error_mm, cancel):
         sphere.SetPosition(gp_Ax3(sphere.Location(), position.XDirection(), axis.Reversed() if north else axis))
         surface = Geom_SphericalSurface(sphere.Position(), sphere.Radius())
         wires, curves, failed = [], [], None
-        for wire in face.Wires():
+        # The outer loop first (the face is made from it and the others are
+        # added as its holes); OpenCascade lists a face's loops in no order.
+        outer = BRepTools.OuterWire_s(face.wrapped)
+        for wire in sorted(face.Wires(), key=lambda w: not w.wrapped.IsSame(outer)):
             builder = BRepBuilderAPI_MakeWire()
             explorer = BRepTools_WireExplorer(wire.wrapped, face.wrapped)
             while explorer.More():
@@ -1329,7 +1426,10 @@ def _turn_sphere_poles_off(shape, max_error_mm, cancel):
             if not builder.IsDone():
                 failed = 'its boundary does not close without the seam'
                 break
-            wires.append(builder.Wire())
+            # The loop as the face holds it: a reversed loop's edges run the
+            # other way round it.
+            made = builder.Wire()
+            wires.append(TopoDS.Wire(made.Reversed()) if wire.wrapped.Orientation() == TopAbs_REVERSED else made)
         if failed is None and not wires:
             failed = 'it has no boundary besides the seam'
         if failed is not None:
@@ -1349,29 +1449,46 @@ def _turn_sphere_poles_off(shape, max_error_mm, cancel):
             return made
 
         before = area(face.wrapped)
-        rebuilt = build(wires)
-        if rebuilt is not None and area(rebuilt) < 0:
-            # The same loops bound the other side of the sphere: reversed.
-            rebuilt = build([TopoDS.Wire(loop.Reversed()) for loop in wires])
-        if rebuilt is not None and face.wrapped.Orientation() == TopAbs_REVERSED:
-            rebuilt = TopoDS.Face(rebuilt.Reversed())
-        # The area is integrated numerically on each parametrization, to
-        # about 1e-5 of it; the other side of the sphere differs by far more.
-        if (
-            rebuilt is None
-            or not BRepCheck_Analyzer(rebuilt).IsValid()
-            or abs(abs(area(rebuilt)) - abs(before)) > 1e-3 * abs(before)
-        ):
+
+        def checked(loops):
+            made = build(loops)
+            # The area is integrated numerically on each parametrization, to
+            # about 1e-5 of it; the other side of the sphere, or a hole
+            # taken as material (#599: a slot through a dome), differs by
+            # far more.
+            if (
+                made is None
+                or area(made) < 0
+                or not BRepCheck_Analyzer(made).IsValid()
+                or abs(area(made) - abs(before)) > 1e-3 * abs(before)
+            ):
+                return None
+            return made
+
+        def flip(loop):
+            return TopoDS.Wire(loop.Reversed())
+
+        # On the turned sphere the same loops may bound the other side of
+        # it (all reversed), and which way a hole's loop runs against the
+        # outer one is the old parametrization's: each way round is tried,
+        # and only a face that checks replaces the original.
+        ways = [wires, [flip(loop) for loop in wires]]
+        if len(wires) > 1:
+            ways += [[wires[0]] + [flip(loop) for loop in wires[1:]], [flip(wires[0])] + wires[1:]]
+        rebuilt = next((made for made in map(checked, ways) if made is not None), None)
+        if rebuilt is None:
             kept.append(f'{where} keeps its pole: the face on the turned sphere did not check')
             continue
+        if face.wrapped.Orientation() == TopAbs_REVERSED:
+            rebuilt = TopoDS.Face(rebuilt.Reversed())
         reshape.Replace(face.wrapped, rebuilt)
         turned += 1
     if not turned:
-        return shape, 0, kept
+        return shape, 0, kept, cut
     result = cq.Shape.cast(reshape.Apply(shape.wrapped))
     if not result.isValid() or abs(result.Volume() - shape.Volume()) > 1e-6 * max(1.0, abs(shape.Volume())):
-        return shape, 0, kept + ['the solid with its sphere faces turned did not check: all kept their poles']
-    return result, turned, kept
+        return shape, 0, kept + ['the solid with its sphere faces turned did not check: all kept their poles'], cut
+    return result, turned, kept, cut
 
 
 def _straighten_line_pcurve(curve, first, last, axis, target):
@@ -1695,7 +1812,7 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
     shape = cq.Shape.cast(BRepBuilderAPI_Copy(shape.wrapped, True, False).Shape())
     if not shape.Faces():
         raise ValueError('CAD surface has no faces')
-    shape, poles_turned, poles_kept = _turn_sphere_poles_off(shape, max_error_mm, cancel)
+    shape, poles_turned, poles_kept, pole_cuts = _turn_sphere_poles_off(shape, max_error_mm, cancel)
     shape, divided = _divide_at_c0(shape)
     faces = shape.Faces()
     topology = max(
@@ -2241,6 +2358,7 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
             faces_divided_at_c0=divided,
             sphere_poles_turned_off=poles_turned,
             sphere_poles_kept=tuple(poles_kept),
+            sphere_pole_caps_cut=pole_cuts,
             seams_straightened=straightened,
             cusp_trim_bisections=cusp_bisections,
             extraction_ms=(time.perf_counter() - started) * 1000,

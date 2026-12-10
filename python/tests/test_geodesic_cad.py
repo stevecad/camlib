@@ -19,7 +19,16 @@ from camlib.material import SurfaceTarget
 from camlib.simulation import OperationUpdate, Simulation
 from camlib.tools import BallEndMill, HolderSection, ToolAssembly
 
-from support.geodesic_parts import PARTS, STEP_DIR, bowl, holed_dome, plate_with_hole, rounded_block, v_groove_block
+from support.geodesic_parts import (
+    PARTS,
+    STEP_DIR,
+    bowl,
+    hemisphere,
+    holed_dome,
+    plate_with_hole,
+    rounded_block,
+    v_groove_block,
+)
 
 try:
     import cadquery as cq
@@ -266,6 +275,20 @@ class GeodesicCadTest(unittest.TestCase):
         g = report["geodesic"]
         self.assertGreater(g["samples"], 1000)
         self.assertLessEqual(g["planned_coverage_mm"], STEPOVER / 2 + PATH_ERROR + 1e-9)
+        self.assertEqual(report["rows_completed"], report["rows"])
+        self.assertEqual(material["gouge"]["definite_cells"], 0)
+
+    def test_hemisphere_from_its_boundary(self):
+        # #599: a hemisphere's face kept its sphere's pole, a fan of over a
+        # thousand slivers at its top, some facing down: Geodesic took those
+        # for holes, started a boundary pass round each, and its spacing
+        # check ran out of memory on the millions of sources they made.
+        surface, report, material, _ = run(hemisphere(), "boundary")
+        self.assertEqual(surface.source["sphere_poles_kept"], ())
+        g = report["geodesic"]
+        self.assertGreater(g["samples"], 1000)
+        self.assertLessEqual(g["planned_coverage_mm"], STEPOVER / 2 + PATH_ERROR + 1e-9)
+        self.assertEqual(g["unmeasured_samples"], 0)
         self.assertEqual(report["rows_completed"], report["rows"])
         self.assertEqual(material["gouge"]["definite_cells"], 0)
 

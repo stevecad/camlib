@@ -272,10 +272,11 @@ class WatertightCadMeshTest(unittest.TestCase):
                 self.assertEqual(sum(f["facets"] for f in source["face_bounds"]), len(surface.triangles))
 
     def test_a_pole_is_one_vertex_and_its_collapsed_facets_are_left_out(self):
-        # A sphere's poles and a cone's apex are whole edges in UV. Their
-        # facets are segments in 3D: left out (the neighbours share the
-        # segment), not turned into slivers a hair off the surface.
-        for name, poles in (("sphere", ((0, 0, 0), (0, 0, 4))), ("cone", ((0, 0, 5),))):
+        # A cone's apex is a whole edge in UV. Its facets are segments in
+        # 3D: left out (the neighbours share the segment), not turned into
+        # slivers a hair off the surface. (A sphere's poles were the same
+        # until they were put off its faces: the test below.)
+        for name, poles in (("cone", ((0, 0, 5),)),):
             with self.subTest(shape=name):
                 surface = mesh(name)
                 self.assertGreater(sum(f["collapsed_pole_facets"] for f in surface.source["face_bounds"]), 0)
@@ -306,18 +307,64 @@ class WatertightCadMeshTest(unittest.TestCase):
                 sides = np.stack([np.linalg.norm(array[:, i] - array[:, (i + 1) % 3], axis=1) for i in range(3)])
                 widths = np.linalg.norm(np.cross(array[:, 1] - array[:, 0], array[:, 2] - array[:, 0]), axis=1)
                 self.assertGreater((widths / sides.max(0)).min(), 0.01)
-        # A face that reaches its equator (or holds both poles) keeps its
-        # pole, and the export says so.
+
+    def test_a_sphere_face_that_reaches_its_equator_is_cut_round_its_pole_and_turned(self):
+        # #599: a hemisphere's face (or a whole sphere's) cannot be turned
+        # clear of both poles, and kept its pole: a fan of over a thousand
+        # slivers, some facing down, that Geodesic took for holes in the
+        # surface. It is cut along the circle 45 degrees from the pole (an
+        # exact section, an edge like any other) and the cap is turned; the
+        # band beyond holds no pole.
         hemisphere = (
             cq.Workplane("XY")
             .sphere(4)
             .intersect(cq.Workplane("XY").box(10, 10, 5, centered=(True, True, False)))
             .val()
         )
-        kept = export_surface_mesh(hemisphere, max_error_mm=0.01).source
-        self.assertEqual(kept["sphere_poles_turned_off"], 0)
-        self.assertIn("reaches within 10 degrees of its equator", kept["sphere_poles_kept"][0])
-        self.assertIn("holds both poles", mesh("sphere").source["sphere_poles_kept"][0])
+        for name, surface, cuts, area in (
+            ("hemisphere", export_surface_mesh(hemisphere, max_error_mm=0.01), 1, 2 * math.pi * 16),
+            ("sphere", mesh("sphere"), 2, None),
+        ):
+            with self.subTest(shape=name):
+                source = surface.source
+                self.assertEqual(source["sphere_pole_caps_cut"], cuts)
+                self.assertEqual(source["sphere_poles_turned_off"], cuts)
+                self.assertEqual(source["sphere_poles_kept"], ())
+                self.assertEqual(unmatched_edges(surface.triangles), [])
+                array = np.array(surface.triangles)
+                centre = np.array((0.0, 0.0, 2.0)) if name == "sphere" else np.zeros(3)
+                radius = np.linalg.norm(array - centre, axis=2)
+                on_sphere = array[(np.abs(radius - radius.max()) < 1e-6).all(1)]
+                if name == "hemisphere":  # not the base's facets between points of its rim
+                    on_sphere = on_sphere[on_sphere[:, :, 2].max(1) > 1e-9]
+                self.assertGreater(len(on_sphere), 100)
+                normals = np.cross(on_sphere[:, 1] - on_sphere[:, 0], on_sphere[:, 2] - on_sphere[:, 0])
+                sides = np.stack(
+                    [np.linalg.norm(on_sphere[:, i] - on_sphere[:, (i + 1) % 3], axis=1) for i in range(3)]
+                )
+                # No fan: every facet is a triangle of some width (the
+                # slivers were down to 1e-5 of their length), facing out.
+                self.assertGreater((np.linalg.norm(normals, axis=1) / sides.max(0) ** 2).min(), 1e-3)
+                self.assertGreater(((on_sphere.mean(1) - centre) * normals).sum(1).min(), 0)
+                if area is not None:
+                    self.assertAlmostEqual(np.linalg.norm(normals, axis=1).sum() / 2, area, delta=1e-3 * area)
+
+    def test_a_sphere_face_with_a_hole_in_it_is_turned(self):
+        # #599: a dome with a slot through it has two loops on its sphere
+        # face, the rim and the slot's. On the turned sphere the slot's loop
+        # was run the wrong way round, the face came out with the slot's area
+        # added instead of taken away, failed its check and kept its pole.
+        cap = (
+            cq.Workplane("XY")
+            .sphere(40)
+            .translate((40, 40, -15))
+            .intersect(cq.Workplane("XY").box(80, 80, 20, centered=False).translate((0, 0, 10)))
+        )
+        dome = cq.Workplane("XY").box(80, 80, 10, centered=False).union(cap)
+        slot = cq.Workplane("XY").box(50, 6, 26, centered=False).translate((15, 18, 14))
+        source = export_surface_mesh(dome.cut(slot).val(), max_error_mm=0.01).source
+        self.assertEqual(source["sphere_poles_turned_off"], 1)
+        self.assertEqual(source["sphere_poles_kept"], ())
 
     def test_band_bounds_of_a_sphere_and_a_cone_cover_the_actual_interpolation_error(self):
         from OCP.BRepAdaptor import BRepAdaptor_Surface

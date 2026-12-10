@@ -313,7 +313,7 @@ impl Drive {
         }
         if let Some(hole) = sliver_hole(&others, &drive_edges, mesh.surface_error_mm) {
             return Err(format!(
-                "geodesic finishing: the surface mesh has {} triangles narrower than its surface error ({} mm) that do not face up, enclosed by upward-facing triangles at {:?} (a tessellator's fan of slivers at a sphere's pole): they would leave a hole in the drive surface there, and the distances and contacts around it are not reliable. camlib.cadquery.export_surface_mesh puts a sphere's pole off its face when the face lies within 80 degrees of it; a face that reaches its sphere's equator (a hemisphere) keeps it, and the export's source lists it under sphere_poles_kept. Mesh a whole upper hemisphere with camlib.cadquery.export_hemisphere_surface, or give the part a cap smaller than a hemisphere",
+                "geodesic finishing: the surface mesh has {} triangles narrower than its surface error ({} mm) that do not face up, enclosed by upward-facing triangles at {:?} (a tessellator's fan of slivers at a sphere's pole): they would leave a hole in the drive surface there, and the distances and contacts around it are not reliable. camlib.cadquery.export_surface_mesh puts a sphere's pole off its face (a face that reaches its equator is first cut round the pole); a face it could not do that to keeps its pole, and the export's source says which and why under sphere_poles_kept. Re-export the part with it, or repair the mesh",
                 hole.0,
                 mesh.surface_error_mm,
                 v[hole.1 as usize].map(|x| (x * 1e4).round() / 1e4)
@@ -4827,7 +4827,7 @@ mod tests {
         assert!(
             refusal.contains(
                 "1 triangles narrower than its surface error (0.01 mm) that do not face up"
-            ) && refusal.contains("export_hemisphere_surface"),
+            ) && refusal.contains("sphere_poles_kept"),
             "{refusal}"
         );
         // The same triangle wider than the surface error is a wall: the

@@ -2314,11 +2314,12 @@ Nothing is rescaled to fit. Limits, so that what it cuts is clean:
   such a triangle's orientation is below the mesh's accuracy, so it is no
   wall, and the hole it would leave would ring the passes round it, start the
   boundary seed there, and make the ball touch hundreds of slivers at once.
-  `export_surface_mesh` puts a sphere's pole off its face when the face lies
-  within 80 degrees of it (see the CadQuery adapter); a face that reaches its
-  sphere's equator (a hemisphere) keeps it and is listed in the mesh's
-  `source["sphere_poles_kept"]`. Mesh a whole upper hemisphere with
-  `export_hemisphere_surface`, or repair the mesh.
+  `export_surface_mesh` puts a sphere's pole off its face (see the CadQuery
+  adapter): a face within 80 degrees of its pole is meshed on the turned
+  sphere, and one that reaches its equator (a hemisphere, a whole sphere) is
+  first cut along the circle 45 degrees from the pole (#599). A face it could
+  not do that to keeps its pole and is listed, with the reason, in the mesh's
+  `source["sphere_poles_kept"]`; repair such a mesh.
 - **Memory.** The exact distance fields (the seed's, the fills', and the
   verification's, one per level) are checked against the memory budget
   (`CAMLIB_MEMORY_BUDGET_BYTES`, else the free memory of the system and the
