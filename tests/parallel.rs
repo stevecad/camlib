@@ -116,6 +116,63 @@ fn floor_on_a_face_whose_vertices_round_just_below_it_merges_the_clipped_points(
 }
 
 #[test]
+fn rows_that_meet_a_step_edge_at_the_balls_widest_point_are_followed() {
+    // #603: a face at Z1 and a step 2.007 mm above it, its wall 0.1 mm out
+    // of line with the rows over 24 mm. The 4 mm ball is planned 0.005 mm
+    // (the safety margin) larger, so on the face its centre is at Z3.005,
+    // 0.002 mm under the step's top edge, and a row that crosses the line
+    // 2.005 mm from the wall meets that edge at the ball's widest point, at
+    // a shallow angle. The ball rises 0.002 mm there and
+    // then climbs the edge: too little to be taken as a wall, and the
+    // support under the middle of a short move across it (the edge) does not
+    // reach the move's end still on the face, so no error bound came of it
+    // and the run stopped.
+    let mut m = fixture();
+    let mut op = operation(&m);
+    let reach = 2. + op.safety_margin_mm;
+    assert_eq!(op.safety_margin_mm, 0.005);
+    let top = 1. + reach + 0.002;
+    op.surface = mesh(vec![
+        [[0., 0., 1.], [24., 0., 1.], [24., 3.1, 1.]],
+        [[0., 0., 1.], [24., 3.1, 1.], [0., 3., 1.]],
+        [[0., 3., 1.], [24., 3.1, 1.], [24., 3.1, top]],
+        [[0., 3., 1.], [24., 3.1, top], [0., 3., top]],
+        [[0., 3., top], [24., 3.1, top], [24., 5., top]],
+        [[0., 3., top], [24., 5., top], [0., 5., top]],
+    ]);
+    op.stepover_mm = 0.02;
+    m.operations[0] = Operation::Parallel(op.clone());
+    let (motions, _, rows) = run_rows(&m, op);
+    assert!(rows > 100);
+    // Independently, from the shapes alone: the tip's height on the face or
+    // on the step's top edge, whichever is higher.
+    let length = 24f64.hypot(0.1);
+    let mut crossing = 0;
+    for (motion, _) in &motions {
+        if motion.kind != MoveKind::Cut {
+            continue;
+        }
+        let (a, b) = (motion.curve.start(), motion.curve.end());
+        // Over the face only: off its sides the ball hangs on its border.
+        if !(1. ..=23.).contains(&b[0]) || !(0. ..=2.5).contains(&b[1]) {
+            continue;
+        }
+        let d = |p: [f64; 3]| (24. * (3. - p[1]) + 0.1 * p[0]) / length;
+        let tip = |p: [f64; 3]| {
+            let d = d(p);
+            if d < reach {
+                (1. + reach).max(top + (reach * reach - d * d).sqrt()) - 2.
+            } else {
+                1. + reach - 2.
+            }
+        };
+        assert!(b[2] >= tip(b) - 1e-6, "{b:?} is under {}", tip(b));
+        assert!(b[2] <= tip(b) + 0.005 + 1e-6, "{b:?} is over {}", tip(b));
+        crossing += usize::from((d(a) - reach) * (d(b) - reach) < 0.);
+    }
+    assert!(crossing >= 1, "{crossing} rows crossed the line");
+}
+#[test]
 fn parallel_finishes_down_to_a_floor_its_facets_round_below() {
     // #548 through the operation: the roof fixture's eaves lowered by a
     // rounding below Z4, finished with floor_z_mm on them. Planned, and

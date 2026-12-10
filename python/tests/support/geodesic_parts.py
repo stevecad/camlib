@@ -19,6 +19,9 @@ the STEP files in fixtures/geodesic/ (regenerate those with `export_steps`).
 - hemisphere (no STEP file): a 24 mm hemisphere on a 40 x 40 x 6 mm plate, its
   sphere upright: the pole is on the face, at its top, and the face reaches
   its equator at its foot (#599).
+- slotted_dome (no STEP file): holed_dome without its holes. A 6 mm ball is as
+  wide as the slot, so along the slot it rests on an edge at its widest
+  point (#603).
 """
 
 from pathlib import Path
@@ -59,7 +62,7 @@ def v_groove_block():
     return block.cut(groove)
 
 
-def holed_dome():
+def holed_dome(holes=((40, 40), (25, 40), (55, 55))):
     import cadquery as cq
 
     def box(x0, y0, z0, x1, y1, z1):
@@ -67,9 +70,13 @@ def holed_dome():
 
     cap = cq.Workplane("XY").sphere(40).translate((40, 40, -15)).intersect(box(0, 0, 10, 80, 80, 30))
     body = box(0, 0, 0, 80, 80, 10).union(cap)
-    for x, y in ((40, 40), (25, 40), (55, 55)):
+    for x, y in holes:
         body = body.cut(cq.Workplane("XY").circle(4).extrude(40).translate((x, y, -1)))
     return body.cut(box(15, 18, 14, 65, 24, 40))
+
+
+def slotted_dome():
+    return holed_dome(holes=())
 
 
 def hemisphere():

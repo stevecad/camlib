@@ -27,6 +27,7 @@ from support.geodesic_parts import (
     holed_dome,
     plate_with_hole,
     rounded_block,
+    slotted_dome,
     v_groove_block,
 )
 
@@ -72,7 +73,7 @@ def sharpest_bend(triangles):
     return worst
 
 
-def run(part, seed, mode="contact"):
+def run(part, seed, mode="contact", stepover=STEPOVER):
     from camlib.cadquery import export_surface_mesh
 
     surface = export_surface_mesh(part, max_error_mm=0.005)
@@ -83,7 +84,7 @@ def run(part, seed, mode="contact"):
         BALL,
         surface,
         lo[2],
-        STEPOVER,
+        stepover,
         hi[2] + 20,
         seed,
         path_error_mm=PATH_ERROR,
@@ -296,6 +297,20 @@ class GeodesicCadTest(unittest.TestCase):
         # neighbour to be measured from: both are counted, not hidden.
         self.assertGreater(g["unreachable_samples"], 0)
         self.assertEqual(report["rows_completed"], report["rows"])
+        self.assertEqual(material["gouge"]["definite_cells"], 0)
+
+    def test_dome_with_a_slot_as_wide_as_the_ball(self):
+        # #603: in the slot the ball rests on the top edge of a wall at its
+        # widest point. The support under the middle of a short move there
+        # did not reach the move's ends, no error bound came of it, and the
+        # run stopped with "parallel segment cannot meet continuous
+        # clearance/path error within subdivision limit".
+        _, report, material, _ = run(slotted_dome(), "boundary", stepover=1.0)
+        g = report["geodesic"]
+        self.assertGreater(g["samples"], 1000)
+        self.assertLessEqual(g["planned_coverage_mm"], 1.0 / 2 + PATH_ERROR + 1e-9)
+        self.assertEqual(report["rows_completed"], report["rows"])
+        self.assertLessEqual(report["max_certified_path_excess_mm"], PATH_ERROR)
         self.assertEqual(material["gouge"]["definite_cells"], 0)
 
 
