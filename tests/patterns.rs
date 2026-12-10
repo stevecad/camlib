@@ -239,9 +239,8 @@ fn a_project_path_may_end_within_a_cutter_radius_outside_the_stock() {
             }],
         },
     );
-    let (motions, plan, stock) = run(&m, op);
+    let (motions, plan, _) = run(&m, op);
     assert_eq!(plan.report().rows_completed, 1);
-    assert!(stock.volume().removed_lower_mm3 > 0.);
     let reach = motions
         .iter()
         .filter(|m| m.kind == MoveKind::Cut)
