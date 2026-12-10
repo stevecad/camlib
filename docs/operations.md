@@ -1989,6 +1989,15 @@ both followed from their starts), no two neighbouring passes more than
 `stepover_mm` apart anywhere: a blend between two edges or rails. Passes are
 followed on the surface like `Project`, with the same proofs.
 
+The two paths' directions matter: each pass goes from a point of `from_path`
+to the point as far along `to_path`. Give both running the same way (two
+rails both left to right). Two open paths that run opposite ways are joined
+start to end, so the passes cross between them and the surface beside the
+paths is left uncut; a path taken from a CAD edge has whichever direction the
+model stores. camlib plans what was asked and says so with a `CamWarning`
+naming the operation when the paths' ends are closer joined start to end
+than start to start: reverse one path.
+
 `camlib.cadquery.flow_paths(face, stepover_mm=..., ball_radius_mm=..., along="u")`
 turns a CAD face's own parameter lines into XY paths at most `stepover_mm`
 apart (seen from above), for `Project`: flow finishing that follows the face's

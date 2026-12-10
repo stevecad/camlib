@@ -72,6 +72,37 @@ _UNKNOWN_SPINDLE_TOOL = (
 )
 
 
+def _path_ends(path):
+    """A trace path's first and last points (x, y), from its dictionary."""
+    start = tuple(path["start_mm"])
+    x, y = start
+    for segment in path["segments"]:
+        if segment["kind"] == "line":
+            x, y = segment["end_mm"]
+        else:
+            cx, cy = segment["center_mm"]
+            c, s = math.cos(segment["sweep_rad"]), math.sin(segment["sweep_rad"])
+            x, y = cx + (x - cx) * c - (y - cy) * s, cy + (x - cx) * s + (y - cy) * c
+    return start, (x, y)
+
+
+def morph_paths_cross(definition):
+    """How much shorter a Morph's two guide paths join end to start than
+    start to start (mm), or None when they run the same way (#597).
+
+    Morph goes from each point of ``from_path`` to the point as far along
+    ``to_path``. Two open paths that run opposite ways are therefore joined
+    start to end: the passes cross between them and the surface beside the
+    paths is not cut."""
+    pattern = definition.get("pattern") or {}
+    if definition.get("kind") != "parallel" or pattern.get("kind") != "morph":
+        return None
+    (a0, a1), (b0, b1) = _path_ends(pattern["from"]), _path_ends(pattern["to"])
+    matched = math.dist(a0, b0) + math.dist(a1, b1)
+    crossed = math.dist(a0, b1) + math.dist(a1, b0)
+    return matched - crossed if crossed < matched - 1e-9 * (1 + matched) else None
+
+
 class CamWarning(UserWarning):
     """A plan that is valid but probably not what was intended.
 
@@ -2354,6 +2385,17 @@ class Simulation:
                         warnings.warn(
                             f"operation {active!r} removed no stock: every cut was in air "
                             "(region outside the stock or already cleared)",
+                            CamWarning,
+                            stacklevel=2,
+                        )
+                    crossed = morph_paths_cross(definitions[completed_operations])
+                    if crossed is not None:
+                        warnings.warn(
+                            f"operation {active!r}: from_path and to_path run opposite ways (their starts and ends "
+                            f"are {crossed:.3f} mm closer joined start to end than start to start), and Morph "
+                            "joins each point of one to the point as far along the other, so the passes cross "
+                            "between the paths and the surface beside them is not cut. Reverse one of the two "
+                            "paths",
                             CamWarning,
                             stacklevel=2,
                         )

@@ -1,5 +1,6 @@
 """Morph and flow finishing: generated XY passes followed on the surface."""
 
+import math
 import unittest
 
 import camlib
@@ -98,6 +99,54 @@ class MorphFlowTest(unittest.TestCase):
         report, moves, statuses, removed = run(config, op)
         self.assertNotIn("violation", statuses)
         self.assertGreater(removed, 0.5)
+
+    def test_paths_that_run_opposite_ways_are_warned_of(self):
+        # #597: Morph joins each point of from_path to the point as far along
+        # to_path. Two rails given in opposite directions are joined start to
+        # end: every pass crosses the band between them. It was planned and
+        # released with nothing said.
+        import warnings
+
+        from camlib.simulation import CamWarning, morph_paths_cross
+
+        config = roof().parallel_job()
+        tool, surface = config["tools"][0], config["operations"][0].surface
+
+        def morph(to_start, to_end):
+            return camlib.Morph(
+                "blend",
+                tool,
+                surface,
+                0,
+                1.0,
+                12,
+                camlib.TracePath((2, 3), (camlib.TraceLine((22, 3)),)),
+                camlib.TracePath(to_start, (camlib.TraceLine(to_end),)),
+                feed_mm_min=600,
+                plunge_mm_min=150,
+                spindle_rpm=12000,
+                tool_number=1,
+                length_register=1,
+                coolant="flood",
+                entry=camlib.RampEntry(angle_deg=10, min_length_mm=1),
+            )
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            report, moves, statuses, removed = run(config, morph((22, 13), (2, 13)))
+        said = [str(w.message) for w in caught if issubclass(w.category, CamWarning)]
+        self.assertEqual(len([m for m in said if "run opposite ways" in m]), 1, said)
+        message = next(m for m in said if "run opposite ways" in m)
+        self.assertIn("operation 'blend'", message)
+        self.assertIn("Reverse one of the two paths", message)
+        # The same rails, both left to right: nothing said.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            run(config, morph((2, 13), (22, 13)))
+        self.assertFalse([w for w in caught if "run opposite ways" in str(w.message)])
+        # The rule alone: by how much, and not for a closed pair.
+        self.assertAlmostEqual(morph_paths_cross(morph((22, 13), (2, 13)).to_dict()), 2 * math.hypot(20, 10) - 20)
+        self.assertIsNone(morph_paths_cross(morph((2, 13), (22, 13)).to_dict()))
 
     def test_flow_rows_are_not_repeated(self):
         # A torus fillet's u lines: the bisection stops a rounding error short
