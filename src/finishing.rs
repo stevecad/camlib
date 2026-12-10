@@ -1674,12 +1674,19 @@ impl ParallelPlan {
                 for (i, path) in paths.iter().enumerate() {
                     let points = patterns::flatten(path, i, sagitta, guard)
                         .map_err(|e| format!("invalid project parameters: {e}"))?;
-                    if let Some(p) = points.iter().find(|p| {
-                        (0..2)
-                            .any(|k| p[k] < spec.min_mm[k] - guard || p[k] > spec.max_mm[k] + guard)
-                    }) {
+                    // As the other patterns' passes, which are kept to a
+                    // cutter radius outside the stock: beyond that the
+                    // cutter meets no stock. A contact line along a sloped
+                    // face that runs to the stock's edge lies just outside
+                    // it (#595).
+                    if let Some(p) = points
+                        .iter()
+                        .find(|p| (0..2).any(|k| p[k] < lo[k] - guard || p[k] > hi[k] + guard))
+                    {
                         return Err(format!(
-                            "invalid project parameters: path {i} point {p:?} is outside the stock XY"
+                            "invalid project parameters: path {i} point {p:?} is more than the cutter's radius ({radius} mm) outside the stock XY (from {:?} to {:?}), where the cutter meets no stock; end the path within a radius of the stock, or declare the stock that is there",
+                            [spec.min_mm[0], spec.min_mm[1]],
+                            [spec.max_mm[0], spec.max_mm[1]],
                         ));
                     }
                     passes.push(points);

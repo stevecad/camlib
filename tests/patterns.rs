@@ -224,6 +224,37 @@ fn radial_spokes_and_project_curves() {
 }
 
 #[test]
+fn a_project_path_may_end_within_a_cutter_radius_outside_the_stock() {
+    // #595: a contact line along a sloped face that runs to the stock's edge
+    // lies just outside the stock seen from above. Such a path was refused
+    // whole ("is outside the stock XY"); the other patterns' passes have
+    // always run to a cutter radius outside the stock.
+    let m = fixture();
+    let op = operation(
+        &m,
+        FinishPattern::Project {
+            paths: vec![TracePath {
+                start_mm: [8., 8.],
+                segments: vec![TraceSegment::Line { end_mm: [17.5, 8.] }],
+            }],
+        },
+    );
+    let (motions, plan, _) = run(&m, op);
+    assert_eq!(plan.report().rows_completed, 1);
+    let reach = motions
+        .iter()
+        .filter(|m| m.kind == MoveKind::Cut)
+        .map(|m| m.curve.end()[0])
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!((reach - 17.5).abs() < 1e-9, "the cut ends at X{reach}");
+    for motion in motions.iter().filter(|m| m.kind == MoveKind::Cut) {
+        for p in [motion.curve.start(), motion.curve.end()] {
+            assert!((p[1] - 8.).abs() < 1e-9, "off the path: {p:?}");
+        }
+    }
+}
+
+#[test]
 fn pattern_parameters_fail_precisely() {
     let m = fixture();
     let cancel = AtomicBool::new(false);
@@ -272,7 +303,12 @@ fn pattern_parameters_fail_precisely() {
             }],
         },
     );
-    assert!(error(op).contains("path 0 point [20.0, 1.0] is outside the stock XY"));
+    let refused = error(op);
+    assert!(
+        refused.contains("path 0 point [20.0, 1.0] is more than the cutter's radius"),
+        "{refused}"
+    );
+    assert!(refused.contains("outside the stock XY"), "{refused}");
     let FinishPattern::Radial { .. } = radial else {
         unreachable!()
     };

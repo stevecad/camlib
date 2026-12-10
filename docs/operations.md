@@ -2015,9 +2015,11 @@ then reach the face's lower edge and finish it wherever the ball can reach
 about 2 mm wide). A face that faces down where a line runs (an undercut), or
 has no normal at a sample, is refused by name. Contact lines along a sloped
 face's edge lie outside the face seen from above, by up to R x sin(slope):
-where the face reaches the stock's edge, such a line is outside the stock's
-XY and `Project` refuses it by name; give stock that covers those lines, or
-centre lines there. `ball_radius_mm=None` keeps
+where the face reaches the stock's edge, such a line is just outside the
+stock's XY, and `Project` cuts it as it does any other (a path may run up to
+the cutter's radius outside the stock, as the other patterns' passes do; one
+that goes farther, where the cutter meets no stock, is refused naming the
+point and the stock's extent). `ball_radius_mm=None` keeps
 the ball's centre on the lines: a band of about R x sin(slope) along a sloped
 face's lower edge is then never touched, and nothing reports it.
 
