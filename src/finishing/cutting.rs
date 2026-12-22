@@ -11,6 +11,7 @@
 //! was, and a step may be worked out before its turn (`ahead`): it is the same
 //! step.
 use super::*;
+use crate::surface::{Bearing, Contact};
 use std::cell::RefCell;
 
 /// Which facets a query of the flat-area index has seen, and its stamp.
@@ -103,6 +104,8 @@ pub(super) struct CutState {
     prepared: Option<(Segment, Option<f64>)>,
     /// The second leg of a vertical transition.
     transition: Option<(Vec3, MoveKind)>,
+    /// The facet a ball last rested on (`Search::near`).
+    near: Option<usize>,
 }
 impl CutState {
     /// The tool at `position`, about to cut from the pass's vertex `cursor`.
@@ -113,8 +116,20 @@ impl CutState {
             stack: vec![],
             prepared: None,
             transition: None,
+            near: None,
         }
     }
+}
+/// The surface queries made on the way to a result: what they looked at, and
+/// the facet the ball last rested on, where the next query a little way on
+/// starts looking (`PreparedSurface::contact_near`). The facet only says where
+/// to look, so no result depends on it; what is looked at does, so it is part
+/// of the state, and `work` comes out the same however the steps are shared
+/// out.
+#[derive(Clone, Copy, Default)]
+struct Search {
+    work: SurfaceWork,
+    near: Option<usize>,
 }
 /// One cutting move, to the tool's tip at `end`: a line, or `curve`.
 #[derive(Clone, Debug, PartialEq)]
@@ -167,6 +182,18 @@ pub(super) struct Step {
     pub(super) after: CutState,
     pub(super) tally: Tally,
 }
+/// A chord against the offset surface (`Cutter::measure`).
+struct Measured {
+    /// The reference height at the chord's middle.
+    mid_z: f64,
+    /// The chord's excess over the offset surface: certified for a ball,
+    /// sampled for a flat.
+    excess: Option<f64>,
+    /// What the ball rests on there.
+    bearing: Option<Bearing>,
+}
+/// Points a pass is lifted at before `Search::near` is forgotten.
+pub(super) const LIFT_RUN: usize = 32;
 /// An arc or helix in place of the segments up to vertex `cursor`.
 struct Fitted {
     end: Vec3,
@@ -224,20 +251,71 @@ impl Cutter<'_> {
         work: &mut SurfaceWork,
         cancel: &impl CancelSignal,
     ) -> Result<f64, String> {
+        let mut search = Search::default();
+        let z = self.height(xy, &mut search, cancel);
+        *work += search.work;
+        z
+    }
+    fn height(
+        &self,
+        xy: [f64; 2],
+        search: &mut Search,
+        cancel: &impl CancelSignal,
+    ) -> Result<f64, String> {
         match self.flat {
             Some(f) => Ok(f.tip(xy, self.scratch)),
-            None => Ok(self
-                .surface
-                .contact(xy, self.inflated, work, cancel)?
-                .center_z
-                + self.shift),
+            None => Ok(self.rest(xy, self.inflated, search, cancel)?.center_z + self.shift),
         }
+    }
+    /// A ball of `radius` at rest at `xy`.
+    fn rest(
+        &self,
+        xy: [f64; 2],
+        radius: f64,
+        search: &mut Search,
+        cancel: &impl CancelSignal,
+    ) -> Result<Contact, String> {
+        let contact =
+            self.surface
+                .contact_near(xy, radius, search.near, &mut search.work, cancel)?;
+        search.near = contact.facet().or(search.near);
+        Ok(contact)
+    }
+    /// The pass's points lifted onto the offset part. The facet to look near
+    /// is forgotten every `LIFT_RUN` points, so that what is looked at does
+    /// not depend on how the points are shared out.
+    pub(super) fn lift(
+        &self,
+        points: &[[f64; 2]],
+        work: &mut SurfaceWork,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<Vec3>, String> {
+        let mut lifted = Vec::with_capacity(points.len());
+        for run in points.chunks(LIFT_RUN) {
+            let mut search = Search::default();
+            for p in run {
+                lifted.push([p[0], p[1], self.height(*p, &mut search, cancel)?]);
+            }
+            *work += search.work;
+        }
+        Ok(lifted)
     }
     /// Proven: the move between reference points `a` and `b` does not gouge.
     pub(super) fn clear(
         &self,
         a: Vec3,
         b: Vec3,
+        work: &mut SurfaceWork,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        self.clear_over(a, b, None, work, cancel)
+    }
+    /// `clear`, told what the ball rests on under the move.
+    fn clear_over(
+        &self,
+        a: Vec3,
+        b: Vec3,
+        bearing: Option<Bearing>,
         work: &mut SurfaceWork,
         cancel: &impl CancelSignal,
     ) -> Result<bool, String> {
@@ -250,42 +328,45 @@ impl Cutter<'_> {
             }
             // Proven on the path before its shift to the axial stock (#618),
             // exactly as without one: the moved path is that one translated.
-            None => self.surface.segment_clear(
+            None => self.surface.segment_clear_over(
                 [a[0], a[1], a[2] - self.shift],
                 [b[0], b[1], b[2] - self.shift],
                 self.protected,
+                bearing,
                 work,
                 cancel,
             ),
         }
     }
-    /// The reference height at the chord's middle, and the chord's excess
-    /// over the offset surface (certified for a ball, sampled for a flat).
-    fn mid_excess(
+    /// The chord between reference points `a` and `b` against the offset
+    /// surface at its middle.
+    fn measure(
         &self,
         a: Vec3,
         b: Vec3,
-        work: &mut SurfaceWork,
+        search: &mut Search,
         cancel: &impl CancelSignal,
-    ) -> Result<(f64, Option<f64>), String> {
+    ) -> Result<Measured, String> {
         let xy = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
         if let Some(f) = self.flat {
-            return Ok((
-                f.tip(xy, self.scratch),
-                Some(f.sampled_excess(a, b, self.scratch)),
-            ));
+            return Ok(Measured {
+                mid_z: f.tip(xy, self.scratch),
+                excess: Some(f.sampled_excess(a, b, self.scratch)),
+                bearing: None,
+            });
         }
-        let contact = self.surface.contact(xy, self.inflated, work, cancel)?;
-        Ok((
-            contact.center_z + self.shift,
-            self.path_excess(a, b, contact, work, cancel)?,
-        ))
+        let contact = self.rest(xy, self.inflated, search, cancel)?;
+        Ok(Measured {
+            mid_z: contact.center_z + self.shift,
+            excess: self.path_excess(a, b, contact, &mut search.work, cancel)?,
+            bearing: contact.bearing(xy),
+        })
     }
     fn path_excess(
         &self,
         a: Vec3,
         b: Vec3,
-        contact: crate::surface::Contact,
+        contact: Contact,
         work: &mut SurfaceWork,
         cancel: &impl CancelSignal,
     ) -> Result<Option<f64>, String> {
@@ -320,21 +401,30 @@ impl Cutter<'_> {
         state: &CutState,
         cancel: &impl CancelSignal,
     ) -> Result<Step, String> {
-        let mut tally = Tally::default();
-        let Some(arc) = self.fitted_cut(state, &mut tally.work, cancel)? else {
-            return self.next_cut(state, tally, cancel);
+        let mut search = Search {
+            work: SurfaceWork::default(),
+            near: state.near,
         };
-        tally.excess_mm = Some(arc.excess);
-        tally.fitted_arcs = 1;
-        tally.fitted_helices = usize::from(arc.helix);
+        let Some(arc) = self.fitted_cut(state, &mut search, cancel)? else {
+            return self.next_cut(state, search, cancel);
+        };
         Ok(Step {
             moved: Some(Moved {
                 end: arc.end,
                 kind: MoveKind::Cut,
                 curve: Some(arc.curve),
             }),
-            after: CutState::at(arc.end, arc.cursor),
-            tally,
+            after: CutState {
+                near: search.near,
+                ..CutState::at(arc.end, arc.cursor)
+            },
+            tally: Tally {
+                work: search.work,
+                excess_mm: Some(arc.excess),
+                fitted_arcs: 1,
+                fitted_helices: usize::from(arc.helix),
+                ..Tally::default()
+            },
         })
     }
     /// Try a bounded run of whole lifted segments. The tube enclosing the
@@ -344,7 +434,7 @@ impl Cutter<'_> {
     fn fitted_cut(
         &self,
         state: &CutState,
-        work: &mut SurfaceWork,
+        search: &mut Search,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Fitted>, String> {
         if !self.op.fit_arcs
@@ -393,7 +483,7 @@ impl Cutter<'_> {
             return Ok(None);
         }
         if self.op.pattern.is_raster() {
-            return self.fitted_row_arc(state, first, budget, level, work, cancel);
+            return self.fitted_row_arc(state, first, budget, level, search, cancel);
         }
         // With `fit_helices` a run need not be level (#40): a turn that
         // climbs evenly is a helix, fitted below with its height linear in
@@ -457,7 +547,7 @@ impl Cutter<'_> {
             if band > budget {
                 continue;
             }
-            let Some(maximum) = self.run_excess(vertices, band, level, work, cancel)? else {
+            let Some(maximum) = self.run_excess(vertices, band, level, search, cancel)? else {
                 continue;
             };
             let end = [
@@ -515,17 +605,11 @@ impl Cutter<'_> {
         vertices: &[Vec3],
         band: f64,
         level: f64,
-        work: &mut SurfaceWork,
+        search: &mut Search,
         cancel: &impl CancelSignal,
     ) -> Result<Option<f64>, String> {
         let mut maximum: f64 = 0.;
         for w in vertices.windows(2) {
-            if !self
-                .surface
-                .segment_clear(w[0], w[1], self.protected + band, work, cancel)?
-            {
-                return Ok(None);
-            }
             // On the machining base (beside the part, where the ball
             // rests on the floor plane and on no face) there is no face
             // to bound the chord against, and none is needed: the ball
@@ -534,6 +618,22 @@ impl Cutter<'_> {
             // this no arc was fitted beside a part: half the chords of
             // a spiral round a 60 x 50 mm block stayed lines, #40.)
             let on_base = w[0][2].max(w[1][2]) <= self.op.floor_z_mm + self.inflated + level;
+            let middle = [(w[0][0] + w[1][0]) / 2., (w[0][1] + w[1][1]) / 2.];
+            let under = if on_base {
+                None
+            } else {
+                Some(self.rest(middle, self.inflated - band, search, cancel)?)
+            };
+            if !self.surface.segment_clear_over(
+                w[0],
+                w[1],
+                self.protected + band,
+                under.and_then(|contact| contact.bearing(middle)),
+                &mut search.work,
+                cancel,
+            )? {
+                return Ok(None);
+            }
             let excess = if on_base {
                 Some(band)
             } else if (w[0][2] - w[1][2]).abs() <= level {
@@ -542,7 +642,7 @@ impl Cutter<'_> {
                     w[1],
                     self.inflated - band,
                     self.op.path_error_mm,
-                    work,
+                    &mut search.work,
                     cancel,
                 )?
             } else {
@@ -554,13 +654,15 @@ impl Cutter<'_> {
                 // each half bounded against its own, as a line is
                 // split: the chord is the same, only the proof is in
                 // pieces.
+                let mut whole = under;
                 let mut pieces = vec![(w[0], w[1], 0u8)];
                 let mut worst = Some(0f64);
                 while let Some((a, b, depth)) = pieces.pop() {
                     let middle = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
-                    let contact =
-                        self.surface
-                            .contact(middle, self.inflated - band, work, cancel)?;
+                    let contact = match whole.take() {
+                        Some(contact) => contact,
+                        None => self.rest(middle, self.inflated - band, search, cancel)?,
+                    };
                     let bound = self
                         .surface
                         .excess_bound(a, b, contact, self.inflated - band)
@@ -600,7 +702,7 @@ impl Cutter<'_> {
         first: usize,
         budget: f64,
         level: f64,
-        work: &mut SurfaceWork,
+        search: &mut Search,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Fitted>, String> {
         let plane = if self.axis == 0 { Plane::Xz } else { Plane::Yz };
@@ -628,7 +730,7 @@ impl Cutter<'_> {
             let Some((center, sweep, band)) = arc_band(&flat, budget) else {
                 continue;
             };
-            let Some(maximum) = self.run_excess(&run, band, level, work, cancel)? else {
+            let Some(maximum) = self.run_excess(&run, band, level, search, cancel)? else {
                 continue;
             };
             let last = run[count - 1];
@@ -700,6 +802,8 @@ impl Cutter<'_> {
                 .ceil()
                 .max(1.) as usize;
             let mut from = a;
+            // As `lift`: forgotten at every point of the pass.
+            let mut search = Search::default();
             for k in 1..=n {
                 if cancel.is_cancelled() {
                     return Err("parallel planning cancelled".into());
@@ -709,12 +813,12 @@ impl Cutter<'_> {
                 } else {
                     let t = k as f64 / n as f64;
                     let xy = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
-                    [xy[0], xy[1], self.contact_z(xy, work, cancel)?]
+                    [xy[0], xy[1], self.height(xy, &mut search, cancel)?]
                 };
                 let mut stack = vec![(from, to)];
                 while let Some((p, q)) = stack.pop() {
                     let xy = [(p[0] + q[0]) / 2., (p[1] + q[1]) / 2.];
-                    let z = self.contact_z(xy, work, cancel)?;
+                    let z = self.height(xy, &mut search, cancel)?;
                     let length = (q[0] - p[0]).hypot(q[1] - p[1]);
                     if (z - (p[2] + q[2]) / 2.).abs() > limit && length > shortest {
                         let m = [xy[0], xy[1], z];
@@ -730,6 +834,7 @@ impl Cutter<'_> {
                 }
                 from = to;
             }
+            *work += search.work;
         }
         Ok(dense)
     }
@@ -737,14 +842,14 @@ impl Cutter<'_> {
     fn next_cut(
         &self,
         state: &CutState,
-        mut tally: Tally,
+        mut search: Search,
         cancel: &impl CancelSignal,
     ) -> Result<Step, String> {
         if cancel.is_cancelled() {
             return Err("parallel planning cancelled".into());
         }
         // The line to `end`, with the cutting left at `cursor` and `stack`.
-        let line = |end: Vec3, kind, cursor, stack, prepared, transition, tally| Step {
+        let line = |end: Vec3, kind, (cursor, stack, prepared), transition, near, tally| Step {
             moved: Some(Moved {
                 end,
                 kind,
@@ -760,13 +865,19 @@ impl Cutter<'_> {
                 stack,
                 prepared,
                 transition,
+                near,
             },
             tally,
         };
         let mut stack = state.stack.clone();
         let mut cursor = state.cursor;
         if let Some((end, kind)) = state.transition {
-            return Ok(line(end, kind, cursor, stack, state.prepared, None, tally));
+            let left = (cursor, stack, state.prepared);
+            let tally = Tally {
+                work: search.work,
+                ..Tally::default()
+            };
+            return Ok(line(end, kind, left, None, search.near, tally));
         }
         let mut splits = 0;
         let reused = state.prepared.is_some();
@@ -776,7 +887,7 @@ impl Cutter<'_> {
             self.next_segment(
                 &mut stack,
                 &mut cursor,
-                &mut tally.work,
+                &mut search,
                 &mut splits,
                 cancel,
             )?
@@ -785,7 +896,10 @@ impl Cutter<'_> {
             return Ok(Step {
                 moved: None,
                 after: state.clone(),
-                tally,
+                tally: Tally {
+                    work: search.work,
+                    ..Tally::default()
+                },
             });
         };
         let Some(mut error) = error else {
@@ -800,24 +914,21 @@ impl Cutter<'_> {
             let ascending = end[2] > first.a[2];
             corner[2] -= self.tip_offset;
             end[2] -= self.tip_offset;
-            tally.reused_segments = usize::from(reused);
-            tally.adaptive_splits = splits;
-            tally.vertical_transitions = 1;
-            tally.max_transition_height_mm = (first.b[2] - first.a[2]).abs();
             let (leave, arrive) = if ascending {
                 (MoveKind::Retract, MoveKind::Lead)
             } else {
                 (MoveKind::Lead, MoveKind::Plunge)
             };
-            return Ok(line(
-                corner,
-                leave,
-                cursor,
-                stack,
-                None,
-                Some((end, arrive)),
-                tally,
-            ));
+            let tally = Tally {
+                work: search.work,
+                reused_segments: usize::from(reused),
+                adaptive_splits: splits,
+                vertical_transitions: 1,
+                max_transition_height_mm: (first.b[2] - first.a[2]).abs(),
+                ..Tally::default()
+            };
+            let (left, second) = ((cursor, stack, None), Some((end, arrive)));
+            return Ok(line(corner, leave, left, second, search.near, tally));
         };
         let mut end = first.b;
         let mut compacted = 0;
@@ -837,7 +948,7 @@ impl Cutter<'_> {
             let Some((next, next_error)) = self.next_segment(
                 &mut candidate,
                 &mut candidate_cursor,
-                &mut tally.work,
+                &mut search,
                 &mut splits,
                 cancel,
             )?
@@ -872,11 +983,17 @@ impl Cutter<'_> {
             {
                 break;
             }
-            let (_, bound) = self.mid_excess(first.a, next.b, &mut tally.work, cancel)?;
-            let Some(bound) = bound.filter(|b| *b <= self.op.path_error_mm) else {
+            let merged = self.measure(first.a, next.b, &mut search, cancel)?;
+            let Some(bound) = merged.excess.filter(|b| *b <= self.op.path_error_mm) else {
                 break;
             };
-            if !self.clear(first.a, next.b, &mut tally.work, cancel)? {
+            if !self.clear_over(
+                first.a,
+                next.b,
+                merged.bearing,
+                &mut search.work,
+                cancel,
+            )? {
                 break;
             }
             prepared = None;
@@ -887,26 +1004,23 @@ impl Cutter<'_> {
         if cancel.is_cancelled() {
             return Err("parallel planning cancelled".into());
         }
-        tally.reused_segments = usize::from(reused);
-        tally.adaptive_splits = splits;
-        tally.compacted_vertices = compacted;
-        tally.excess_mm = Some(error);
         end[2] -= self.tip_offset;
-        Ok(line(
-            end,
-            MoveKind::Cut,
-            cursor,
-            stack,
-            prepared,
-            None,
-            tally,
-        ))
+        let tally = Tally {
+            work: search.work,
+            reused_segments: usize::from(reused),
+            adaptive_splits: splits,
+            compacted_vertices: compacted,
+            excess_mm: Some(error),
+            ..Tally::default()
+        };
+        let left = (cursor, stack, prepared);
+        Ok(line(end, MoveKind::Cut, left, None, search.near, tally))
     }
     fn next_segment(
         &self,
         stack: &mut Vec<Segment>,
         cursor: &mut usize,
-        work: &mut SurfaceWork,
+        search: &mut Search,
         splits: &mut usize,
         cancel: &impl CancelSignal,
     ) -> Result<Option<(Segment, Option<f64>)>, String> {
@@ -924,9 +1038,13 @@ impl Cutter<'_> {
                 None => return Ok(None),
             };
             let xy = [(s.a[0] + s.b[0]) / 2., (s.a[1] + s.b[1]) / 2.];
-            let (mid_z, excess) = self.mid_excess(s.a, s.b, work, cancel)?;
+            let Measured {
+                mid_z,
+                excess,
+                bearing,
+            } = self.measure(s.a, s.b, search, cancel)?;
             if let Some(error) = excess.filter(|e| *e <= self.op.path_error_mm)
-                && self.clear(s.a, s.b, work, cancel)?
+                && self.clear_over(s.a, s.b, bearing, &mut search.work, cancel)?
             {
                 return Ok(Some((s, Some(error))));
             }
@@ -935,12 +1053,12 @@ impl Cutter<'_> {
             {
                 let corner = Self::transition_corner(s);
                 if (s.b[2] - s.a[2]).abs() > self.op.path_error_mm
-                    && self.clear(s.a, corner, work, cancel)?
-                    && self.clear(corner, s.b, work, cancel)?
+                    && self.clear(s.a, corner, &mut search.work, cancel)?
+                    && self.clear(corner, s.b, &mut search.work, cancel)?
                 {
                     return Ok(Some((s, None)));
                 }
-                let clear = self.clear(s.a, s.b, work, cancel)?;
+                let clear = self.clear_over(s.a, s.b, bearing, &mut search.work, cancel)?;
                 // The support under the chord's middle need not reach its
                 // ends: where the cutter rests on an edge at its widest
                 // point, the cap about that edge stops within the chord.
@@ -950,9 +1068,10 @@ impl Cutter<'_> {
                     let mut best: Option<f64> = None;
                     for end in [s.a, s.b] {
                         let contact =
-                            self.surface
-                                .contact([end[0], end[1]], self.inflated, work, cancel)?;
-                        if let Some(e) = self.path_excess(s.a, s.b, contact, work, cancel)? {
+                            self.rest([end[0], end[1]], self.inflated, search, cancel)?;
+                        let excess =
+                            self.path_excess(s.a, s.b, contact, &mut search.work, cancel)?;
+                        if let Some(e) = excess {
                             best = Some(best.map_or(e, |b| b.min(e)));
                         }
                     }

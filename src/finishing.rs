@@ -1928,6 +1928,9 @@ impl ParallelPlan {
         } else {
             None
         };
+        if flat.is_none() {
+            surface.prepare_bearings(cancel)?;
+        }
         let flat_scratch = flat
             .as_ref()
             .map_or_else(Scratch::default, FlatContact::scratch);
@@ -2907,12 +2910,9 @@ impl ParallelPlan {
     /// downward, so those vertical moves need no further clearance proof.
     fn setup_pass(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
         let mut work = self.report.work;
-        let pass = &self.passes[self.row];
-        let mut vertices = Vec::with_capacity(pass.len());
-        for p in pass {
-            let z = self.contact_z(*p, &mut work, cancel)?;
-            vertices.push([p[0], p[1], z]);
-        }
+        let vertices = self
+            .cutter()
+            .lift(&self.passes[self.row], &mut work, cancel)?;
         let (a, b) = (vertices[0], *vertices.last().unwrap());
         self.air_start = a;
         self.air_end = b;
