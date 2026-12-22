@@ -32,6 +32,9 @@ use std::collections::VecDeque;
 const PART: f64 = 256.;
 /// The most a pass may weigh to be one part, lifted and cut by one worker.
 const WHOLE: f64 = 4. * PART;
+/// A part's greatest weight, but for a last pair of vertices: past this it
+/// ends where the pass runs on.
+const LONGEST: f64 = 8. * PART;
 /// The most threads: past this the stock's sweep, which is one thread's, is
 /// all that is left of the time.
 const MOST_WORKERS: usize = 16;
@@ -372,11 +375,11 @@ pub(super) struct Ahead {
     passes: VecDeque<(usize, Lifted, Vec<Noted>)>,
     /// Steps of the current pass, in order.
     steps: VecDeque<Noted>,
-    /// The vertex up to which the current pass has been shared out.
+    /// The first cursor past what has been shared out of the current pass.
     until: usize,
-    /// Parts in the next window: as many as there are workers at first, so
-    /// that the first move comes soon, then more, so that threads are started
-    /// less often.
+    /// Parts of the least weight in the next window: as many as there are
+    /// workers at first, so that the first move comes soon, then more, so that
+    /// threads are started less often.
     parts: usize,
     /// Steps taken from those noted, and steps made by the plan itself while
     /// there were noted ones to take.
@@ -520,23 +523,34 @@ impl Ahead {
             return Ok(());
         }
         let mut starts = vec![state.cursor];
-        let (mut total, mut end) = (0., state.cursor);
-        while end + 1 < vertices.len() && starts.len() <= self.parts {
+        let (mut total, mut part, mut end) = (0., 0., state.cursor);
+        while end + 1 < vertices.len() {
             let (a, b) = (vertices[end], vertices[end + 1]);
-            total += weight([a[0], a[1]], [b[0], b[1]], cutter.radius);
+            let more = weight([a[0], a[1]], [b[0], b[1]], cutter.radius);
+            (total, part) = (total + more, part + more);
             end += 1;
-            if total >= PART {
-                starts.push(end);
-                total = 0.;
+            // A part ends at a corner where one is not too far: chords are
+            // never merged across it, so the expectation there comes right.
+            let corner = vertices
+                .get(end + 1)
+                .is_none_or(|c| xy_off_chord(b, a, *c) > cutter.off_chord());
+            if part < PART || !(corner || part >= LONGEST) {
+                continue;
+            }
+            starts.push(end);
+            part = 0.;
+            if starts.len() > self.workers && total >= PART * self.parts as f64 {
+                break;
             }
         }
-        // The last start is where the window ends, unless the pass does.
-        if end + 1 == vertices.len() && starts.last() != Some(&end) {
+        // The last start is where the window ends: the pass's end where it
+        // was reached.
+        if starts.last() != Some(&end) {
             starts.push(end);
         }
         if starts.len() <= 2 {
             // One part: no better than making its steps in turn.
-            self.until = vertices.len();
+            self.until = end + 1;
             return Ok(());
         }
         #[cfg(feature = "profile-planning")]
@@ -547,7 +561,7 @@ impl Ahead {
             rules.stretch(vertices, from, starts[i], starts[i + 1], &Stop(stop))
         })?;
         self.steps = parts.into_iter().flatten().collect();
-        self.until = end;
+        self.until = end + 1;
         self.grow();
         Ok(())
     }

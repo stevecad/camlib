@@ -15,10 +15,12 @@ mod geodesic;
 mod patterns;
 mod pencil;
 mod scallop;
+mod sieve;
 use ahead::{Ahead, Course, Lifted};
 use cutting::{CutState, Cutter, FlatContact, Rules, Scratch, already_there};
 pub(crate) use geodesic::contact_paths;
 pub use patterns::{FinishPattern, GeodesicSeed};
+use sieve::{LIMITS, SLOPE, Sieve};
 /// One XY polyline of a scan pattern.
 type Pass = Vec<[f64; 2]>;
 
@@ -1042,6 +1044,41 @@ impl Skipped {
     }
 }
 
+/// The points of a pass that `filter_runs_by` judges, at most `spacing` apart
+/// with every vertex among them, each with the way to the next.
+fn each_sample(
+    pass: &[[f64; 2]],
+    spacing: f64,
+    mut visit: impl FnMut([f64; 2], f64) -> Result<(), String>,
+) -> Result<(), String> {
+    for w in pass.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let n = (length / spacing).ceil().max(1.) as usize;
+        for k in 0..n {
+            let t = k as f64 / n as f64;
+            visit(
+                [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])],
+                length / n as f64,
+            )?;
+        }
+    }
+    pass.last().map_or(Ok(()), |&last| visit(last, 0.))
+}
+/// Whether the samples of `passes` fit the memory there is.
+fn sampling_memory(passes: &[Pass], spacing: f64) -> Result<(), String> {
+    let mut samples = 0f64;
+    for pass in passes {
+        for w in pass.windows(2) {
+            samples += ((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) / spacing).ceil() + 1.;
+        }
+    }
+    if !samples.is_finite() || samples > u32::MAX as f64 {
+        return Err("pass limits need too many samples".into());
+    }
+    crate::resources::check_memory(samples as u128 * 16, "limited passes")
+}
+
 /// The runs kept, and per reason what was left out (`filter_runs_by`).
 type FilteredRuns<const N: usize> = (Vec<Vec<[f64; 2]>>, [Skipped; N]);
 
@@ -1054,16 +1091,7 @@ pub(crate) fn filter_runs_by<const N: usize>(
     spacing: f64,
     mut skip: impl FnMut([f64; 2]) -> Result<Option<usize>, String>,
 ) -> Result<FilteredRuns<N>, String> {
-    let mut samples = 0f64;
-    for pass in &passes {
-        for w in pass.windows(2) {
-            samples += ((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) / spacing).ceil() + 1.;
-        }
-    }
-    if !samples.is_finite() || samples > u32::MAX as f64 {
-        return Err("pass limits need too many samples".into());
-    }
-    crate::resources::check_memory(samples as u128 * 16, "limited passes")?;
+    sampling_memory(&passes, spacing)?;
     let mut out = vec![];
     let mut skipped = [Skipped::default(); N];
     for pass in passes {
@@ -1094,22 +1122,7 @@ pub(crate) fn filter_runs_by<const N: usize>(
                 before = reason;
                 Ok(())
             };
-        for w in pass.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            let length = (b[0] - a[0]).hypot(b[1] - a[1]);
-            let n = (length / spacing).ceil().max(1.) as usize;
-            for k in 0..n {
-                let t = k as f64 / n as f64;
-                visit(
-                    [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])],
-                    length / n as f64,
-                    &mut out,
-                )?;
-            }
-        }
-        if let Some(&last) = pass.last() {
-            visit(last, 0., &mut out)?;
-        }
+        each_sample(&pass, spacing, |p, step| visit(p, step, &mut out))?;
         if run.len() >= 2 {
             out.push(run);
         }
@@ -1934,6 +1947,7 @@ impl ParallelPlan {
         if flat.is_none() {
             surface.prepare_bearings(cancel)?;
         }
+        let ahead = Ahead::default();
         let flat_scratch = flat
             .as_ref()
             .map_or_else(Scratch::default, FlatContact::scratch);
@@ -2245,72 +2259,19 @@ impl ParallelPlan {
             } else {
                 radius / 4.
             };
-            let guard_angle = 1e-9;
-            // The limits' margin at a sample: avoid areas for the whole
-            // cutter; the containment for the cutter, the tool centre or the
-            // contact point (`contain_by`).
-            let contain_by = op.contain_by.unwrap_or_default();
-            let contained = |l: &crate::limits::PreparedLimits,
-                             p: [f64; 2],
-                             contact: [f64; 2],
-                             tip: f64|
-             -> Result<f64, String> {
-                match contain_by {
-                    ContainBy::Cutter => l.margin(p, tip, true),
-                    ContainBy::Center => {
-                        Ok(l.avoid_margin(p, tip)?.min(l.contain_point_margin(p)?))
-                    }
-                    ContainBy::Contact => Ok(l
-                        .avoid_margin(p, tip)?
-                        .min(l.contain_point_margin(contact)?)),
-                }
+            let sieve = Sieve {
+                surface: &surface,
+                flat: flat.as_ref(),
+                rest: rest.as_ref().zip(op.rest_threshold_mm),
+                slopes: limits,
+                limits: region_limits.as_ref(),
+                contain_by: op.contain_by.unwrap_or_default(),
+                radius,
+                corner: corner.unwrap_or(radius),
+                inflated,
+                spacing,
             };
-            // Why a sample is left out (`skipped`): the stock there is
-            // within the rest threshold, the contact is outside the slope
-            // limits, or the cutter is outside the machining limits.
-            const REST: usize = 0;
-            const SLOPE: usize = 1;
-            const LIMITS: usize = 2;
-            // (`slope`: false for the passes along the slope limit itself.)
-            let mut check = |p: [f64; 2], slope: bool| -> Result<Option<usize>, String> {
-                if let Some(f) = &flat {
-                    let tip = f.tip(p, &flat_scratch);
-                    if let (Some(map), Some(threshold)) = (&rest, op.rest_threshold_mm)
-                        && !map.engaged(p, tip, radius, corner.unwrap(), threshold)
-                    {
-                        return Ok(Some(REST));
-                    }
-                    return region_limits.as_ref().map_or(Ok(None), |l| {
-                        contained(l, p, p, tip - spacing)
-                            .map(|m| (m < spacing / 2.).then_some(LIMITS))
-                    });
-                }
-                let here = surface.contact(p, inflated, &mut slope_work, cancel)?;
-                if let (Some(map), Some(threshold)) = (&rest, op.rest_threshold_mm)
-                    && !map.engaged(p, here.center_z - radius, radius, radius, threshold)
-                {
-                    return Ok(Some(REST));
-                }
-                if let (Some((lo, hi)), true) = (limits, slope) {
-                    let angle = here.contact_angle(inflated);
-                    if angle < lo - guard_angle || angle > hi + guard_angle {
-                        return Ok(Some(SLOPE));
-                    }
-                }
-                // The cutter disk here, and to the next sample (half a
-                // spacing either way), is inside the limits; its tip may dip
-                // up to a spacing lower between samples.
-                if let Some(l) = &region_limits
-                    && contained(l, p, here.contact_xy(p), here.center_z - radius - spacing)?
-                        < spacing / 2.
-                {
-                    return Ok(Some(LIMITS));
-                }
-                Ok(None)
-            };
-            let found;
-            (passes, found) = filter_runs_by::<3>(passes, spacing, |p| check(p, true))?;
-            skipped = found;
+            (passes, skipped) = sieve.sift(passes, true, ahead.workers, &mut slope_work, cancel)?;
             if let Some(within) = link_within {
                 // A link may cross what the rest threshold left out (the
                 // stock there is already down), not what the slope limits
@@ -2320,7 +2281,13 @@ impl ParallelPlan {
                     within,
                     link_reorder,
                     spacing,
-                    |p| Ok(!matches!(check(p, true)?, Some(SLOPE) | Some(LIMITS))),
+                    |p| {
+                        let mut near = None;
+                        let work = &mut slope_work;
+                        let why =
+                            sieve.reason(p, true, &mut near, &flat_scratch, work, cancel)?;
+                        Ok(!matches!(why, Some(SLOPE | LIMITS)))
+                    },
                     cancel,
                 )?;
                 passes = joined;
@@ -2345,7 +2312,8 @@ impl ParallelPlan {
                     &mut work,
                     cancel,
                 )?);
-                let (kept, left) = filter_runs_by::<3>(curves, spacing, |p| check(p, false))?;
+                let (kept, left) =
+                    sieve.sift(curves, false, ahead.workers, &mut slope_work, cancel)?;
                 for (total, more) in skipped.iter_mut().zip(left) {
                     total.length_mm += more.length_mm;
                     total.stretches += more.stretches;
@@ -2507,7 +2475,7 @@ impl ParallelPlan {
             air_end: initial,
             vertices: vec![],
             cut: CutState::at(initial, 0),
-            ahead: Ahead::default(),
+            ahead,
             raster_coordinates,
             passes,
             ramp: Default::default(),

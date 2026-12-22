@@ -431,8 +431,20 @@ impl Cutter<'_> {
             [s.b[0], s.b[1], s.a[2]]
         }
     }
-    fn fine_chords(&self) -> bool {
-        fine_chords(self.op)
+    /// How far from a merged chord, in XY, a vertex it leaves out may lie.
+    ///
+    /// Vertices on one straight line are merged. With `fit_arcs` the pattern
+    /// was chorded finer (`FINE_CHORD`), to leave three quarters of the path
+    /// error for an arc; where no arc is fitted those three quarters go to
+    /// merging chords instead: a chord may leave out vertices up to that far
+    /// from it (the pattern is within the rest of the chords it was given as)
+    /// (#23).
+    pub(super) fn off_chord(&self) -> f64 {
+        if fine_chords(self.op) {
+            0.75 * self.op.path_error_mm
+        } else {
+            self.op.tolerance_mm
+        }
     }
     /// The next move of the pass from `state`.
     pub(super) fn step(
@@ -1003,17 +1015,7 @@ impl Cutter<'_> {
                 break;
             }
             dropped.push(end);
-            // Vertices on one straight line are merged. With `fit_arcs` the
-            // pattern was chorded finer (`FINE_CHORD`), to leave three
-            // quarters of the path error for an arc; where no arc is fitted
-            // those three quarters go to merging chords instead: a chord
-            // may leave out vertices up to that far from it (the pattern is
-            // within the rest of the chords it was given as) (#23).
-            let off_chord = if self.fine_chords() {
-                0.75 * self.op.path_error_mm
-            } else {
-                self.op.tolerance_mm
-            };
+            let off_chord = self.off_chord();
             if dropped
                 .iter()
                 .any(|q| xy_off_chord(*q, first.a, next.b) > off_chord)
