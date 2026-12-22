@@ -2284,8 +2284,7 @@ impl ParallelPlan {
                     |p| {
                         let mut near = None;
                         let work = &mut slope_work;
-                        let why =
-                            sieve.reason(p, true, &mut near, &flat_scratch, work, cancel)?;
+                        let why = sieve.reason(p, true, &mut near, &flat_scratch, work, cancel)?;
                         Ok(!matches!(why, Some(SLOPE | LIMITS)))
                     },
                     cancel,

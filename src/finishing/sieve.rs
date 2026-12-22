@@ -317,7 +317,13 @@ mod tests {
                 assert_eq!(works[0], works[1]);
                 assert_eq!(works[0], works[2]);
                 let error = sieve
-                    .sift(passes.clone(), slope, 3, &mut SurfaceWork::default(), &|| true)
+                    .sift(
+                        passes.clone(),
+                        slope,
+                        3,
+                        &mut SurfaceWork::default(),
+                        &|| true,
+                    )
                     .unwrap_err();
                 assert!(error.contains("parallel planning cancelled"), "{error}");
             }

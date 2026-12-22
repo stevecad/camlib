@@ -213,15 +213,9 @@ fn run(w: Workload) -> serde_json::Value {
     let tool = assembly.prepare().unwrap();
     let options = SweepOptions::default();
     let started = Instant::now();
-    let mut plan = ParallelPlan::prepare_with_stock(
-        op,
-        &assembly,
-        &stock,
-        [0., 0., clearance],
-        1,
-        &never,
-    )
-    .unwrap();
+    let mut plan =
+        ParallelPlan::prepare_with_stock(op, &assembly, &stock, [0., 0., clearance], 1, &never)
+            .unwrap();
     let prepare = started.elapsed().as_secs_f64();
     let (mut planning, mut sweeping, mut first) = (0., 0., None::<f64>);
     let (mut moves, mut cells) = (0u64, 0u64);

@@ -123,9 +123,8 @@ impl CutState {
     /// from the other.
     pub(super) fn is(&self, other: &Self) -> bool {
         let point = |a: Vec3, b: Vec3| a.map(f64::to_bits) == b.map(f64::to_bits);
-        let segment = |a: &Segment, b: &Segment| {
-            a.depth == b.depth && point(a.a, b.a) && point(a.b, b.b)
-        };
+        let segment =
+            |a: &Segment, b: &Segment| a.depth == b.depth && point(a.a, b.a) && point(a.b, b.b);
         self.cursor == other.cursor
             && self.near == other.near
             && point(self.position, other.position)
@@ -933,13 +932,7 @@ impl Cutter<'_> {
         let first = if let Some(prepared) = state.prepared {
             Some(prepared)
         } else {
-            self.next_segment(
-                &mut stack,
-                &mut cursor,
-                &mut search,
-                &mut splits,
-                cancel,
-            )?
+            self.next_segment(&mut stack, &mut cursor, &mut search, &mut splits, cancel)?
         };
         let Some((first, error)) = first else {
             return Ok(Step {
@@ -1026,13 +1019,7 @@ impl Cutter<'_> {
             let Some(bound) = merged.excess.filter(|b| *b <= self.op.path_error_mm) else {
                 break;
             };
-            if !self.clear_over(
-                first.a,
-                next.b,
-                merged.bearing,
-                &mut search.work,
-                cancel,
-            )? {
+            if !self.clear_over(first.a, next.b, merged.bearing, &mut search.work, cancel)? {
                 break;
             }
             prepared = None;
@@ -1106,8 +1093,7 @@ impl Cutter<'_> {
                 if clear && self.flat.is_none() {
                     let mut best: Option<f64> = None;
                     for end in [s.a, s.b] {
-                        let contact =
-                            self.rest([end[0], end[1]], self.inflated, search, cancel)?;
+                        let contact = self.rest([end[0], end[1]], self.inflated, search, cancel)?;
                         let excess =
                             self.path_excess(s.a, s.b, contact, &mut search.work, cancel)?;
                         if let Some(e) = excess {

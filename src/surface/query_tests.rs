@@ -260,9 +260,7 @@ fn a_contact_looked_for_near_any_facet_is_the_contact_bit_for_bit() {
                 let hints = [None, Some(last), Some(r.below(s.prism_count()))];
                 for (near, looked) in hints.into_iter().zip(&mut looked) {
                     let mut work = SurfaceWork::default();
-                    let found = s
-                        .contact_near(xy, radius, near, &mut work, &never)
-                        .unwrap();
+                    let found = s.contact_near(xy, radius, near, &mut work, &never).unwrap();
                     *looked = work.contact_tests;
                     assert!(
                         same(&found, &expected),
@@ -315,7 +313,11 @@ fn a_clearance_told_of_any_bearing_is_the_clearance() {
                     [p[0], p[1], z]
                 });
                 let expected = plain_clear(&bare, ends[0], ends[1], radius);
-                if expected { clear += 1 } else { blocked += 1 }
+                if expected {
+                    clear += 1
+                } else {
+                    blocked += 1
+                }
                 let middle = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
                 let own = plain_contact(&bare, middle, grown).bearing(middle);
                 // A bearing from anywhere else is only a worse direction.
@@ -337,7 +339,10 @@ fn a_clearance_told_of_any_bearing_is_the_clearance() {
         }
     }
     // Both answers were asked for many times.
-    assert!(clear > 500 && blocked > 500, "{clear} clear, {blocked} blocked");
+    assert!(
+        clear > 500 && blocked > 500,
+        "{clear} clear, {blocked} blocked"
+    );
 }
 
 #[test]

@@ -70,9 +70,7 @@ pub(super) struct Reach<'a> {
 impl Stock {
     /// The X of the centres of a rectangle's columns.
     pub(super) fn column_centers(&self, rect: &Rect) -> Vec<f64> {
-        (rect.x0..=rect.x1)
-            .map(|i| self.column_center(i))
-            .collect()
+        (rect.x0..=rect.x1).map(|i| self.column_center(i)).collect()
     }
     /// Lower the bounds in `reach` of the cells of `r` that the cutter
     /// passes over in the piece `s`. No undercut: nothing stands above the
@@ -98,14 +96,11 @@ impl Stock {
         let low = s.a[2].min(s.b[2]);
         // Far more than the rounding of a distance or a height below.
         let slack = 1e-12
-            * (1. + radius
+            * (1.
+                + radius
                 + cell_radius
                 + length2.sqrt()
-                + s.a
-                    .iter()
-                    .chain(&s.b)
-                    .map(|v| v.abs())
-                    .fold(0., f64::max));
+                + s.a.iter().chain(&s.b).map(|v| v.abs()).fold(0., f64::max));
         let margin = cell_radius + s.error;
         let floor = low - s.error - slack;
         for j in r.y0..=r.y1 {
@@ -306,11 +301,7 @@ mod tests {
                         _ => {
                             let along = if row % 2 == 0 { 2. } else { -2. } * unit();
                             let z = at[2] + if k % 3 == 0 { 0. } else { 1.5 * (unit() - 0.5) };
-                            [
-                                at[0] + along,
-                                at[1],
-                                z.clamp(shift[2] + 0.5, shift[2] + 9.),
-                            ]
+                            [at[0] + along, at[1], z.clamp(shift[2] + 0.5, shift[2] + 9.)]
                         }
                     };
                     path.push(next);

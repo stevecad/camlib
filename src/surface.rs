@@ -1884,12 +1884,7 @@ impl PreparedSurface {
         let (radius, [a, b, _]) = (query.radius, query.points);
         work.distance_tests += 1;
         if segment_box_separates(
-            query.low,
-            query.high,
-            source.min,
-            source.max,
-            self.floor,
-            radius,
+            query.low, query.high, source.min, source.max, self.floor, radius,
         ) || query.leaves_facet_behind(ti, source)
         {
             return false;

@@ -150,9 +150,15 @@ impl Case {
     fn plan(&self, stock: &Stock, workers: usize) -> ParallelPlan {
         let never = AtomicBool::new(false);
         let initial = [0., 0., 14.];
-        let mut plan =
-            ParallelPlan::prepare(self.op.clone(), &self.tool, stock.spec(), initial, 1, &never)
-                .unwrap();
+        let mut plan = ParallelPlan::prepare(
+            self.op.clone(),
+            &self.tool,
+            stock.spec(),
+            initial,
+            1,
+            &never,
+        )
+        .unwrap();
         plan.ahead = Ahead::with(workers);
         plan
     }
@@ -238,7 +244,12 @@ fn a_plan_on_any_number_of_threads_is_the_plain_plan_bit_for_bit() {
         ("steps", &ball, 1.5, json!({})),
         ("steps", &ball, 1.5, json!({"fit_arcs": true})),
         ("rough", &ball, 1.5, json!({})),
-        ("rough", &ball, 1.5, json!({"axis": "y", "link_within_mm": 0.})),
+        (
+            "rough",
+            &ball,
+            1.5,
+            json!({"axis": "y", "link_within_mm": 0.}),
+        ),
         ("dome", &ball, 1.5, json!({"pattern": spiral})),
         (
             "dome",
