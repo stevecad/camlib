@@ -153,6 +153,13 @@ pub struct SurfaceWork {
     pub contact_tests: usize,
     pub distance_tests: usize,
 }
+impl std::ops::AddAssign for SurfaceWork {
+    fn add_assign(&mut self, more: Self) {
+        self.nodes += more.nodes;
+        self.contact_tests += more.contact_tests;
+        self.distance_tests += more.distance_tests;
+    }
+}
 impl SurfaceWork {
     /// Work counters are reported, not capped: callers bound run time by
     /// cancellation (or an explicit budget), never by a fixed constant.
