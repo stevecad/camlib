@@ -9,11 +9,13 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+mod ahead;
 mod cutting;
 mod geodesic;
 mod patterns;
 mod pencil;
 mod scallop;
+use ahead::{Ahead, Course, Lifted};
 use cutting::{CutState, Cutter, FlatContact, Rules, Scratch, already_there};
 pub(crate) use geodesic::contact_paths;
 pub use patterns::{FinishPattern, GeodesicSeed};
@@ -1361,6 +1363,7 @@ pub struct ParallelPlan {
     /// Current pass, lifted onto the surface, and how far it is cut.
     vertices: Vec<Vec3>,
     cut: CutState,
+    ahead: Ahead,
     /// Cross-track coordinates of the optional variable-spacing raster.
     raster_coordinates: Vec<f64>,
     /// XY polylines of a non-raster pattern (entered by a vertical plunge).
@@ -2504,6 +2507,7 @@ impl ParallelPlan {
             air_end: initial,
             vertices: vec![],
             cut: CutState::at(initial, 0),
+            ahead: Ahead::default(),
             raster_coordinates,
             passes,
             ramp: Default::default(),
@@ -2846,81 +2850,40 @@ impl ParallelPlan {
             vec![point(lo), point(hi)]
         }
     }
+    fn course(&self) -> Course<'_> {
+        Course {
+            rules: self.rules(),
+            passes: &self.passes,
+            coordinates: &self.raster_coordinates,
+            rows: self.report.rows,
+            pitch: self.report.row_pitch_mm,
+            low: self.low,
+            high: self.high,
+        }
+    }
+    /// The current pass lifted onto the part, or taken from those lifted
+    /// before their turn.
     fn setup_row(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
-        if !self.passes.is_empty() {
-            return self.setup_pass(cancel);
-        }
-        let mut a = [0.; 3];
-        let mut b = [0.; 3];
-        let cross = 1 - self.axis;
-        let reverse = self.op.row_reversed(self.row);
-        a[cross] = self
-            .raster_coordinates
-            .get(self.row)
-            .copied()
-            .unwrap_or_else(|| {
-                raster_coordinate(
-                    &self.spec,
-                    self.radius,
-                    cross,
-                    self.report.rows,
-                    self.report.row_pitch_mm,
-                    self.row,
-                )
-            });
-        b[cross] = a[cross];
-        let outside = (self.spec.min_mm[cross] - a[cross])
-            .max(a[cross] - self.spec.max_mm[cross])
-            .max(0.);
-        let extension = (self.radius * self.radius - outside * outside)
-            .max(0.)
-            .sqrt();
-        a[self.axis] = if reverse {
-            self.spec.max_mm[self.axis] + extension
-        } else {
-            self.spec.min_mm[self.axis] - extension
-        };
-        b[self.axis] = if reverse {
-            self.spec.min_mm[self.axis] - extension
-        } else {
-            self.spec.max_mm[self.axis] + extension
-        };
-        let mut work = self.report.work;
-        a[2] = self.contact_z([a[0], a[1]], &mut work, cancel)?;
-        b[2] = self.contact_z([b[0], b[1]], &mut work, cancel)?;
-        let mut air_start = a;
-        let mut air_end = b;
-        air_start[self.axis] = if reverse { self.high } else { self.low };
-        air_end[self.axis] = if reverse { self.low } else { self.high };
-        if !self.clear(air_start, a, &mut work, cancel)?
-            || !self.clear(b, air_end, &mut work, cancel)?
-        {
-            return Err("parallel exterior entry/exit is not continuously clear".into());
-        }
-        self.air_start = air_start;
-        self.air_end = air_end;
-        self.start = a;
-        self.end = b;
-        self.vertices = self.cutter().row_vertices(vec![a, b], &mut work, cancel)?;
-        self.report.work = work;
+        let mut ahead = std::mem::replace(&mut self.ahead, Ahead::with(1));
+        let lifted = ahead.pass(&self.course(), self.row, &self.flat_scratch, cancel);
+        self.ahead = ahead;
+        self.install(lifted?);
         Ok(())
     }
-    /// A pattern pass is entered and left vertically. Above a contact the
-    /// cutter only moves away from the protected solid, which is extruded
-    /// downward, so those vertical moves need no further clearance proof.
+    /// The current pass lifted as it now is.
     fn setup_pass(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
-        let mut work = self.report.work;
-        let vertices = self
-            .cutter()
-            .lift(&self.passes[self.row], &mut work, cancel)?;
-        let (a, b) = (vertices[0], *vertices.last().unwrap());
-        self.air_start = a;
-        self.air_end = b;
-        self.start = a;
-        self.end = b;
-        self.vertices = self.cutter().row_vertices(vertices, &mut work, cancel)?;
-        self.report.work = work;
+        self.ahead.forget_pass();
+        let lifted = self.course().lift(self.row, &self.flat_scratch, cancel)?;
+        self.install(lifted);
         Ok(())
+    }
+    fn install(&mut self, pass: Lifted) {
+        self.air_start = pass.air_start;
+        self.air_end = pass.air_end;
+        self.start = pass.vertices[0];
+        self.end = pass.vertices[pass.vertices.len() - 1];
+        self.vertices = pass.vertices;
+        self.report.work += pass.work;
     }
     /// After `plan_entry` refused the pass as it is given: the same pass
     /// taken from another end, where its entry can be planned. True when
@@ -3666,7 +3629,10 @@ impl ParallelPlan {
                     result
                 }
                 Phase::Cut => {
-                    let step = self.cutter().step(&self.cut, cancel)?;
+                    let mut ahead = std::mem::replace(&mut self.ahead, Ahead::with(1));
+                    let step = ahead.step(&self.cutter(), &self.cut, cancel);
+                    self.ahead = ahead;
+                    let step = step?;
                     let result = match step.moved {
                         Some(cut) => {
                             let kind = cut.kind;

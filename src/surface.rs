@@ -608,6 +608,9 @@ pub struct PreparedSurface {
     floor: f64,
     convex_solid: std::sync::OnceLock<bool>,
     bearings: std::sync::OnceLock<bearing::Bearings>,
+    /// Answer queries by the walks that define them (`query_tests`).
+    #[cfg(test)]
+    plain: std::sync::atomic::AtomicBool,
 }
 /// Why clipping at `floor` is refused: a facet piece no merge resolves.
 fn sub_resolution(floor: f64, tolerance: f64, at: Vec3) -> String {
@@ -861,6 +864,8 @@ impl SurfaceMesh {
             floor,
             convex_solid: std::sync::OnceLock::new(),
             bearings: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            plain: Default::default(),
         };
         result.build(0..count, work, max_work, cancel, legacy_sort)?;
         Ok(result)
@@ -1481,6 +1486,8 @@ impl PreparedSurface {
             floor: self.floor,
             convex_solid: std::sync::OnceLock::new(),
             bearings: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            plain: Default::default(),
         };
         surface.build(0..surface.triangles.len(), &mut 0, u64::MAX, cancel, true)?;
         Ok(Some(surface))
@@ -1518,6 +1525,10 @@ impl PreparedSurface {
     ) -> Result<Contact, String> {
         #[cfg(feature = "profile-planning")]
         let _profile = crate::planning_profile::span("surface.contact");
+        #[cfg(test)]
+        if self.plain.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(query_tests::plain_contact(self, xy, radius));
+        }
         let base = Contact {
             center_z: self.floor + radius,
             support: Support::Base,
@@ -1817,6 +1828,10 @@ impl PreparedSurface {
         }
         if a[2].min(b[2]) < self.floor + radius {
             return Ok(false);
+        }
+        #[cfg(test)]
+        if self.plain.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(query_tests::plain_clear(self, a, b, radius));
         }
         // Each candidate prism below checks the initial point for containment.
         // Its complete boundary checks then cover the connected segment. This

@@ -119,6 +119,35 @@ impl CutState {
             near: None,
         }
     }
+    /// The same state, to the last bit: every step from the one is the step
+    /// from the other.
+    pub(super) fn is(&self, other: &Self) -> bool {
+        let point = |a: Vec3, b: Vec3| a.map(f64::to_bits) == b.map(f64::to_bits);
+        let segment = |a: &Segment, b: &Segment| {
+            a.depth == b.depth && point(a.a, b.a) && point(a.b, b.b)
+        };
+        self.cursor == other.cursor
+            && self.near == other.near
+            && point(self.position, other.position)
+            && self.stack.len() == other.stack.len()
+            && self
+                .stack
+                .iter()
+                .zip(&other.stack)
+                .all(|(a, b)| segment(a, b))
+            && match (&self.prepared, &other.prepared) {
+                (Some((a, e)), Some((b, f))) => {
+                    segment(a, b) && e.map(f64::to_bits) == f.map(f64::to_bits)
+                }
+                (None, None) => true,
+                _ => false,
+            }
+            && match (self.transition, other.transition) {
+                (Some((a, k)), Some((b, l))) => k == l && point(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 /// The surface queries made on the way to a result: what they looked at, and
 /// the facet the ball last rested on, where the next query a little way on
@@ -229,6 +258,16 @@ pub(super) struct Rules<'a> {
     pub(super) axis: usize,
     /// Each move's depth is checked against the stock (`move_depth`).
     pub(super) deep: bool,
+}
+impl Rules<'_> {
+    /// Whether a row is given more vertices than its ends, for arcs
+    /// (`Cutter::row_vertices`).
+    pub(super) fn dense_rows(&self) -> bool {
+        fine_chords(self.op)
+            && self.op.pattern.is_raster()
+            && self.op.pass_angle_deg.is_none()
+            && self.flat.is_none()
+    }
 }
 /// The rules, the pass they are applied to and one thread's scratch.
 pub(super) struct Cutter<'a> {
@@ -788,9 +827,7 @@ impl Cutter<'_> {
         work: &mut SurfaceWork,
         cancel: &impl CancelSignal,
     ) -> Result<Vec<Vec3>, String> {
-        if !(self.fine_chords() && self.op.pattern.is_raster() && self.op.pass_angle_deg.is_none())
-            || self.flat.is_some()
-        {
+        if !self.dense_rows() {
             return Ok(source);
         }
         let budget = (self.op.path_error_mm / 2.).min((self.inflated - self.protected) / 2.);

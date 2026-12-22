@@ -5,7 +5,7 @@
 use super::*;
 
 /// The contact, with nothing left out but whole nodes.
-fn plain_contact(s: &PreparedSurface, xy: [f64; 2], radius: f64) -> Contact {
+pub(super) fn plain_contact(s: &PreparedSurface, xy: [f64; 2], radius: f64) -> Contact {
     let mut result = Contact {
         center_z: s.floor + radius,
         support: Support::Base,
@@ -61,7 +61,7 @@ fn plain_contact(s: &PreparedSurface, xy: [f64; 2], radius: f64) -> Contact {
 }
 
 /// The clearance, every facet in reach measured.
-fn plain_clear(s: &PreparedSurface, a: Vec3, b: Vec3, radius: f64) -> bool {
+pub(super) fn plain_clear(s: &PreparedSurface, a: Vec3, b: Vec3, radius: f64) -> bool {
     if a[2].min(b[2]) < s.floor + radius {
         return false;
     }
@@ -111,6 +111,14 @@ fn plain_clear(s: &PreparedSurface, a: Vec3, b: Vec3, radius: f64) -> bool {
         }
     }
     true
+}
+
+impl PreparedSurface {
+    /// From here on answer `contact` and `segment_clear` by the walks above:
+    /// what a plan made of them is, is what the plan must be.
+    pub(crate) fn answer_plainly(&self) {
+        self.plain.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 struct Random(u64);
