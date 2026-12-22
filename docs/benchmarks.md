@@ -95,3 +95,19 @@ Every line is one workload: the seconds of preparing, planning and sweeping, the
 move, and digests of the moves, the stock left and the report. The digests of two commits, and of one
 commit on any number of cores, must be equal: a faster plan is the same plan. `work` counts the index
 nodes and facets looked at; it is the same on any number of cores and falls when a query looks at less.
+
+The last command prints the spans of `camlib::planning_profile` after each workload, as calls,
+`self_ns` and `inclusive_ns`:
+
+| Span | What it times |
+|---|---|
+| `finishing.lift` | A pass lifted onto the part, or short passes lifted and cut together |
+| `finishing.step` | One move, taken from those made ahead or made in turn |
+| `finishing.window` | Waiting for a window of moves made ahead |
+| `finishing.sift` | A pass's samples judged against rest, slope and machining limits |
+| `surface.contact`, `surface.segment_clear` | The two surface queries; `calls` over the moves is how many each move takes |
+| `stock.preview`, `stock.commit` | The stock's sweep |
+
+The surface spans of the worker threads are added to the caller's, so they add up to processor time
+and may exceed the seconds on the line above. The spans' own cost is in every figure: take times from a
+build without the feature, and proportions and calls from this one.
