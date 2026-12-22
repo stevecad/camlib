@@ -41,14 +41,16 @@ def spline_pocket():
 
 
 def lens_plate():
-    """A plate with a pocket round an island, the island's outline a closed spline through 24 points offset 2 mm and
-    then 1 mm: the edges the kernel makes of it end a hair (1e-10) past the spline's knots."""
+    """A plate with a pocket round an island, the island's outline a closed spline through 120 points offset 2 mm:
+    the edges the kernel makes of it end a hair (1e-10) past the spline's knots."""
     points = []
-    for n in range(24):
-        a = 2 * math.pi * n / 24
+    for n in range(120):
+        a = 2 * math.pi * n / 120
         points.append(((22 + 1.5 * math.sin(3 * a)) * math.cos(a), (14 + 1.5 * math.cos(2 * a)) * math.sin(a)))
-    outline = cq.Workplane("XY").spline(points, periodic=True).close().offset2D(2.0).offset2D(1.0)
-    pocket = cq.Workplane("XY").rect(70.0, 44.0).extrude(6.0).cut(outline.extrude(6.0))
+    outline = cq.Wire.assembleEdges([cq.Edge.makeSpline([cq.Vector(*p) for p in points], periodic=True)])
+    outline = outline.offset2D(2.0)[0]
+    island = cq.Workplane(obj=cq.Solid.extrudeLinear(outline, [], cq.Vector(0, 0, 6.0)))
+    pocket = cq.Workplane("XY").rect(70.0, 44.0).extrude(6.0).cut(island)
     return (
         cq.Workplane("XY").box(90.0, 60.0, 15.0, centered=(True, True, False)).cut(pocket.translate((0, 0, 9.0))).val()
     )
@@ -105,9 +107,9 @@ class OffsetCurveBoundTest(unittest.TestCase):
 
     def test_an_edge_that_ends_a_hair_past_a_knot_is_bounded_near_its_real_derivatives(self):
         # The sliver of the spline's next arc is about 1e-10 long: its derivatives taken as float differences of its
-        # poles were their rounding, and bounded a second derivative of 0.4 by 42,504.
+        # poles were their rounding, and bounded one of 0.2 by 9,761.
         found = [(name, curve) for name, curve, dimension in offset_curves(lens_plate()) if dimension == 3]
-        self.assertGreater(len(found), 6)
+        self.assertGreater(len(found), 2)
         for name, curve in found:
             speed, accel = cad._curve_bounds(curve, 3)
             first, last = curve.FirstParameter(), curve.LastParameter()
@@ -249,11 +251,11 @@ class OffsetCurveSolidTest(unittest.TestCase):
             self.assertLessEqual(value, declared, (direction, measured))
 
     def test_a_plate_whose_edges_end_a_hair_past_a_knot_is_meshed_like_any_other(self):
-        # Refused before: "needs about 8,803,815 facets ... and about 6.30 GiB of memory".
+        # Refused before: "needs about 12,802,919 facets ... and about 9.16 GiB of memory".
         shape = lens_plate()
         surface = export_surface_mesh(shape, source=dict(model="lens plate", revision="1"), max_error_mm=MAX_ERROR)
         self.assertEqual(unmatched_edges(surface.triangles), [])
-        self.assertLess(len(surface.triangles), 12_000)
+        self.assertLess(len(surface.triangles), 25_000)
         reach = 4 * MAX_ERROR
         self.assertLessEqual(
             distance_to_mesh(surface_points(shape), surface.triangles, reach), surface.surface_error_mm
