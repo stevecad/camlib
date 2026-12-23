@@ -30,6 +30,7 @@
 //! (WebAssembly reports no parallelism), nothing is worked out ahead.
 use super::cutting::{CutState, Cutter, LIFT_RUN, Moved, Rules, Scratch, Step, Tally};
 use super::*;
+use crate::stock::Signal;
 use std::collections::VecDeque;
 
 /// A part's least weight (`weight`), one to a few milliseconds of work:
@@ -52,15 +53,6 @@ const DENSE_PART: usize = 8;
 /// Moves planned ahead of a pass between two looks at the memory there is: a
 /// look reads the system's own account of it.
 const MEMORY_CHECK: usize = 1024;
-
-/// The signal a worker is given. One type of its own: the planner is compiled
-/// for it once, not once more for every caller's signal (#194).
-struct Stop<'a>(&'a dyn CancelSignal);
-impl CancelSignal for Stop<'_> {
-    fn is_cancelled(&self) -> bool {
-        self.0.is_cancelled()
-    }
-}
 
 /// About how many chords the pass from `a` to `b` is cut in: one, and one more
 /// each eighth of the cutter's radius. Only the sharing out rests on it.
@@ -213,7 +205,7 @@ impl Course<'_> {
     ) -> Result<Lifted, String> {
         let parts: Vec<_> = pass.chunks(LIFT_PART).collect();
         let lifted = spread(parts.len(), workers, cancel, |i, stop| {
-            self.lift_points(parts[i], &Stop(stop))
+            self.lift_points(parts[i], &Signal(stop))
         })?;
         let mut work = SurfaceWork::default();
         let mut vertices = Vec::with_capacity(pass.len());
@@ -227,7 +219,7 @@ impl Course<'_> {
             let dense = spread(stretches, workers, cancel, |i, stop| {
                 let first = i * DENSE_PART;
                 let last = (first + DENSE_PART).min(vertices.len() - 1);
-                self.dense_points(vertices[first..=last].to_vec(), &Stop(stop))
+                self.dense_points(vertices[first..=last].to_vec(), &Signal(stop))
             })?;
             vertices.truncate(1);
             for (points, more) in dense {
@@ -247,7 +239,7 @@ impl Course<'_> {
     fn lift_points(
         &self,
         points: &[[f64; 2]],
-        stop: &Stop<'_>,
+        stop: &Signal<'_>,
     ) -> Result<(Vec<Vec3>, SurfaceWork), String> {
         let mut work = SurfaceWork::default();
         let scratch = self.rules.scratch();
@@ -257,7 +249,7 @@ impl Course<'_> {
     fn dense_points(
         &self,
         points: Vec<Vec3>,
-        stop: &Stop<'_>,
+        stop: &Signal<'_>,
     ) -> Result<(Vec<Vec3>, SurfaceWork), String> {
         let mut work = SurfaceWork::default();
         let scratch = self.rules.scratch();
@@ -273,7 +265,7 @@ impl Course<'_> {
     fn whole_pass(
         &self,
         row: usize,
-        stop: &Stop<'_>,
+        stop: &Signal<'_>,
     ) -> Result<Option<(Lifted, Vec<Noted>)>, String> {
         let scratch = self.rules.scratch();
         let lifted = match Ahead::with(1).lift(self, row, &scratch, stop) {
@@ -329,7 +321,7 @@ impl<'a> Rules<'a> {
         start: Option<&CutState>,
         first: usize,
         end: usize,
-        stop: &Stop<'_>,
+        stop: &Signal<'_>,
     ) -> Result<Vec<Noted>, String> {
         let scratch = self.scratch();
         let cutter = Cutter {
@@ -360,7 +352,7 @@ impl Cutter<'_> {
         &self,
         mut state: CutState,
         end: usize,
-        stop: &Stop<'_>,
+        stop: &Signal<'_>,
     ) -> Result<Vec<Noted>, String> {
         let mut steps = vec![];
         loop {
@@ -665,7 +657,7 @@ impl Ahead {
             }
             if rows.len() > 1 && total >= PART {
                 let passes = spread(rows.len(), self.workers, cancel, |i, stop| {
-                    course.whole_pass(rows[i], &Stop(stop))
+                    course.whole_pass(rows[i], &Signal(stop))
                 })?;
                 for (r, pass) in rows.into_iter().zip(passes) {
                     if let Some((lifted, steps)) = pass {
@@ -786,7 +778,7 @@ impl Ahead {
                 from,
                 starts[i],
                 starts[i + 1],
-                &Stop(stop),
+                &Signal(stop),
             )
         })?;
         self.steps = parts.into_iter().flatten().collect();

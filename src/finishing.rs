@@ -4277,7 +4277,7 @@ mod chord_tests {
             m.stock.height().unwrap(),
             m.initial_position_mm,
             1,
-            &|| false,
+            &crate::stock::NEVER,
         )
         .unwrap();
         // On one thread, so that the signal is asked as often every time.
@@ -4293,14 +4293,20 @@ mod chord_tests {
 
     fn lifted(plan: &ParallelPlan, pass: &[[f64; 2]], fine: bool) -> Lifted {
         plan.course()
-            .lift_pass(pass, fine, &plan.flat_scratch, &|| false)
+            .lift_pass(pass, fine, &plan.flat_scratch, &crate::stock::NEVER)
             .unwrap()
     }
     /// The moves of a pass planned in its own chords.
     fn own_moves(plan: &ParallelPlan, pass: &[[f64; 2]]) -> Option<usize> {
         let (scratch, mut work) = (&plan.flat_scratch, SurfaceWork::default());
         Ahead::with(1)
-            .plan_own(&plan.course(), pass, scratch, &mut work, &|| false)
+            .plan_own(
+                &plan.course(),
+                pass,
+                scratch,
+                &mut work,
+                &crate::stock::NEVER,
+            )
             .unwrap()
             .map(|own| own.planned.unwrap().cuts.len())
     }
@@ -4487,7 +4493,7 @@ mod chord_tests {
             .map(|p| (p.len(), p[0], p[p.len() - 1]))
             .collect();
         let (joined, links) =
-            link_passes(passes, 1., false, 0.25, |_| Ok(true), &|| false).unwrap();
+            link_passes(passes, 1., false, 0.25, |_| Ok(true), &crate::stock::NEVER).unwrap();
         assert_eq!((joined.len(), joined[0].len(), links), (2, 4, 1));
         let whole = join_finer(&joined, &pieces, finer.clone());
         // (2, 0) of the second piece is the first's end again.

@@ -417,7 +417,7 @@ mod tests {
             ..options
         };
         let error = stock
-            .preview_sweep(&tool, &motion, 1., few, &|| false)
+            .preview_sweep(&tool, &motion, 1., few, &crate::stock::NEVER)
             .unwrap_err();
         assert!(error.contains("cell-visit budget exceeded"), "{error}");
     }

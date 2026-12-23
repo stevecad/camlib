@@ -220,7 +220,7 @@ fn prepare(triangles: Vec<[Vec3; 3]>, floor: f64) -> PreparedSurface {
         surface_error_mm: 0.,
         source: serde_json::Value::Null,
     }
-    .prepare(floor, 1e-5, &|| false)
+    .prepare(floor, 1e-5, &crate::stock::NEVER)
     .unwrap()
 }
 fn same(a: &Contact, b: &Contact) -> bool {
@@ -407,7 +407,7 @@ fn needles_and_leaning_walls_are_measured_and_everything_else_is_not() {
         ],
         0.,
     );
-    s.prepare_bearings(&|| false).unwrap();
+    s.prepare_bearings(&crate::stock::NEVER).unwrap();
     let facets = s.bearings.get().unwrap();
     let mut finite: Vec<(f64, bool)> = s
         .triangles

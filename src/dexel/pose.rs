@@ -41,7 +41,7 @@ use super::{
 use crate::{
     kinematics::{PoseMove, PosePiece},
     motion::{AxisLaw, Motion, MoveKind, Vec3, WorkFrame},
-    stock::{CancelSignal, SweepOptions, cancelled},
+    stock::{CancelSignal, Signal, SweepOptions, cancelled},
     tool::{CutterShape, PreparedAssembly, ProfilePiece, rotational::ProfileRegion, valid_id},
 };
 use std::f64::consts::FRAC_PI_2;
@@ -1542,13 +1542,6 @@ fn workers() -> usize {
         std::thread::available_parallelism().map_or(1, |n| n.get().min(MOST_WORKERS))
     })
 }
-/// The signal a worker is given, of one type of its own.
-struct Stop<'a>(&'a dyn CancelSignal);
-impl CancelSignal for Stop<'_> {
-    fn is_cancelled(&self) -> bool {
-        self.0.is_cancelled()
-    }
-}
 /// What some rows of a sweep come to.
 #[derive(Default)]
 struct Rows {
@@ -2083,7 +2076,7 @@ impl DexelStock {
                             &mut self.pose_kernel(pose, fraction, bodies, options)?,
                             options,
                             most,
-                            &Stop(stop),
+                            &Signal(stop),
                         )
                     },
                     |_| Ok(()),

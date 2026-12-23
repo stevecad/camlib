@@ -437,8 +437,15 @@ fn a_sweep_in_parts_is_the_sweep() {
             let [first, last] = all_rows(&base.shadow_rows(a, &shadows)).unwrap();
             let rows = |kernel: &mut Kernel, rows| {
                 let sight = (&bodies[..], &shadows[..]);
-                base.cut_rows((a, rows), sight, kernel, options, u64::MAX, &|| false)
-                    .unwrap()
+                base.cut_rows(
+                    (a, rows),
+                    sight,
+                    kernel,
+                    options,
+                    u64::MAX,
+                    &crate::stock::NEVER,
+                )
+                .unwrap()
             };
             let whole = rows(&mut kernel, [first, last]);
             for size in [1, 3, 7] {
@@ -458,7 +465,7 @@ fn a_sweep_in_parts_is_the_sweep() {
         assert!(changed > 500, "{name}: {changed}");
         // And so it is as the run asks for it.
         let delta = base
-            .preview_sweep_pose(&tool, &cut, &pose, 1., options, &|| false)
+            .preview_sweep_pose(&tool, &cut, &pose, 1., options, &crate::stock::NEVER)
             .unwrap();
         assert_eq!(delta.changes().len(), changed, "{name}");
     }
@@ -530,11 +537,19 @@ fn the_general_kernel_agrees_with_the_signed_axes() {
                 let local = motion(curve);
                 let pose = PoseMove::of(&local, &frame, 1e-5, None).unwrap();
                 let exact = base
-                    .preview_sweep_pose(&tool, &local, &pose, 1., options, &|| false)
+                    .preview_sweep_pose(&tool, &local, &pose, 1., options, &crate::stock::NEVER)
                     .unwrap();
                 let setup = (local.clone(), frame.clone());
                 let general = base
-                    .sweep_pose(&tool, &local, Some(&setup), &pose, 1., options, &|| false)
+                    .sweep_pose(
+                        &tool,
+                        &local,
+                        Some(&setup),
+                        &pose,
+                        1.,
+                        options,
+                        &crate::stock::NEVER,
+                    )
                     .unwrap();
                 let mut cut = [base.clone(), base.clone()];
                 cut[0].apply_delta(&exact).unwrap();
