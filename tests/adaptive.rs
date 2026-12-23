@@ -1048,7 +1048,7 @@ fn adaptive_pocket_front_options_are_validated() {
             op.path_acceleration_mm_s2 = Some(0.)
         }),
         ("path_acceleration_mm_s2", |op| {
-            op.path_acceleration_mm_s2 = Some(f64::INFINITY)
+            op.path_acceleration_mm_s2 = Some(-500.)
         }),
         ("link_feed_mm_min", |op| op.link_feed_mm_min = Some(0.)),
         ("link_feed_mm_min", |op| {

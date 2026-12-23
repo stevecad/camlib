@@ -11618,6 +11618,7 @@ mod tests {
             })
             .collect();
 
+        let at = [plan.position[0], plan.position[1]];
         assert!(plan.plan_pass(&stock, &NeverCancelled).unwrap());
         assert_eq!(
             plan.report.routed_links, 1,
@@ -11635,15 +11636,11 @@ mod tests {
             .collect();
         assert!(!moved.is_empty(), "the start did not move to the front");
 
-        // How far outside what the queued moves pass over a cell lies, with
-        // the leg to the front they were planned with (nothing is on it).
-        let mut moves: Vec<Curve> = plan.pending.iter().map(|p| p.0.clone()).collect();
-        let last = plan.pending.iter().rfind(|p| p.1 == MoveKind::Link);
-        let start = last.unwrap().0.start();
-        moves.extend(moved.iter().map(|(_, front)| Curve::Line {
-            start,
-            end: [front[0], front[1], z],
-        }));
+        // How far outside what the queued moves pass over a cell lies. (The
+        // legs the pass was planned with gave way to a smooth link, and their
+        // marks with them.)
+        assert_eq!((plan.report.smooth_links, plan.report.sharp_links), (1, 0));
+        let moves: Vec<Curve> = plan.pending.iter().map(|p| p.0.clone()).collect();
         let outside = |k: usize| {
             let p = g.center(k);
             let near = moves.iter().map(|curve| distance_to_path(curve, p));
@@ -11662,17 +11659,28 @@ mod tests {
                 outside(k)
             );
         }
-        // Marking the leg to the discarded start would have shown: the cutter
-        // there covers cells further out than that.
-        for (q, _) in moved {
-            let shown = (0..cells)
+        // Marking the straight way that gave way would have shown: the cutter
+        // on it covers cells further out than that, and none is marked.
+        let mut shown = 0;
+        for (q, front) in moved {
+            let way = plan
+                .routed_link(at, q, 18. * r, &NeverCancelled)
+                .unwrap()
+                .unwrap();
+            let mut legs = vec![at];
+            legs.extend(way.waypoints);
+            legs.push(front);
+            shown += (0..cells)
                 .filter(|&k| {
                     let p = g.center(k);
-                    (p[0] - q[0]).hypot(p[1] - q[1]) <= r && outside(k) > fit
+                    outside(k) > fit
+                        && legs
+                            .windows(2)
+                            .any(|w| crate::pocket::point_segment(p, w[0], w[1]) <= r)
                 })
                 .count();
-            assert!(shown > 0, "nothing sets the leg to {q:?} apart");
         }
+        assert!(shown > 0, "nothing sets the straight way apart");
     }
 
     #[test]

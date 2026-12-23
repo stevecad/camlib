@@ -31,6 +31,10 @@ const SHORTEST: f64 = 0.01;
 /// the ratio of each radius tried to the one before.
 const LEAST_TURN: f64 = 0.1;
 const TURN_STEP: f64 = 0.7;
+/// The radius a machine is taken to hold the link's feed round where no path
+/// acceleration says so, as a share of the cutter's radius: what weighs a
+/// longer way against a tighter turn (`Weigh`).
+const HELD_TURN: f64 = 0.5;
 /// The curves of one link looked at against the region, and those of them
 /// proven against the committed cuts, at most: for all of it, and to one place
 /// on it while there is a nearer one to go to instead.
@@ -53,6 +57,31 @@ pub(super) struct Pose {
 pub(super) struct Way {
     pub(super) length: f64,
     pub(super) strokes: Vec<Stroke>,
+}
+
+/// What ways at depth are compared by: the time they take, as the length
+/// travelled in it at the link's feed v.
+///
+/// A machine of acceleration a holds v on arcs of radius v^2 / a, `held`, and
+/// more. Round a tighter one it goes at sqrt(a r), so its length counts
+/// sqrt(held / r) times; at a corner it stops and starts again, which costs it
+/// v / a, or `held` of travel. A smooth way is worth taking where it weighs
+/// less than the corners it saves.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Weigh {
+    held: f64,
+}
+impl Weigh {
+    fn stroke(self, s: Stroke) -> f64 {
+        let slower = s.arc.map_or(1., |(c, _)| {
+            let r = metallic::hypot(s.a[0] - c[0], s.a[1] - c[1]);
+            (self.held / r).max(1.).sqrt()
+        });
+        slower * stroke_length(s)
+    }
+    fn way(self, strokes: &[Stroke]) -> f64 {
+        strokes.iter().map(|s| self.stroke(*s)).sum()
+    }
 }
 
 /// The angle between two unit directions, 0 to pi.
@@ -806,14 +835,15 @@ impl EngagementFrontPlan {
 
     /// A way from `from` (left in the direction it holds, if any) through
     /// `through`, or as few of its places as need be, to the last of them, on
-    /// arcs of one of `radii`: no longer than `most`, inside the region, and
-    /// proven within the engagement limit after what `scene` holds cleared.
+    /// arcs of `radii`: no longer than `most`, weighing no more than `worth`,
+    /// inside the region, and proven within the engagement limit after what
+    /// `scene` holds cleared.
     /// With `clear_only` the steering grid must have nothing on it either.
     /// Returns the way and the largest bound proven; `scene` is left as it was.
     ///
     /// Each piece goes on to the farthest place one is proven to (a link found
     /// round a corner of uncut stock need not pass the places it was found
-    /// over), on the largest arcs one is proven with, the shortest way first.
+    /// over), by the way that weighs least of those proven.
     #[allow(clippy::too_many_arguments)]
     fn smooth_through(
         &self,
@@ -821,7 +851,7 @@ impl EngagementFrontPlan {
         from: (Point, Option<Point>),
         through: &[Pose],
         radii: &[f64],
-        most: f64,
+        (most, weigh, worth): (f64, Weigh, f64),
         clear_only: bool,
         cancel: &impl CancelSignal,
     ) -> Result<Option<(Vec<Stroke>, f64)>, String> {
@@ -831,7 +861,7 @@ impl EngagementFrontPlan {
         let (mut looks, mut proofs) = (LINK_LOOKS / 2, LINK_PROOFS / 2);
         let (mut at, mut heading) = from;
         let mut found: Vec<Stroke> = vec![];
-        let (mut length, mut upper) = (0., 0f64);
+        let (mut length, mut weight, mut upper) = (0., 0., 0f64);
         let mut next = 0;
         while next < through.len() {
             let mut taken = None;
@@ -839,53 +869,56 @@ impl EngagementFrontPlan {
                 let to = through[i];
                 let left = metallic::hypot(goal[0] - to.p[0], goal[1] - to.p[1]);
                 let mut here = if i > next { PLACE_PROOFS } else { usize::MAX };
-                for &radius in radii {
-                    if cancel.is_cancelled() {
-                        return Err("engagement_front planning cancelled".into());
-                    }
-                    let ways = match heading {
+                if cancel.is_cancelled() {
+                    return Err("engagement_front planning cancelled".into());
+                }
+                let mut ways: Vec<(f64, Way)> = radii
+                    .iter()
+                    .flat_map(|&radius| match heading {
                         Some(t) => curves(Pose { p: at, t }, to, radius),
                         None => arrivals(at, to, radius),
-                    };
-                    for way in ways {
-                        if looks == 0 || proofs == 0 {
-                            break 'places;
-                        }
-                        if here == 0 {
-                            continue 'places;
-                        }
-                        if length + way.length + left > most {
+                    })
+                    .map(|way| (weigh.way(&way.strokes), way))
+                    .filter(|(w, way)| {
+                        length + way.length + left <= most && weight + w + left <= worth
+                    })
+                    .collect();
+                ways.sort_by(|x, y| x.0.total_cmp(&y.0));
+                for (_, way) in ways {
+                    if looks == 0 || proofs == 0 {
+                        break 'places;
+                    }
+                    if here == 0 {
+                        continue 'places;
+                    }
+                    if !self.grid_admits(&way.strokes) {
+                        continue;
+                    }
+                    looks -= 1;
+                    let fits = |s: &Stroke| self.guides.stroke_geometry_fits_radius(*s, self.r);
+                    if !way.strokes.iter().all(fits)
+                        || (clear_only && self.grid_takes(&way.strokes) > 0.)
+                    {
+                        continue;
+                    }
+                    proofs -= 1;
+                    here -= 1;
+                    let before = scene.mark();
+                    let mut bound = Some(0f64);
+                    for &s in &way.strokes {
+                        let one = self.bound_along(scene, s, MoveKind::Link, limit, cancel)?;
+                        bound = bound.zip(one).map(|(a, b)| a.max(b));
+                        if bound.is_none() {
                             break;
                         }
-                        if !self.grid_admits(&way.strokes) {
-                            continue;
-                        }
-                        looks -= 1;
-                        let fits = |s: &Stroke| self.guides.stroke_geometry_fits_radius(*s, self.r);
-                        if !way.strokes.iter().all(fits)
-                            || (clear_only && self.grid_takes(&way.strokes) > 0.)
-                        {
-                            continue;
-                        }
-                        proofs -= 1;
-                        here -= 1;
-                        let before = scene.mark();
-                        let mut bound = Some(0f64);
-                        for &s in &way.strokes {
-                            let one = self.bound_along(scene, s, MoveKind::Link, limit, cancel)?;
-                            bound = bound.zip(one).map(|(a, b)| a.max(b));
-                            if bound.is_none() {
-                                break;
-                            }
-                            self.sweep_along(scene, s)?;
-                        }
-                        if let Some(bound) = bound {
-                            upper = upper.max(bound);
-                            taken = Some((i, way));
-                            break 'places;
-                        }
-                        scene.restore(before);
+                        self.sweep_along(scene, s)?;
                     }
+                    if let Some(bound) = bound {
+                        upper = upper.max(bound);
+                        taken = Some((i, way));
+                        break 'places;
+                    }
+                    scene.restore(before);
                 }
             }
             let Some((i, way)) = taken else {
@@ -893,6 +926,7 @@ impl EngagementFrontPlan {
                 return Ok(None);
             };
             length += way.length;
+            weight += weigh.way(&way.strokes);
             found.extend(way.strokes);
             (at, heading) = (through[i].p, Some(through[i].t));
             next = i + 1;
@@ -907,18 +941,16 @@ impl EngagementFrontPlan {
     /// direction, `arrivals`). `pts` are the points the pass was planned over,
     /// which mark the grid again after the way to it.
     ///
-    /// **Which curve.** Radii are tried from the cutter's own, or v^2 / a at the
-    /// link's feed where a path acceleration is declared and that is more, down
-    /// to a tenth of the cutter's, and the first with a proven curve is taken
-    /// (round a corner, for each piece of the way): first of those that take
-    /// nothing off the steering grid, then of those that graze stock within the
-    /// limit, as a straight link may. A smaller
-    /// turn is a shorter way, so none is taken that is longer than the straight
-    /// one by more than the cutter's radius, or by what the machine would
-    /// travel in the time two stops cost it (v / a each) if that is more; and
-    /// none longer than a link may be at all before the cutter lifts instead
-    /// (`choose_approach`). An arc tighter than v^2 / a runs at the feed the
-    /// machine holds round it (`held_feed`).
+    /// **Which curve.** The one that takes least time (`Weigh`; round a corner,
+    /// for each piece of the way) of those proven, on radii from the cutter's
+    /// own, or v^2 / a at the link's feed where a path acceleration is declared
+    /// and that is more, down to a tenth of the cutter's, or to v^2 / a where
+    /// that is less: first of those that take nothing off the steering grid,
+    /// then of those that graze stock within the limit, as a straight link may.
+    /// None is taken that takes longer than the straight one with its stops,
+    /// and none longer than a link may be at all before the cutter lifts
+    /// instead (`choose_approach`). An arc tighter than v^2 / a runs at the
+    /// feed the machine holds round it (`held_feed`).
     ///
     /// **What is proven** is what a straight link proves, along the curve: the
     /// whole of it keeps the cutter in the region, its contact is within the
@@ -992,8 +1024,24 @@ impl EngagementFrontPlan {
         through.push(goal);
         let straight: f64 = legs.iter().map(|s| stroke_length(*s)).sum();
         let held = self.turning_radius(self.link_feed.unwrap_or(self.op.feed_mm_min));
-        let extra = held.map_or(r, |least| r.max(2. * least));
-        let most = (straight + extra).min(18. * r).max(straight);
+        let weigh = Weigh {
+            held: held.unwrap_or(HELD_TURN * r),
+        };
+        // The corners a smooth way saves: where the links begin, between them
+        // and where the pass does.
+        let arrives = legs[1..].iter().map(|s| s.tangent(false)).chain([goal.t]);
+        let corners = heading
+            .iter()
+            .map(|t| turn(*t, legs[0].tangent(false)))
+            .chain(
+                legs.iter()
+                    .zip(arrives)
+                    .map(|(s, t)| turn(s.tangent(true), t)),
+            )
+            .filter(|angle| *angle > TANGENT_DEG.to_radians())
+            .count();
+        let worth = straight + corners as f64 * weigh.held;
+        let most = (18. * r).max(straight);
         let (mut scene, cursor) = self.committed_scene(stock, cancel)?;
         let committed = scene.mark();
         for i in base.pending..at {
@@ -1015,15 +1063,24 @@ impl EngagementFrontPlan {
         let mut found = None;
         if replace {
             let from = (start, heading);
-            let least = LEAST_TURN * r;
+            let least = held.map_or(LEAST_TURN * r, |turn| {
+                turn.min(LEAST_TURN * r).max(SHORTEST)
+            });
             // (No wider than a pass's own arcs: beyond that an arc is a line.)
             let mut radii = vec![held.map_or(r, |turn| turn.clamp(r, 1000. * r))];
             while radii[radii.len() - 1] > least {
                 radii.push((TURN_STEP * radii[radii.len() - 1]).max(least));
             }
             for clear_only in [true, false] {
-                found = self
-                    .smooth_through(&mut scene, from, &through, &radii, most, clear_only, cancel)?;
+                found = self.smooth_through(
+                    &mut scene,
+                    from,
+                    &through,
+                    &radii,
+                    (most, weigh, worth),
+                    clear_only,
+                    cancel,
+                )?;
                 if found.is_some() {
                     break;
                 }
