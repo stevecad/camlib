@@ -181,6 +181,10 @@ pub struct SlotReport {
     /// The deepest straight plunge below the stock top, each one proven
     /// to run through air (no stock under the entry's footprint).
     pub max_air_plunge_mm: f64,
+    /// How a slot deeper than the flutes is admitted (#727); absent where
+    /// the flutes reach its whole depth.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach_proof: Option<&'static str>,
 }
 
 fn helix(op: &TrochoidalSlotOperation) -> Option<&crate::entry::HelicalEntry> {
@@ -474,6 +478,9 @@ pub struct SlotPlan {
     report: SlotReport,
     /// How the run splits the straight-up lift after each pass (#441).
     lift_split: Option<crate::lift::Lifts>,
+    /// A slot deeper than the flutes (#727): what each feed move really cuts
+    /// is checked against the committed stock, before it is handed out.
+    move_depth: Option<crate::reach::DepthGate>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -586,21 +593,6 @@ impl SlotPlan {
                     ),
                 ),
                 (
-                    op.top_z_mm - op.floor_z_mm <= cutter.cutting_length_mm,
-                    crate::reach::ReachRefusal::cutting_length(
-                        &op.id,
-                        &op.tool,
-                        op.top_z_mm,
-                        op.floor_z_mm,
-                        cutter.cutting_length_mm,
-                    )
-                    .error(format_args!(
-                        "slot depth {} exceeds the cutting length {}",
-                        op.top_z_mm - op.floor_z_mm,
-                        cutter.cutting_length_mm
-                    )),
-                ),
-                (
                     op.clearance_z_mm > op.top_z_mm + guard && op.clearance_z_mm.abs() <= 1e6,
                     format!(
                         "clearance_z_mm {} must be above top_z_mm {}",
@@ -660,6 +652,27 @@ impl SlotPlan {
                 ),
             ],
         )?;
+        // A slot deeper than the flutes is cut in passes within them, each
+        // move checked against the stock the passes above left (#727).
+        let depths = [op.top_z_mm, op.floor_z_mm];
+        let move_depth = crate::reach::DepthGate::deeper_than_the_flutes(
+            &op.id,
+            assembly,
+            depths,
+            0.,
+            op.tolerance_mm,
+        )?;
+        if move_depth.is_some() {
+            crate::reach::refuse_levels_as_deep_as_the_flutes(
+                &op.id,
+                assembly,
+                "slot depth",
+                depths,
+                op.stepdown_mm,
+                op.tolerance_mm,
+            )
+            .map_err(|why| format!("invalid trochoidal slot parameters: {why}"))?;
+        }
         let radius = op.width_mm / 2. - r - guard;
         let a = radius + r;
         let half_phi = op.max_engagement_deg.to_radians() / 2.;
@@ -757,6 +770,7 @@ impl SlotPlan {
             helical_entries: 0,
             helix_turns: 0,
             max_air_plunge_mm: 0.,
+            reach_proof: move_depth.as_ref().map(|_| crate::reach::REACH_PROOF),
         };
         let heights = crate::heights::Heights::resolve(
             op.clearance_z_mm,
@@ -775,7 +789,13 @@ impl SlotPlan {
             steps,
             ceilings,
             exact: None,
-            exact_checked: false,
+            // The orbits of a pass leave cusps on the walls between them (up
+            // to boundary_tolerance_mm). In a slot deeper than the flutes
+            // those of the pass above stand beside the shank: only a pass
+            // whose orbits are where that one's were clears them. An advance
+            // measured against the stock could differ from pass to pass, so
+            // every pass keeps the closed-form step (#727).
+            exact_checked: move_depth.is_some(),
             side,
             piece: 0,
             radius,
@@ -794,6 +814,7 @@ impl SlotPlan {
             pending: VecDeque::new(),
             helix: None,
             report,
+            move_depth,
         })
     }
     pub fn report(&self) -> &SlotReport {
@@ -1228,6 +1249,17 @@ impl SlotPlan {
         self.lift_split = Some(lifts);
     }
     pub fn next_motion_with_stock(
+        &mut self,
+        stock: &Stock,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<Motion>, String> {
+        let motion = match crate::reach::DepthGate::held(&mut self.move_depth, stock)? {
+            Some(motion) => Some(motion),
+            None => self.next_planned(stock, cancel)?,
+        };
+        crate::reach::DepthGate::admit(&mut self.move_depth, motion, stock, cancel)
+    }
+    fn next_planned(
         &mut self,
         stock: &Stock,
         cancel: &impl CancelSignal,

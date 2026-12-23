@@ -239,7 +239,13 @@ fn wide_holder_is_refused_before_any_motion_with_a_typed_reach_refusal() {
 fn short_flutes_get_a_typed_cutting_length_refusal() {
     let short = tool(3., 4.);
     let stock = walled(wall);
-    let error = prepare(pocket(beside_wall(), 65.), &short, &stock)
+    // The depth alone is no refusal since #727 (levels within the flutes
+    // reach it): levels as deep as the flutes are long are.
+    let Operation::Pocket(mut op) = pocket(beside_wall(), 65.) else {
+        unreachable!()
+    };
+    op.stepdown_mm = 3.;
+    let error = prepare(Operation::Pocket(op), &short, &stock)
         .err()
         .unwrap();
     assert!(
