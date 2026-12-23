@@ -39,16 +39,16 @@
 //!
 //! *Rows and entries.* A row crosses the edge of what is cut where it starts
 //! and where it ends, so an edge of length `l` at an angle `b` to the rows is
-//! crossed `l sin(b) / p` times: the runs are half the sum over the edges. Of
-//! these, a run is entered anew where the way along the edge to the next,
-//! `p / sin(b)`, is farther than rows are linked, and where the sweep across the
-//! rows comes to a new part of the region: at each local minimum of the edge
-//! that way. (These are the retractions a zigzag's order is chosen to save: E.
-//! M. Arkin, M. Held and C. L. Smith, "Optimization problems related to zigzag
-//! pocket machining", Algorithmica 26, 2000.) An entry is the plunge from the feed height and the lift back to it, at
-//! the operation's own feeds. The rapids between are left out: an operation
-//! declares no rapid rate. So are the last row and the links between rows, which
-//! for a convex region come to half its outline at any angle.
+//! crossed `l sin(b) / p` times: the runs are half the sum over the edges. How
+//! many of them are entered anew, not linked to the one before, depends on how
+//! the ends of neighbouring rows lie, so the rows are laid over the outline and
+//! joined by the rule the plan joins its passes by (`link_passes`). (These are
+//! the retractions a zigzag's order is chosen to save: E. M. Arkin, M. Held and
+//! C. L. Smith, "Optimization problems related to zigzag pocket machining",
+//! Algorithmica 26, 2000.) An entry is the plunge from the feed height and the
+//! lift back to it, at the operation's own feeds. The rapids between are left
+//! out: an operation declares no rapid rate. So are the links between rows,
+//! which for a convex region come to half its outline at any angle.
 use super::ahead::spread;
 use super::cutting::{FlatContact, Scratch};
 use super::sieve::Sieve;
@@ -213,8 +213,10 @@ const WORTH_A_TENTH: f64 = 1e-3;
 const TOLD_APART: f64 = 0.02;
 /// Cells of the grid the cutter's surface is measured on, at most (about).
 const CELLS: f64 = 40_000.;
-/// Pieces the part's facets are looked at in, at most (or one each).
-const PIECES: usize = 200_000;
+/// Places the part's facets are looked at in, about: a mean over the part needs
+/// no more, and each asks what the cutter rests on there. A coarser mesh is
+/// looked at in pieces of its facets, a finer one at a part of them (`drawn`).
+const PIECES: usize = 10_000;
 /// Halvings that place the edge of what is cut between two points of the grid:
 /// to a four-thousandth of their distance.
 const HALVINGS: usize = 12;
@@ -297,6 +299,26 @@ impl<'a> Region<'a> {
                     Scratch::new((vec![0; i.len()], 0))
                 }),
             work: SurfaceWork::default(),
+        }
+    }
+    /// The `runs` of rows at `places` as the plan cuts them where limits or
+    /// rest stock end them: from the first to the last of the points of a row it
+    /// judges (`Sieve::sift`), and none where fewer than two are cut.
+    fn sampled(&self, runs: &mut [Vec<[f64; 2]>], places: &[f64], [u, v]: [[f64; 2]; 2]) {
+        let s = self.subject;
+        if s.slopes.is_none() && s.rest.is_none() && self.limits.is_none() {
+            return;
+        }
+        for (row, &c) in runs.iter_mut().zip(places) {
+            let Some((from, to)) = rounded_chord(s.spec, s.radius, u, v, c) else {
+                continue;
+            };
+            let step = (to - from) / ((to - from) / self.spacing).ceil().max(1.);
+            row.retain_mut(|run| {
+                run[0] = from + ((run[0] - from) / step).ceil() * step;
+                run[1] = from + ((run[1] - from) / step).floor() * step;
+                run[1] > run[0]
+            });
         }
     }
     /// The box the cutter's reference point may cut in.
@@ -455,6 +477,22 @@ fn split(t: &[Vec3; 3], size: f64, most: usize) -> Vec<([Vec3; 3], f64)> {
         open.push_back(([m, b, c], share / 2.));
     }
     done
+}
+
+/// Whether a facet is one of the part of them, one in `among`, that a fine mesh
+/// is looked at by: drawn by its own corners, so that the same ones are whatever
+/// the order of the mesh and of a facet's corners, and evenly over the part.
+fn drawn(t: &[Vec3; 3], among: u64) -> bool {
+    let mix = |mut x: u64| {
+        // splitmix64's finaliser.
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    };
+    // (Adding zero makes one of the two zeros.)
+    let corner = |p: &Vec3| p.iter().fold(0x9e37, |h, x| mix(h ^ (x + 0.).to_bits()));
+    let all = t.iter().fold(0u64, |h, p| h.wrapping_add(corner(p)));
+    mix(all).is_multiple_of(among)
 }
 
 /// How the ridge on a facet follows from the rows' direction.
@@ -832,27 +870,149 @@ fn ground(
     Ok(ground)
 }
 
-/// How often the edge `ring` turns back up along `v`: its local minima that way,
-/// but for those shallower than `depth` (rows that far apart do not see them).
-fn starts(ring: &[[f64; 2]], v: [f64; 2], depth: f64) -> usize {
-    let along: Vec<f64> = ring.iter().map(|p| p[0] * v[0] + p[1] * v[1]).collect();
-    let n = along.len();
-    let top = (1..n).fold(0, |best, k| if along[k] > along[best] { k } else { best });
-    let (mut down, mut extreme, mut count) = (true, along[top], 0);
-    for k in 1..=n {
-        let at = along[(top + k) % n];
-        if down {
-            extreme = extreme.min(at);
-            if at > extreme + depth {
-                count += 1;
-                (down, extreme) = (false, at);
-            }
-        } else {
-            extreme = extreme.max(at);
-            if at < extreme - depth {
-                (down, extreme) = (true, at);
+/// The runs that rows at `places` along `v` are cut in: for every row, where it
+/// enters and leaves the region within `rings`, along `u`.
+fn runs(rings: &[Vec<[f64; 2]>], places: &[f64], [u, v]: [[f64; 2]; 2]) -> Vec<Vec<[f64; 2]>> {
+    let mut crossings: Vec<Vec<f64>> = vec![vec![]; places.len()];
+    for ring in rings {
+        for (k, &p) in ring.iter().enumerate() {
+            let q = ring[(k + 1) % ring.len()];
+            let (a, b) = (p[0] * v[0] + p[1] * v[1], q[0] * v[0] + q[1] * v[1]);
+            // Each end belongs to one side only, so that a row through a
+            // corner of the outline crosses it once.
+            let first = places.partition_point(|c| *c <= a.min(b));
+            for row in first..places.partition_point(|c| *c <= a.max(b)) {
+                let t = (places[row] - a) / (b - a);
+                let at = [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])];
+                crossings[row].push(at[0] * u[0] + at[1] * u[1]);
             }
         }
+    }
+    crossings
+        .into_iter()
+        .map(|mut row| {
+            row.sort_by(f64::total_cmp);
+            row.chunks_exact(2).map(|pair| [pair[0], pair[1]]).collect()
+        })
+        .collect()
+}
+/// The runs not cut yet. Rows with none left are passed over in one step.
+struct Left {
+    done: Vec<Vec<bool>>,
+    open: Vec<usize>,
+    /// For each row, a row no lower (one higher than it, no higher) with none
+    /// of the rows between having a run left.
+    up: Vec<usize>,
+    down: Vec<usize>,
+}
+impl Left {
+    fn of(runs: &[Vec<[f64; 2]>]) -> Self {
+        let mut left = Self {
+            done: runs.iter().map(|row| vec![false; row.len()]).collect(),
+            open: runs.iter().map(Vec::len).collect(),
+            up: (0..=runs.len()).collect(),
+            down: (0..=runs.len()).collect(),
+        };
+        for row in 0..runs.len() {
+            if left.open[row] == 0 {
+                left.close(row);
+            }
+        }
+        left
+    }
+    fn close(&mut self, row: usize) {
+        self.up[row] = row + 1;
+        self.down[row + 1] = row;
+    }
+    fn take(&mut self, row: usize, run: usize) {
+        self.done[row][run] = true;
+        self.open[row] -= 1;
+        if self.open[row] == 0 {
+            self.close(row);
+        }
+    }
+    fn follow(to: &mut [usize], mut at: usize) -> usize {
+        while to[at] != at {
+            to[at] = to[to[at]];
+            at = to[at];
+        }
+        at
+    }
+    /// The first row from `row` upwards with a run left.
+    fn above(&mut self, row: usize) -> Option<usize> {
+        let found = Self::follow(&mut self.up, row);
+        (found < self.open.len()).then_some(found)
+    }
+    /// The last row under `row` with a run left.
+    fn below(&mut self, row: usize) -> Option<usize> {
+        Self::follow(&mut self.down, row).checked_sub(1)
+    }
+}
+/// How many of the `runs` of rows at `places` are entered from above when the
+/// ends of two are joined within `within` (`link_passes`): after each run the
+/// nearest end in reach goes on, and where there is none the nearest of all is
+/// entered anew.
+/// With `in_order` the runs keep their order and direction.
+fn entered(runs: &[Vec<[f64; 2]>], places: &[f64], within: f64, in_order: bool) -> usize {
+    let gap =
+        |a: (usize, f64), b: (usize, f64)| metallic::hypot(places[a.0] - places[b.0], a.1 - b.1);
+    let all: Vec<(usize, usize)> = (0..runs.len())
+        .flat_map(|row| (0..runs[row].len()).map(move |k| (row, k)))
+        .collect();
+    if in_order {
+        return all.len().min(1)
+            + all
+                .windows(2)
+                .filter(|w| {
+                    let [(r, k), (s, l)] = [w[0], w[1]];
+                    gap((r, runs[r][k][1]), (s, runs[s][l][0])) > within
+                })
+                .count();
+    }
+    let Some(&(row, k)) = all.first() else {
+        return 0;
+    };
+    let mut left = Left::of(runs);
+    left.take(row, k);
+    let mut at = (row, runs[row][k][1]);
+    let mut count = 1;
+    for _ in 1..all.len() {
+        // The nearest end of the runs left, going outwards from this row until
+        // the rows themselves are farther: how far, whose, and which.
+        let mut best: Option<(f64, usize, usize, usize)> = None;
+        let (mut below, mut above) = (left.below(at.0 + 1), left.above(at.0 + 1));
+        loop {
+            let off =
+                |s: Option<usize>| s.map_or(f64::INFINITY, |s| (places[s] - places[at.0]).abs());
+            let (down, up) = (off(below), off(above));
+            if down.min(up) >= best.map_or(f64::INFINITY, |b| b.0) {
+                break;
+            }
+            let s = if down <= up {
+                let s = below.expect("a row is there");
+                below = left.below(s);
+                s
+            } else {
+                let s = above.expect("a row is there");
+                above = left.above(s + 1);
+                s
+            };
+            for (l, run) in runs[s].iter().enumerate() {
+                if left.done[s][l] {
+                    continue;
+                }
+                for end in [0, 1] {
+                    let d = gap(at, (s, run[end]));
+                    if best.is_none_or(|b| d < b.0) {
+                        best = Some((d, s, l, end));
+                    }
+                }
+            }
+        }
+        let (d, s, l, end) = best.expect("a run is left");
+        count += usize::from(d > within);
+        left.take(s, l);
+        at = (s, runs[s][l][1 - end]);
     }
     count
 }
@@ -968,6 +1128,7 @@ impl Costs<'_> {
             .radius
             .max(((hi[0] - lo[0]) * (hi[1] - lo[1]) / CELLS).sqrt());
         let most = (PIECES / triangles.len()).max(1);
+        let among = (triangles.len() / PIECES).max(1) as u64;
         const PART: usize = 256;
         let parts = spread(
             triangles.len().div_ceil(PART),
@@ -977,7 +1138,8 @@ impl Costs<'_> {
                 let stop = || stop.is_cancelled();
                 let mut look = self.region.look();
                 let mut facets = vec![];
-                for t in &triangles[k * PART..((k + 1) * PART).min(triangles.len())] {
+                let part = &triangles[k * PART..((k + 1) * PART).min(triangles.len())];
+                for t in part.iter().filter(|t| drawn(t, among)) {
                     facets.extend(self.region.facet(t, size, most, &mut look, &stop)?);
                 }
                 Ok((facets, look.work))
@@ -1023,19 +1185,21 @@ impl Costs<'_> {
             stepover: None,
             refused: None,
         };
+        let across = [
+            [s.spec.min_mm[0], s.spec.min_mm[1]],
+            [s.spec.max_mm[0], s.spec.min_mm[1]],
+            [s.spec.min_mm[0], s.spec.max_mm[1]],
+            [s.spec.max_mm[0], s.spec.max_mm[1]],
+        ]
+        .map(|k| k[0] * v[0] + k[1] * v[1]);
+        let low = across.into_iter().fold(f64::INFINITY, f64::min) - s.radius;
+        let high = across.into_iter().fold(f64::NEG_INFINITY, f64::max) + s.radius;
         let rows = if op.slope_aware_stepover {
-            let across = [
-                [s.spec.min_mm[0], s.spec.min_mm[1]],
-                [s.spec.max_mm[0], s.spec.min_mm[1]],
-                [s.spec.min_mm[0], s.spec.max_mm[1]],
-                [s.spec.max_mm[0], s.spec.max_mm[1]],
-            ]
-            .map(|k| k[0] * v[0] + k[1] * v[1]);
             match slope_raster_coordinates(
                 s.mesh,
                 v,
-                across.into_iter().fold(f64::INFINITY, f64::min) - s.radius,
-                across.into_iter().fold(f64::NEG_INFINITY, f64::max) + s.radius,
+                low,
+                high,
                 step,
                 s.inflated,
                 16. * op.tolerance_mm,
@@ -1066,27 +1230,35 @@ impl Costs<'_> {
         for cell in &self.ground.cells {
             cost.path += cell.path(u) * rows.density(cell.at, v);
         }
-        let mut alone = 0.;
         for ring in &self.ground.rings {
             for (k, &p) in ring.iter().enumerate() {
                 let q = ring[(k + 1) % ring.len()];
-                let edge = [q[0] - p[0], q[1] - p[1]];
-                let across = (edge[0] * v[0] + edge[1] * v[1]).abs();
+                let across = ((q[0] - p[0]) * v[0] + (q[1] - p[1]) * v[1]).abs();
                 let middle = [(p[0] + q[0]) / 2., (p[1] + q[1]) / 2.];
-                let ends = across * rows.density(middle, v) / 2.;
-                cost.rows += ends;
-                // The way along the edge from one row's end to the next's, a
-                // part in a million for the rounding of rows square to it.
-                let gap = metallic::hypot(edge[0], edge[1]) / 2. * (1. - 1e-6);
-                if link.is_none_or(|within| gap > within * ends) {
-                    alone += ends;
-                }
-            }
-            if link.is_some() {
-                cost.entries += starts(ring, v, pitch) as f64;
+                cost.rows += across * rows.density(middle, v) / 2.;
             }
         }
-        cost.entries = (cost.entries + alone).min(cost.rows).max(1.);
+        cost.entries = match link {
+            None => cost.rows,
+            Some(within) => {
+                let places = match &rows {
+                    Rows::Sloped(places) => places.clone(),
+                    // As the plan lays them (`prepare_inner_depth`).
+                    Rows::Even(pitch) => {
+                        let n = ((high - low) / pitch).ceil().max(1.) as usize;
+                        (0..=n)
+                            .map(|k| low + (high - low) * (k as f64 / n as f64))
+                            .collect()
+                    }
+                };
+                // An end is placed to a part in a million of the way.
+                let within = within * (1. + 1e-6);
+                let mut runs = runs(&self.ground.rings, &places, [u, v]);
+                self.region.sampled(&mut runs, &places, [u, v]);
+                entered(&runs, &places, within, op.one_way) as f64
+            }
+        };
+        cost.entries = cost.entries.min(cost.rows.max(1.)).max(1.);
         cost.seconds = 60. * cost.path / op.feed_mm_min + cost.entries * self.entry_seconds;
         Ok(cost)
     }
@@ -1277,7 +1449,9 @@ pub(super) fn choose(
     };
     let percent = TOLD_APART * 100.;
     let mut said = match reason {
-        Reason::Time => "the least time at the same finish".to_string(),
+        Reason::Time => {
+            format!("the least time at the same finish, to {percent}%, and rows")
+        }
         Reason::Rows => {
             format!("the fewest rows of the angles within {percent}% of the least time")
         }

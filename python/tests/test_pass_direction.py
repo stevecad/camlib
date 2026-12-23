@@ -80,7 +80,8 @@ class PassDirectionRun(unittest.TestCase):
 
         moves, report = run(config(pass_angle_deg="auto"))
         chosen = report["pass_direction"]
-        self.assertEqual(chosen["angle_deg"], arched_bar.TURN + 90)
+        # A few degrees either way cost a thousandth of the time: none of them is told from the best.
+        self.assertAlmostEqual(chosen["angle_deg"], arched_bar.TURN + 90, delta=4)
         self.assertAlmostEqual(report["pass_angle_deg"], chosen["angle_deg"], places=9)
         self.assertIn("least time", chosen["reason"])
         self.assertGreater(chosen["angles_compared"], 180)
@@ -93,11 +94,12 @@ class PassDirectionRun(unittest.TestCase):
         turn = math.radians(arched_bar.TURN)
         width = 72 * math.cos(turn) + 60 * math.sin(turn) + 6
         self.assertLess(abs(best["rows"] / (width / 0.5) - 1), 0.01)
+        self.assertLess(figures[chosen["angle_deg"]]["seconds"], 1.003 * best["seconds"])
         for angle, other in figures.items():
             self.assertNotIn("mean_ridge_mm", other)
             if abs(angle - 125) > 5:
                 self.assertGreater(other["seconds"], best["seconds"], angle)
-        stated, plain = run(config(pass_angle_deg=125))
+        stated, plain = run(config(pass_angle_deg=chosen["angle_deg"]))
         self.assertEqual(moves, stated)
         self.assertNotIn("pass_direction", plain)
 

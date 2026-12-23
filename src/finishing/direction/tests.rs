@@ -729,13 +729,28 @@ fn edges_are_entered_where_they_turn_back() {
     ];
     // Upwards the rows meet the foot, then the second leg anew; from the side
     // one leg, the foot and the other leg follow on.
-    assert_eq!(starts(&u_shape, [0., 1.], 0.5), 2);
-    assert_eq!(starts(&u_shape, [0., -1.], 0.5), 2);
-    assert_eq!(starts(&u_shape, [1., 0.], 0.5), 1);
-    // A notch shallower than the rows' pitch is not seen.
-    assert_eq!(starts(&u_shape, [0., 1.], 8.5), 1);
-    assert_eq!(hollows(&[3., 1., 2., 2., 0., 5.]), [4, 1]);
-    assert_eq!(hollows(&[1.; 8]), [0usize; 0]);
+    let count = |u: [f64; 2], v: [f64; 2], within: f64| {
+        let along = u_shape.iter().map(|p| p[0] * v[0] + p[1] * v[1]);
+        let (low, high) = along.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| {
+            (l.min(x), h.max(x))
+        });
+        let n = ((high - low) / 0.5).round() as usize;
+        // Off the corners, a quarter of a step in.
+        let places: Vec<f64> = (0..n).map(|k| low + 0.125 + 0.5 * k as f64).collect();
+        entered(
+            &runs(&[u_shape.to_vec()], &places, [u, v]),
+            &places,
+            within,
+            false,
+        )
+    };
+    let (x, y) = ([1., 0.], [0., 1.]);
+    // Up one arm and down to it again for the other, whichever way they step.
+    assert_eq!(count(x, y, 1.), 2);
+    assert_eq!(count(x, [0., -1.], 1.), 2);
+    assert_eq!(count(y, x, 1.), 1);
+    // Linked no farther than half the step to the next row: every run alone.
+    assert!(count(y, x, 0.25) > 10);
 }
 
 #[test]
@@ -755,4 +770,150 @@ fn angles_are_written_as_degrees_or_auto() {
         error.to_string().contains("degrees from +X, or \"auto\""),
         "{error}"
     );
+}
+
+/// The entries counted are the ones the plan makes: a strip of stock 4 mm wide
+/// left standing askew of the rows, where the rows' ends lie near one another
+/// at some angles and far apart at others.
+#[test]
+fn entries_are_those_of_the_plan() {
+    let mut snapshot = Stock::new(spec([40., 40.])).unwrap().snapshot();
+    for (k, cell) in snapshot.cells.iter_mut().enumerate() {
+        let strip = (18..22).contains(&(k % 40)) && (5..35).contains(&(k / 40));
+        let z = if strip { 5. } else { 4. };
+        (cell.lower_mm, cell.upper_mm) = (z, z);
+    }
+    let standing = Stock::from_snapshot(snapshot).unwrap();
+    let mill = tool(CutterShape::Ball);
+    let prepare = |angle: Value| {
+        let settings = json!({"rest_threshold_mm": 0.1, "pass_angle_deg": angle});
+        let op = operation(level([40., 40.], 4.), settings);
+        ParallelPlan::prepare_with_stock(op, &mill, &standing, [0., 0., 14.], 1, &NEVER).unwrap()
+    };
+    let chosen = prepare(json!("auto"))
+        .report()
+        .pass_direction
+        .clone()
+        .unwrap();
+    let mut seen = vec![];
+    for candidate in &chosen.candidates {
+        let mut plan = prepare(json!(candidate.angle_deg));
+        let mut stock = standing.clone();
+        let (mut entries, mut seconds) = (0i32, 0.);
+        while let Some(m) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
+            let sweep = crate::stock::SweepOptions::default();
+            let cut = stock.preview_sweep(&mill.prepare().unwrap(), &m, 1., sweep, &NEVER);
+            stock.apply_delta(&cut.unwrap()).unwrap();
+            entries += i32::from(m.kind == MoveKind::Plunge);
+            if let Some(feed) = m.feed_mm_min {
+                seconds += 60. * m.curve.prepare(1e-5).unwrap().length_mm() / feed;
+            }
+        }
+        seen.push((
+            candidate.angle_deg,
+            candidate.entries,
+            entries,
+            candidate.seconds,
+            seconds,
+        ));
+    }
+    // Where a row's end lies right at the distance rows are linked over, the
+    // edge as the grid has it (to a few micrometres) may tell otherwise.
+    let exact = seen.iter().filter(|s| s.1 == f64::from(s.2)).count();
+    assert!(5 * exact >= 4 * seen.len(), "{exact} of {seen:?}");
+    let off = |s: &(f64, f64, i32, Option<f64>, f64)| (s.1 - f64::from(s.2)).abs();
+    assert!(seen.iter().all(|s| off(s) <= 2.), "{seen:?}");
+    assert!(
+        seen.iter().any(|s| s.2 == 1) && seen.iter().any(|s| s.2 > 10),
+        "{seen:?}"
+    );
+    // And the angle taken is the fastest of them.
+    let fastest = seen.iter().map(|s| s.4).fold(f64::INFINITY, f64::min);
+    let taken = seen.iter().find(|s| s.0 == chosen.angle_deg).unwrap();
+    assert!(
+        taken.4 <= 1.03 * fastest,
+        "{} of {seen:?}",
+        chosen.angle_deg
+    );
+}
+
+/// A fine mesh is looked at by an even part of its facets, the same ones however
+/// it is written down.
+#[test]
+fn a_fine_mesh_is_drawn_from_evenly() {
+    let mut facets = vec![];
+    for i in 0..300 {
+        for j in 0..300 {
+            let q = |i: i32, j: i32| [0.1 * f64::from(i), 0.1 * f64::from(j), 1.];
+            facets.push([q(i, j), q(i + 1, j), q(i + 1, j + 1)]);
+        }
+    }
+    for among in [2, 9, 40] {
+        let taken: Vec<&[Vec3; 3]> = facets.iter().filter(|t| drawn(t, among)).collect();
+        for t in &taken {
+            assert!(drawn(&[t[1], t[2], t[0]], among) && drawn(&[t[2], t[1], t[0]], among));
+        }
+        // A ninth of the plate at a time, within four times the scatter of a
+        // draw by lot.
+        let wanted = 10_000. / among as f64;
+        for part in 0..9 {
+            let here = taken.iter().filter(|t| {
+                (t[0][0] / 10.).floor() * 3. + (t[0][1] / 10.).floor() == f64::from(part)
+            });
+            let count = here.count() as f64;
+            assert!(
+                (count - wanted).abs() < 4. * wanted.sqrt() + 1.,
+                "{part}: {count} of {wanted}"
+            );
+        }
+    }
+}
+
+/// The way between runs against a search of every run left each time.
+#[test]
+fn the_nearest_run_left_is_found() {
+    let mut numbers = Numbers(4242);
+    for _ in 0..300 {
+        let rows = 1 + (numbers.next() * 40.) as usize;
+        let mut at = 0.;
+        let places: Vec<f64> = (0..rows)
+            .map(|_| {
+                at += 0.01 + numbers.next();
+                at
+            })
+            .collect();
+        let runs: Vec<Vec<[f64; 2]>> = (0..rows)
+            .map(|_| {
+                let mut t = -5. * numbers.next();
+                (0..(numbers.next() * 4.) as usize)
+                    .map(|_| {
+                        let from = t + 2. * numbers.next();
+                        t = from + 0.1 + 3. * numbers.next();
+                        [from, t]
+                    })
+                    .collect()
+            })
+            .collect();
+        let within = 2. * numbers.next();
+        let mut left: Vec<(usize, [f64; 2])> = (0..rows)
+            .flat_map(|r| runs[r].iter().map(move |run| (r, *run)))
+            .collect();
+        let mut plain = 0;
+        let mut at: Option<(usize, f64)> = None;
+        while !left.is_empty() {
+            let far = |i: usize, end: usize| {
+                at.map_or(if i + end == 0 { -1. } else { 0. }, |(r, t)| {
+                    metallic::hypot(places[r] - places[left[i].0], t - left[i].1[end])
+                })
+            };
+            let (i, end) = (0..left.len())
+                .flat_map(|i| [(i, 0), (i, 1)])
+                .min_by(|a, b| far(a.0, a.1).total_cmp(&far(b.0, b.1)))
+                .unwrap();
+            plain += usize::from(at.is_none() || far(i, end) > within);
+            let (row, run) = left.remove(i);
+            at = Some((row, run[1 - end]));
+        }
+        assert_eq!(entered(&runs, &places, within, false), plain);
+    }
 }

@@ -2627,7 +2627,8 @@ What an angle costs is worked out from the part, without planning a pass:
   Manufacture 49, 2009). With `slope_aware_stepover` the rows keep the ridge
   themselves, and each angle is taken with the rows that option gives it.
 - **Rows and entries.** The runs the rows are cut in, each ending in a turn,
-  follow from the outline of what is cut. A run that is not linked to the one
+  follow from the outline of what is cut. The rows are laid over it and joined by
+  the rule the plan joins them by. A run that is not linked to the one
   before (`link_within_mm`, one-way rows) costs a plunge from the feed height and
   the lift back, at the operation's feeds.
 
