@@ -3592,10 +3592,10 @@ fn roughing_reports_preserve_progress_across_reads_rejections_and_finalization()
         stock.apply_delta(&delta).unwrap();
     }
     // Golden count, with continued entry-helix turns counted as one motion.
-    // Measured with the engagement front (#190, #26). Steered at the whole
-    // width a pass is planned in more, shorter strokes than the 4162 it took
-    // under it, and takes 13% less time.
-    assert_eq!(count - continued_entry_turns(&curves) as u64, 5034);
+    // Measured with the engagement front (#190, #26): 5034 moves with
+    // straight links; the arcs that round the corners between cuts and curve
+    // the links are the rest.
+    assert_eq!(count - continued_entry_turns(&curves) as u64, 6120);
     assert_eq!(observed_layers.len(), 4);
     let drained = serde_json::to_value(plan.report()).unwrap();
     assert_eq!(drained["motions"], count);
