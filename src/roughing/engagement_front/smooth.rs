@@ -25,6 +25,11 @@ use super::*;
 pub(super) const TANGENT_DEG: f64 = 1.;
 /// A corner between two cuts sharper than this is rounded where it can be.
 const CORNER_DEG: f64 = 2.;
+/// How far a rounded corner may leave the path, as a share of the tolerance the
+/// path is fitted to its steps with. The steering grid is cleared along the
+/// steps, so what is planned next is true to the stock only as far as the path
+/// is to them.
+const CORNER_SHARE: f64 = 0.5;
 /// The shortest move a smooth join is made with (mm).
 const SHORTEST: f64 = 0.01;
 /// The smallest radius of a link's arc, as a share of the cutter's radius, and
@@ -33,8 +38,10 @@ const LEAST_TURN: f64 = 0.1;
 const TURN_STEP: f64 = 0.7;
 /// The radius a machine is taken to hold the link's feed round where no path
 /// acceleration says so, as a share of the cutter's radius: what weighs a
-/// longer way against a tighter turn (`Weigh`).
-const HELD_TURN: f64 = 0.5;
+/// longer way against a tighter turn (`Weigh`). Of the shares from a fiftieth to
+/// one this takes the least time on the benchmark's adaptive parts, or close to
+/// it, at every feed from 600 to 6000 mm/min at 500 and 1000 mm/s^2.
+const HELD_TURN: f64 = 0.125;
 /// The curves of one link looked at against the region, and those of them
 /// proven against the committed cuts, at most: for all of it, and to one place
 /// on it while there is a nearer one to go to instead.
@@ -558,7 +565,7 @@ impl EngagementFrontPlan {
     /// The corner where `next` begins rounded by a biarc from a point of the
     /// stroke `before` it (`None`: a move that stays whole, which arrives in
     /// the direction `heading`) to one of `next`, as large as keeps the path
-    /// within the tolerance it is fitted to its points with.
+    /// within half the tolerance it is fitted to its points with (`CORNER_SHARE`).
     ///
     /// A corner of angle w cut off at the distance t each way leaves its tip
     /// t tan(w/4) away, which is how t is chosen; the points the strokes stand
@@ -572,7 +579,7 @@ impl EngagementFrontPlan {
         pts: &[Point],
     ) -> Option<Rounding> {
         let c = self.layer.as_ref().unwrap().g.c;
-        let tolerance = FIT_FRACTION * c;
+        let tolerance = CORNER_SHARE * FIT_FRACTION * c;
         let corner = next.a;
         let angle = turn(heading, next.tangent(false));
         // Something of a stroke is left between the corners at its two ends.
@@ -635,7 +642,7 @@ impl EngagementFrontPlan {
     }
 
     /// Round the corners between the cuts queued since `from`, whose points
-    /// are `pts`, within the tolerance the path is fitted with.
+    /// are `pts`, within half the tolerance the path is fitted with.
     ///
     /// A pass is steered by steps and fitted with lines and arcs as long as its
     /// points allow, so a stroke can overrun the point where the path begins to

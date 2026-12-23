@@ -43,8 +43,9 @@ splits it by the two moves (`cut>link`, a pass's end onto the link that leaves i
 they meet, lines and arcs alike, and reads no planner report (the planner's own count is
 `smooth_links` and `sharp_links`). What remains is the corners of the part, which a wall pass
 turns with a cutter that fits them, and the links no curve was proven for. The modeled tangent
-cycle time does not show all of it: it carries speed only through joints that are tangent to
-the last digit, and stops at every other however slight.
+cycle time shows it at the workload's own feed, which is low: a stop costs v/a. It carries
+speed only through joints that are tangent to the coordinates' last digit, and stops at every
+other however slight.
 
 The stepped and tapered blanks use frozen stock meshes because CAD kernels can
 triangulate an identical planar face differently. The 48-sided boss uses stored

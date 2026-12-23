@@ -692,7 +692,7 @@ no full-width slotting, for hard materials and high-speed toolpaths.
 - **Passes are joined smoothly (#26).** The cutter rolls out of a pass along
   its tangent, travels at depth on lines and arcs that meet along theirs, and
   rolls into the next pass along that one's; corners inside a pass are rounded
-  within the tolerance the path is fitted with. See *Smooth joins* under
+  within half the tolerance the path is fitted with. See *Smooth joins* under
   [3D roughing](#3d-roughing-roughing-restroughing), which is the same planner.
 - **Corner engagement (#25):** for a pocket where a hard angle is required,
   use `AdaptivePocket(..., max_corner_engagement_deg=150)`. The limit
@@ -975,10 +975,13 @@ refused with its location: export the mesh with shared edge vertices
       same from place to place along its route, leaving out the places it can.
       After a descent, where the cutter stands still, it may set out in any
       direction. Radii are tried from the cutter's own down to a tenth of it,
-      and the largest with a proven curve is taken; a curve longer than the
-      straight link by more than the cutter's radius is not (what a smaller
-      turn costs in speed, a longer way costs in time), nor one longer than a
-      link may be before the cutter lifts instead.
+      and of the curves proven the one that takes least time is taken: a
+      longer way costs its length, an arc tighter than the machine holds its
+      feed round costs what it slows to. A curve that takes longer than the
+      straight link with the stops at its corners is not taken, nor one longer
+      than a link may be before the cutter lifts instead. Without
+      `path_acceleration_mm_s2` the machine is taken to hold its feed round an
+      eighth of the cutter's radius for this choice.
     - *What is proven is what a straight link proves, along the curve*: the
       whole of it keeps the cutter inside the region, its contact stays within
       the engagement limit after the cuts committed, what runs at
@@ -988,8 +991,9 @@ refused with its location: export the mesh with shared edge vertices
       corners. The report counts both, per layer: `smooth_links` (tangent from
       pass to pass within a degree) and `sharp_links`.
     - *A corner between two cuts of a pass* of more than 2 degrees is rounded by
-      two arcs tangent to both (a biarc), as large as keeps the path within the
-      quarter of a steering cell it is fitted to its steps with, and proven
+      two arcs tangent to both (a biarc), as large as keeps the path within an
+      eighth of a steering cell of its steps, half of what it is fitted to them
+      with, and proven
       like any stroke (`rounded_corners`). One that is not proven stays. The
       corners of the part's own walls are not touched: a wall pass turns an
       inside corner where its cutter does.
@@ -1000,8 +1004,8 @@ refused with its location: export the mesh with shared edge vertices
       material no tighter than v²/a at `feed_mm_min`: that only takes load off
       the cutter, and what it leaves is another pass's. Links are tried from
       v²/a at their own feed where that is more than the cutter's radius, and
-      may be longer than the straight way by what the machine would travel in
-      the time two stops cost it, 2v²/a. Where the path must turn tighter (the
+      chosen by the time they take at that acceleration: a stop at a corner
+      costs as long as v²/a of travel. Where the path must turn tighter (the
       engagement limit or a wall turns the front away from the material, a
       link has no room, a corner is rounded within the fit) it is kept and the
       move runs at √(a·r), in whole mm/min rounded down, which is what the
