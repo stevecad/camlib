@@ -37,8 +37,14 @@ pub struct AdaptivePocketOperation {
     /// See `RoughingOperation::rapid_descent_clearance_mm`.
     /// The proof is per depth level: a descent into a level below one
     /// already cut is rapid down to this far above what the committed sweeps
-    /// prove clear for the whole tool. None: rapid descent stops at `feed_z_mm`.
+    /// prove clear for the whole tool. None: as near as `feed_z_mm` is to the
+    /// top of the stock. 0: every descent feeds from `feed_z_mm`.
     pub rapid_descent_clearance_mm: Option<f64>,
+    /// See `RoughingOperation::region_first`: finish each separate part of
+    /// the region through its levels before the next (None and true, where
+    /// it is shown to change nothing but the travel), or cut every level
+    /// before the next (false).
+    pub region_first: Option<bool>,
     /// See `RoughingOperation::ramp_clearance_mm`.
     pub ramp_clearance_mm: Option<f64>,
     /// See `RoughingOperation::link_feed_mm_min`.
@@ -46,6 +52,9 @@ pub struct AdaptivePocketOperation {
     pub link_feed_mm_min: Option<f64>,
     /// With `link_feed_mm_min`: see `RoughingOperation::link_chip_thinning`.
     pub link_chip_thinning: bool,
+    /// See `RoughingOperation::path_acceleration_mm_s2`.
+    /// None: no turn is limited.
+    pub path_acceleration_mm_s2: Option<f64>,
 }
 // Keep the public operation wire flat, like Pocket. Explicitly consume strategy
 // fields before Pocket's strict unknown-field validator; serde flatten combined
@@ -60,6 +69,7 @@ impl AdaptivePocketOperation {
             ramp_clearance_mm: self.ramp_clearance_mm,
             link_feed_mm_min: self.link_feed_mm_min,
             link_chip_thinning: self.link_chip_thinning,
+            path_acceleration_mm_s2: self.path_acceleration_mm_s2,
         }
     }
 }
@@ -149,12 +159,19 @@ impl TryFrom<serde_json::Value> for AdaptivePocketOperation {
         let ramp_clearance_mm = optional("ramp_clearance_mm")?;
         let max_corner_engagement_deg = optional("max_corner_engagement_deg")?;
         let link_feed_mm_min = optional("link_feed_mm_min")?;
+        let path_acceleration_mm_s2 = optional("path_acceleration_mm_s2")?;
         let link_chip_thinning = serde_json::from_value(
             fields
                 .remove("link_chip_thinning")
                 .unwrap_or(serde_json::Value::Bool(false)),
         )
         .map_err(|e| format!("link_chip_thinning: {e}"))?;
+        let region_first = serde_json::from_value(
+            fields
+                .remove("region_first")
+                .unwrap_or(serde_json::Value::Null),
+        )
+        .map_err(|e| format!("region_first: {e}"))?;
         let pocket =
             serde_json::from_value(serde_json::Value::Object(fields)).map_err(|e| e.to_string())?;
         Ok(Self {
@@ -164,9 +181,11 @@ impl TryFrom<serde_json::Value> for AdaptivePocketOperation {
             max_engagement_deg,
             max_corner_engagement_deg,
             rapid_descent_clearance_mm,
+            region_first,
             ramp_clearance_mm,
             link_feed_mm_min,
             link_chip_thinning,
+            path_acceleration_mm_s2,
         })
     }
 }
@@ -188,11 +207,15 @@ impl From<AdaptivePocketOperation> for serde_json::Value {
             ("rapid_descent_clearance_mm", op.rapid_descent_clearance_mm),
             ("ramp_clearance_mm", op.ramp_clearance_mm),
             ("link_feed_mm_min", op.link_feed_mm_min),
+            ("path_acceleration_mm_s2", op.path_acceleration_mm_s2),
             ("max_corner_engagement_deg", op.max_corner_engagement_deg),
         ] {
             if let Some(v) = value {
                 fields.insert(name.into(), v.into());
             }
+        }
+        if let Some(on) = op.region_first {
+            fields.insert("region_first".into(), on.into());
         }
         if op.link_chip_thinning {
             fields.insert("link_chip_thinning".into(), true.into());

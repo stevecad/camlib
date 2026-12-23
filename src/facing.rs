@@ -543,17 +543,6 @@ impl FacingPlan {
                 op.tolerance_mm,
             )?
         };
-        if move_depth.is_some() {
-            crate::reach::refuse_levels_as_deep_as_the_flutes(
-                &op.id,
-                assembly,
-                "facing depth",
-                depths,
-                op.stepdown_mm,
-                op.tolerance_mm,
-            )
-            .map_err(|why| format!("invalid facing parameters: {why}"))?;
-        }
         let axis = if op.axis == TraverseAxis::X { 0 } else { 1 };
         let cross = 1 - axis;
         let low = spec.min_mm[axis] - r - op.entry_air_gap_mm - guard;

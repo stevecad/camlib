@@ -181,40 +181,6 @@ impl Section {
 /// How an operation deeper than the flutes is admitted (a plan's report).
 pub(crate) const REACH_PROOF: &str = "every feed move cuts within the flutes, with the neck, shank and holder above the committed stock under them, at the move's lowest tip";
 
-/// How much less than the flutes a level must cut where levels stand under
-/// others (#727). The committed stock's bound of the floor a level leaves is
-/// a sweep's guard and path error above it, and a section over the flutes is
-/// held 16 tolerances and its own path error off that (`MoveDepth::check`):
-/// with levels as deep as the flutes are long, what is over them would stand
-/// on the floor of the level above.
-pub(crate) fn level_guard(tolerance: f64) -> f64 {
-    32. * tolerance
-}
-
-/// Refuses, before any motion, an operation deeper than the flutes whose
-/// levels are as deep as they are long (`level_guard`). `what`: its depth in
-/// the operation's words.
-pub(crate) fn refuse_levels_as_deep_as_the_flutes(
-    operation: &str,
-    tool: &crate::tool::ToolAssembly,
-    what: &str,
-    [top, target]: [f64; 2],
-    stepdown: f64,
-    tolerance: f64,
-) -> Result<(), String> {
-    let flutes = tool.cutter.cutting_length_mm;
-    if stepdown <= flutes - level_guard(tolerance) {
-        return Ok(());
-    }
-    Err(
-        ReachRefusal::cutting_length(operation, &tool.id, top, target, flutes).error(format_args!(
-            "{what} {} exceeds the cutting length {flutes}, and stepdown_mm {stepdown} is as deep as the flutes are long: what is over them would stand on the stock's top or on the floor the level above leaves; use a stepdown_mm of at most {}, or a tool with longer flutes",
-            top - target,
-            flutes - level_guard(tolerance),
-        )),
-    )
-}
-
 /// The depth a feed move actually cuts (issue #161, as #88 for parallel
 /// finishing): where the remaining stock stands higher above an operation's
 /// lowest level than the flutes reach, an operation is admitted move by move
@@ -241,6 +207,7 @@ pub(crate) struct MoveDepth {
     operation: String,
     tool: String,
     cutting_length: f64,
+    cutter_radius: f64,
     sections: Vec<Section>,
     tolerance: f64,
     /// Whether the operation cuts down in levels of its own (`for_levels`).
@@ -303,15 +270,11 @@ impl MoveDepth {
             operation: operation.into(),
             tool: tool.id.clone(),
             cutting_length: tool.cutter.cutting_length_mm,
+            cutter_radius: tool.cutter.diameter_mm / 2.,
             sections,
             tolerance,
             levels: false,
         })
-    }
-    /// Whether a level `cut` deep leaves its floor under the end of the
-    /// flutes at the next one (`level_guard`).
-    pub(crate) fn levels_clear_themselves(&self, cut: f64) -> bool {
-        cut <= self.cutting_length - level_guard(self.tolerance)
     }
     /// Refuse `motion` if a section above the flutes would meet the stock
     /// committed before it. Rapids are left to the clearance heights and
@@ -443,16 +406,16 @@ impl MoveDepth {
         };
         let mut work = u64::MAX;
         for (s, b) in self.sections.iter().zip(blocked.iter_mut()) {
-            if b.is_some()
-                && provable
-                && stock.history_clearance(
-                    motion,
-                    s.radius.at(s.bottom).max(s.radius.at(s.top)),
-                    s.bottom,
-                    &mut work,
-                    cancel,
-                )?
-            {
+            if b.is_none() || !provable {
+                continue;
+            }
+            let radius = s.radius.at(s.bottom).max(s.radius.at(s.top));
+            let clear = if s.bottom == self.cutting_length && radius <= self.cutter_radius {
+                stock.flutes_end_clearance(motion, radius, s.bottom, &mut work, cancel)?
+            } else {
+                stock.history_clearance(motion, radius, s.bottom, &mut work, cancel)?
+            };
+            if clear {
                 *b = None;
             }
         }
@@ -494,7 +457,7 @@ impl MoveDepth {
                 "remove that stock first (roughing), or use an assembly whose {part} stands higher (a longer stickout) or is slimmer"
             ),
             (true, _) => format!(
-                "a pass cuts what stands beside the whole tool, also where it takes only the allowance other passes left: cut it down in levels less deep than the flutes (a smaller stepdown_mm), remove that stock first (roughing), or use a tool whose flutes reach deeper or whose {part} is slimmer than the cutter"
+                "a pass cuts what stands beside the whole tool, also where it takes only the allowance other passes left: cut it down in levels within the flutes (a smaller stepdown_mm), remove that stock first (roughing), or use a tool whose flutes reach deeper or whose {part} is slimmer than the cutter"
             ),
         };
         Err(refusal.error(format_args!(
@@ -553,9 +516,6 @@ impl DepthGate {
     pub(crate) fn after_roughing(mut self) -> Self {
         self.depth.levels = false;
         self
-    }
-    pub(crate) fn depth(&self) -> &MoveDepth {
-        &self.depth
     }
     /// The move held back before, if any: to be admitted before another one
     /// is planned.

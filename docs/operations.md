@@ -24,7 +24,7 @@ machine, so they have no defaults: pass them as keyword arguments.
 | `length_register` | (required) | H (tool length offset) register |
 | `work_offset` | 1 | 1..9 → G54..G59.x |
 | `retract_z_mm` | `clearance_z_mm` | Rapid travel height between passes (Pocket, RestPocket, AdaptivePocket, Roughing, Contour, Chamfer, Facing, TrochoidalSlot, Bore, Parallel, Spiral, Radial, Project, Waterline, Trace) |
-| `feed_z_mm` | `retract_z_mm` | Rapid descent stops here and plunge feed begins; leaving a pass, feed changes to rapid here |
+| `feed_z_mm` | `retract_z_mm` | Rapid descent stops here and plunge feed begins; leaving a pass, feed changes to rapid here. Adaptive clearing goes on at a rapid where the cuts are proven to have emptied the column, to as near what is left as this height is to the stock's top (`rapid_descent_clearance_mm`) |
 | `boundary_tolerance_mm` | 0.01 | Allowed construction error of offset boundaries (Contour, Chamfer, Bore, TrochoidalSlot) |
 | `reverse` | off | Run the passes the other way: Facing and Parallel start each pass from the opposite end, Waterline cuts its contours the other way (`None` = from `cutting_sense`), Contour/Chamfer (`None` = from `cutting_sense`) reverse the loop direction |
 | `one_way` | off | Parallel: cut every row in the same direction instead of alternating (see [Parallel finishing](#parallel-finishing-parallel)); Facing has `mode="one_way"` |
@@ -465,12 +465,13 @@ layers, `AdaptivePocket`, `Parallel` and `Waterline` have their own words on it.
   described under [3D roughing](#3d-roughing-roughing-restroughing): a part over
   the flutes may pass exactly where the cutter has been, and nowhere else. The
   report's `reach_proof` says it is in force.
-- `stepdown_mm` must be less than the cutting length, by 32 `tolerance_mm`: at
-  levels as deep as the flutes are long, what is over them would stand on the
-  floor the level above leaves. That, and a `stepdown_mm` over the cutting
-  length, is refused before any motion. (A `Contour` or a `Trace` takes levels
-  as deep as the flutes where nothing stands over them: round the stock's own
-  outline, or in a pocket cut out before.)
+- `stepdown_mm` is at most the cutting length; more is refused before any
+  motion. At levels as deep as the flutes are long, the shank or neck starts
+  exactly on the floor the level above left, or at the stock's top, and is
+  proven there. Only what is no wider than the cutter and starts where the
+  flutes end may: a holder, or a shank wider than the cutter, has a face that
+  would rub, and must stay clear. (The same in `Roughing` and
+  `AdaptivePocket`.)
 - A pass cuts what stands beside the whole tool, also where it takes only the
   allowance other passes left: one finishing pass at full depth along a wall
   higher than the flutes would leave the allowance above them, or rub it off
@@ -734,6 +735,12 @@ no full-width slotting, for hard materials and high-speed toolpaths.
 - **A pass starts where it meets material**: the stay-down link before it
   goes straight on to the first contact, or as far towards it as that way is
   proven to meet nothing. No cutting move runs through air from end to end.
+  It ends where its contact ends, not at the whole step the steering ran on to.
+- **Passes are joined smoothly (#26).** The cutter rolls out of a pass along
+  its tangent, travels at depth on lines and arcs that meet along theirs, and
+  rolls into the next pass along that one's; corners inside a pass are rounded
+  within half the tolerance the path is fitted with. See *Smooth joins* under
+  [3D roughing](#3d-roughing-roughing-restroughing), which is the same planner.
 - **Corner engagement (#25):** for a pocket where a hard angle is required,
   use `AdaptivePocket(..., max_corner_engagement_deg=150)`. The limit
   (1–170 degrees) applies to horizontal cutting and stay-down links, including
@@ -806,12 +813,20 @@ no full-width slotting, for hard materials and high-speed toolpaths.
   cutter).
 - `cutting_sense`: `"climb"` (default) or `"conventional"` with a clockwise
   spindle.
+- **A region of several separate parts** is cut part by part, each through its
+  levels before the next (#26), by the rule and with the report fields of
+  [3D roughing](#3d-roughing-roughing-restroughing) (`area_order`, and
+  `region_index` and `component_index` on `layers`, which then has an entry for
+  each part of each level). All parts of the first level are looked at for an
+  entry before the first motion, so an area no entry reaches still refuses the
+  pocket before anything is cut. `region_first=False` cuts every level before the
+  next.
 - **Links and entries** take the options `Roughing`'s adaptive clearing has
   (described with their proofs under
-  [3D roughing](#3d-roughing-roughing-restroughing)). All four are unset by
-  default. The link options change feeds only: the path is the same, move
-  for move. The entry options change how the cutter comes down, never a
-  cutting pass.
+  [3D roughing](#3d-roughing-roughing-restroughing)). The link options change
+  feeds only: the path is the same, move for move. The entry options change how
+  the cutter comes down, never a cutting pass. The path acceleration changes
+  passes and links. Unset, each is off, but for the rapid descents.
   - `link_feed_mm_min`: between passes the cutter returns at depth across
     stock it has already cut (a stay-down link). Without this option those
     links run at `feed_mm_min`. With it, each stretch of a link (at most
@@ -831,11 +846,15 @@ no full-width slotting, for hard materials and high-speed toolpaths.
   - `rapid_descent_clearance_mm`: a level below one already cut is entered
     by a rapid down to this far above the height the committed cuts prove
     clear for the whole tool (and above every stock cell bound under it),
-    then the plunge feed. Without it every descent feeds from `feed_z_mm`.
+    then the plunge feed. Unset, it is the distance between the feed height and
+    the top of the stock (#26); 0 feeds every descent from the feed height.
     An entry beside the material it cuts comes down a few stock cells back
     from it and feeds across at depth, which adds a short link.
   - `ramp_clearance_mm`: each helix starts this far above the material it
     meets, never above `feed_z_mm`.
+  - `path_acceleration_mm_s2`: the machine's own acceleration along the path
+    (GRBL `$120`-`$122`, LinuxCNC `MAX_ACCELERATION`). There is no default:
+    unset, no turn is limited. See *Smooth joins*, as above.
   The wall pass is reached like any other pass (a stay-down link, or a
   descent with these options) and enters on its lead-in arc at `feed_mm_min`.
 - `max_stay_down_mm` and `rest_tolerance_mm` do not apply and are refused.
@@ -898,15 +917,41 @@ keeps the exact shadow, as it would with `contour_tolerance_mm` 0, and
 disk of half the cutter's radius are protected too, since the cutter cannot
 enter them (the layer report's `shadow.filled_holes`).
 
-Set `region_first=True` to try roughing two independent enclosed pockets
-one at a time with raster or offset clearing. The mode requires persistent
-pocket footprints, a separating retained perimeter, and clearance for
-the full tool assembly between regions. The exterior runs first, then
-each admitted pocket runs through its normal levels. If the geometry or
-the existing layer preparation cannot prove that ordering, CAMLib uses
-the ordinary depth-by-depth schedule. The optional report field
-`region_first_applied` indicates whether the mode was used. Stock, entry,
-fixture and posted-program checks apply to both schedules.
+**Separate areas are finished one at a time (#26).** Where a layer's region
+falls into several connected parts (pockets in a plate, the ground round a boss
+and the opening in it), cutting layer by layer sends the cutter from one to the
+next on every layer. By default each area is cut through all its layers, the
+step-up layers included, before the next, for every clearing (raster, offset,
+adaptive) and for `RestRoughing`. An area that splits in two deeper down is
+finished one branch at a time, and the areas are visited in the order the
+search behind `HoleOrdering` finds shortest, measured in XY distance.
+
+The material removed and the clearances are those of the layer-by-layer order:
+two parts of layers change places only if
+
+- their regions lie more than two diagonals of a stock cell apart (plus both
+  regions' stated errors and 64 `tolerance_mm`), and
+- no section of the tool assembly wider than the cutter could reach over: with
+  the tip on the later part's floor, each such section stands above the top of
+  the operation's stock, or its extra radius is less than what the regions lie
+  further apart than that.
+
+So a part always waits for the layers above it, and a short or wide holder that
+could meet a neighbour's uncut stock keeps the layers in order.
+[`src/area_order.rs`](../src/area_order.rs) has the proof. Moves are proven and
+checked against the committed stock as before, whatever the order.
+
+The report's `area_order` says what was done: `applied`, the number of `areas`
+and of `pieces` (the separate parts of all the layers), `held_pairs` (pairs
+kept in depth order only for the tool's reach) and, where the layers were kept
+in order, the `reason`. With the areas ordered, `layers` has an entry for each
+piece in the order they are cut, with its `region_index` (the area, counted in
+the order they are cut) and `component_index` (which part of the layer's region
+it is), and `completed_layers` and the planning progress count those entries.
+
+`region_first=False` cuts every layer before the next, as was the default before;
+`True`, which saved jobs may hold, is the default's order.
+`region_first_applied` is reported when either is stated or areas are ordered.
 
 A target mesh whose faces were tessellated separately has hairline seams
 between neighbouring faces (their shared edge is subdivided differently on
@@ -1001,6 +1046,58 @@ refused with its location: export the mesh with shared edge vertices
     deep) it is entry motion as above, or with `StockEdgeEntry(helix=None)`
     the run is left out. Reported per layer as `wall_passes` and
     `wall_passes_skipped`.
+  - **Smooth joins (#26).** A machine slows for a corner in its path, to a stop
+    at a sharp one, and holds its feed v round an arc of radius r while
+    v²/r is within its acceleration. So:
+    - *A link at depth* leaves the pass before along its tangent and meets the
+      next pass (or its lead-in) along its own, on a shortest curve of bounded
+      curvature: arc-line-arc or three arcs, one of the six words of Dubins, "On
+      curves of minimal length with a constraint on average curvature", Amer.
+      J. Math. 79, 1957. A link routed round uncut stock or a wall does the
+      same from place to place along its route, leaving out the places it can.
+      After a descent, where the cutter stands still, it may set out in any
+      direction. Radii are tried from the cutter's own down to a tenth of it,
+      and of the curves proven the one that takes least time is taken: a
+      longer way costs its length, an arc tighter than the machine holds its
+      feed round costs what it slows to. A curve that takes longer than the
+      straight link with the stops at its corners is not taken, nor one longer
+      than a link may be before the cutter lifts instead. Without
+      `path_acceleration_mm_s2` the machine is taken to hold its feed round an
+      eighth of the cutter's radius for this choice.
+    - *What is proven is what a straight link proves, along the curve*: the
+      whole of it keeps the cutter inside the region, its contact stays within
+      the engagement limit after the cuts committed, what runs at
+      `link_feed_mm_min` is empty stretch by stretch, and the pass after it is
+      proven again without the straight way it was planned with.
+    - *Where no such curve is proven the straight link stands*, with its
+      corners. The report counts both, per layer: `smooth_links` (tangent from
+      pass to pass within a degree) and `sharp_links`.
+    - *A corner between two cuts of a pass* of more than 2 degrees is rounded by
+      two arcs tangent to both (a biarc), as large as keeps the path within an
+      eighth of a steering cell of its steps, half of what it is fitted to them
+      with, and proven
+      like any stroke (`rounded_corners`). One that is not proven stays. The
+      corners of the part's own walls are not touched: a wall pass turns an
+      inside corner where its cutter does.
+    - *`path_acceleration_mm_s2`* (opt-in, on `Roughing` with
+      `AdaptiveClearing` and on `AdaptivePocket`; the machine's own along the
+      path, GRBL `$120`-`$122`, LinuxCNC `MAX_ACCELERATION`; no default) bounds
+      how tightly the path turns. Once a pass has cut, it turns towards the
+      material no tighter than v²/a at `feed_mm_min`: that only takes load off
+      the cutter, and what it leaves is another pass's. Links are tried from
+      v²/a at their own feed where that is more than the cutter's radius, and
+      chosen by the time they take at that acceleration: a stop at a corner
+      costs as long as v²/a of travel. Where the path must turn tighter (the
+      engagement limit or a wall turns the front away from the material, a
+      link has no room, a corner is rounded within the fit) it is kept and the
+      move runs at √(a·r), in whole mm/min rounded down, which is what the
+      machine would slow to by itself: so v²/r of every arc and helix is within
+      the acceleration given. The report has their number and length per layer
+      (`turn_limited_moves`, `turn_limited_mm`). Raster and offset clearing
+      refuse the option by name.
+    A path of lines and arcs is tangent-continuous (G1); its curvature steps
+    where an arc begins, so it is not curvature-continuous (G2). A controller
+    that blends moves smooths that within its own tolerance.
   - Every cutting and link move is also checked exactly against the layer
     region before it is emitted, and the run fails rather than emit one that
     does not fit. `omit_empty_cuts` does not apply, the entry
@@ -1043,11 +1140,14 @@ refused with its location: export the mesh with shared edge vertices
     an area has none (for example with `StockEdgeEntry(helix=None)` and an
     enclosed area), naming the area, what was tried and the options. They
     leave no area without an entry, so they list none.
-  With `rapid_descent_clearance_mm`
-  (opt-in, on `Roughing`), a descent into a column that the committed cuts
-  prove clear for the whole tool assembly is rapid down to that far above
-  the proven height, and only the rest is fed; otherwise every entry feeds
-  down from `feed_z_mm` through material already cut. An entry beside the
+  A descent into a column that the committed cuts
+  prove clear for the whole tool assembly is rapid down to
+  `rapid_descent_clearance_mm` above the proven height, and only the rest is
+  fed. Unset (the default, #26) that clearance is the distance between the feed
+  height (`feed_z_mm`, else `retract_z_mm`, else `clearance_z_mm`) and the top
+  of the stock, which is how near the job already lets a rapid come to
+  material; the report gives it. `0` turns it off: every descent then feeds from
+  the feed height, as one without the proof always does. An entry beside the
   material it cuts (where the whole-cell stock bounds still hold that
   material) then plunges a few stock cells back, where the bounds let the
   rapid come lower, and feeds across at depth. With `travel_clearance_mm`
@@ -1137,8 +1237,7 @@ cleared. Further options:
   its passes (#616). Material thinner than the
   radial allowance (or the tolerance) between the part and the stock's face is
   left for finishing like any other allowance, and a layer with no material
-  outside the part has no passes. With independently bounded pockets the region
-  stays the grown stock outline. `engagement_front` plans
+  outside the part has no passes. `engagement_front` plans
   its passes from the committed stock and takes no such option
   (`omit_empty_cuts=True` is refused).
 - `require_part_at_first_depth=True` refuses a first layer above the top of the
@@ -1149,7 +1248,10 @@ cleared. Further options:
   at most `stepup_mm` apart climb back up through that layer's depth, each
   clearing only a band next to the part (the layer's shadow grown by three
   times the cutter radius plus radial allowance, which contains every point
-  the full layer could not reach). The stair a full stepdown leaves on sloped
+  the full layer could not reach). With adaptive clearing a step-up layer goes
+  on from where the layer below it ended: the cutter rises to it in the cut
+  and links on at depth, and lifts out only where no link leads to its first
+  pass (#26; `region_first=False` lifts out after every layer). The stair a full stepdown leaves on sloped
   and stepped walls shrinks to one step-up. Each step-up layer is reported
   with `step_up_of_z_mm`, the full layer it climbs from. Must be positive and
   smaller than `stepdown_mm`. Measured on the roughing test part (2 mm

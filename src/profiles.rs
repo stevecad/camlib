@@ -860,55 +860,6 @@ impl ProfileMotion {
         }
         Ok(blocked.into_iter().map(|(a, b)| (a, b, lift)).collect())
     }
-    /// Refuses, before any motion, levels as deep as the flutes where the
-    /// stock already there stands over them (#727): a level leaves its floor
-    /// where the end of the flutes comes down in the next one, so such a
-    /// contour (or trace) cuts only where nothing stands, as round the
-    /// stock's outline. Shallower levels are left to the check of each move.
-    pub(crate) fn check_levels(
-        &self,
-        depth: &crate::reach::MoveDepth,
-        stock: &crate::stock::Stock,
-        cancel: &impl CancelSignal,
-    ) -> Result<(), String> {
-        let ProfileDepths::Linear { top, target, step } = self.depths else {
-            return Ok(());
-        };
-        // (Where limits stop the tool it goes over; its moves tell.)
-        if self.limits.is_some() {
-            return Ok(());
-        }
-        let s = &self.settings;
-        let depths = if self.ramp_levels.is_empty() {
-            levels(top, target, step, self.passes)
-        } else {
-            self.ramp_levels.clone()
-        };
-        let mut above = top;
-        for z in depths {
-            let cut = above - z;
-            above = z;
-            if depth.levels_clear_themselves(cut) {
-                continue;
-            }
-            for stroke in self.loops.iter().flatten() {
-                depth.check(
-                    &crate::motion::Motion {
-                        id: self.next_id,
-                        operation: s.id.clone(),
-                        tool: s.tool.clone(),
-                        kind: crate::motion::MoveKind::Cut,
-                        curve: stroke.curve(z),
-                        feed_mm_min: Some(s.feed),
-                        axis: Default::default(),
-                    },
-                    stock,
-                    cancel,
-                )?;
-            }
-        }
-        Ok(())
-    }
     /// Events due after the motion just handed out (cutter compensation
     /// on before the lead-in, off before the lead-out).
     pub fn take_events(&mut self) -> Vec<crate::motion::Event> {

@@ -1014,6 +1014,28 @@ impl LeadingOracle {
     }
 }
 
+/// The highest material the frustum's cuts so far left under the 2 mm cutter
+/// at `p`, worked out from the curves alone; the stock's top is Z10, and
+/// beside the stock there is none.
+fn left_under(curves: &[Curve], p: [f64; 2]) -> f64 {
+    let mut top = f64::NEG_INFINITY;
+    for radial in [0., 0.5, 1.] {
+        for i in 0..16 {
+            let angle = TAU * i as f64 / 16.;
+            let q = [p[0] + radial * angle.cos(), p[1] + radial * angle.sin()];
+            if q[0] < 0. || q[0] > 32. || q[1] < 0. || q[1] > 28. {
+                continue;
+            }
+            let height = curves
+                .iter()
+                .map(|c| exact_height(c, q))
+                .fold(10f64, f64::min);
+            top = top.max(height);
+        }
+    }
+    top
+}
+
 #[test]
 fn real_cad_roughing_streams_both_entries_and_preserves_whole_columns_and_every_stock_cell() {
     let cancel = AtomicBool::new(false);
@@ -1052,7 +1074,17 @@ fn real_cad_roughing_streams_both_entries_and_preserves_whole_columns_and_every_
                 current = motion.curve.end();
                 assert!(current[2] >= 2.2 && current[2] <= 12.);
                 if motion.kind == MoveKind::Rapid {
-                    assert!(motion.curve.start()[2] >= 12. && current[2] >= 12.);
+                    let from = motion.curve.start();
+                    if !adaptive || current[2] >= from[2] {
+                        assert!(from[2] >= 12. && current[2] >= 12.);
+                    } else {
+                        // engagement_front comes down through a column the
+                        // cuts emptied at a rapid, to 2 mm (the clearance
+                        // height's own distance from the stock) above it.
+                        assert_eq!([from[0], from[1]], [current[0], current[1]]);
+                        let under = left_under(&curves, [current[0], current[1]]);
+                        assert!(current[2] >= under + 2. - 0.02, "{motion:?} over {under}");
+                    }
                 }
                 certify_part(&motion.curve);
                 if matches!(motion.kind, MoveKind::Retract)
@@ -1072,8 +1104,9 @@ fn real_cad_roughing_streams_both_entries_and_preserves_whole_columns_and_every_
                 let flat = motion.curve.start()[2] == current[2]
                     && !matches!(motion.curve, Curve::Helix { .. });
                 if adaptive && flat && motion.kind != MoveKind::Rapid {
-                    if current[2] < depth - 1e-7 {
-                        // A new layer: nothing is cleared at this depth yet.
+                    if (current[2] - depth).abs() > 1e-7 {
+                        // Another layer, or another area: nothing is cleared
+                        // at this depth there yet.
                         assert!(leading.worst_deg <= limit + 3., "{}", leading.worst_deg);
                         leading = LeadingOracle::new(1., [[0., 0.], [32., 28.]]);
                         depth = current[2];
@@ -1140,8 +1173,9 @@ fn real_cad_roughing_streams_both_entries_and_preserves_whole_columns_and_every_
             plan.finish_report(&cancel).unwrap();
             let r = serde_json::to_value(plan.report()).unwrap();
             let floor = r["target_z_mm"].as_f64().unwrap();
-            assert_eq!(r["completed_layers"], 4);
-            assert_eq!(r["layers"].as_array().unwrap().len(), 4);
+            // Round the frustum and in its opening, four layers each (#26).
+            assert_eq!(r["completed_layers"], 8);
+            assert_eq!(r["layers"].as_array().unwrap().len(), 8);
             eprintln!(
                 "adaptive={adaptive} clockwise={clockwise}: {} moves, edge entries {} (beside the stock {outside}), helices {} ({helices})",
                 curves.len(),
@@ -1228,8 +1262,16 @@ fn engagement_front_frustum_clears_every_layer_without_touching_the_part() {
         assert_eq!(motion.id, history.len() as u64 + 1);
         assert_eq!(motion.curve.start(), current);
         current = motion.curve.end();
-        if motion.kind == MoveKind::Rapid {
-            assert!(motion.curve.start()[2] >= 12. && current[2] >= 12.);
+        if motion.kind == MoveKind::Rapid && current[2] < 12. {
+            // Straight down through a column the cuts emptied, to 2 mm above
+            // what they left: as near as the clearance height (Z12) is to the
+            // stock's top.
+            let from = motion.curve.start();
+            assert_eq!([from[0], from[1]], [current[0], current[1]]);
+            let under = material_top(&history, history.len(), [current[0], current[1]], 0.);
+            assert!(current[2] >= under + 2. - 0.02, "{motion:?} over {under}");
+        } else if motion.kind == MoveKind::Rapid {
+            assert!(motion.curve.start()[2] >= 12.);
         }
         // Independent analytic part certificate (not the planner's region).
         certify_part(&motion.curve);
@@ -1274,7 +1316,17 @@ fn engagement_front_frustum_clears_every_layer_without_touching_the_part() {
     }
     plan.finish_report(&NEVER).unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();
-    assert_eq!(report["completed_layers"], 4);
+    // Round the frustum and in its opening, four layers each, the one
+    // finished before the other (#26).
+    assert_eq!(report["completed_layers"], 8);
+    let areas: Vec<_> = report["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["region_index"].as_u64().unwrap())
+        .collect();
+    assert_eq!(areas, [0, 0, 0, 0, 1, 1, 1, 1]);
+    assert_eq!(report["area_order"]["areas"], 2);
     let mut helices = 0;
     for layer in report["layers"].as_array().unwrap() {
         let clearing = &layer["clearing"];
@@ -1426,10 +1478,17 @@ fn engagement_front_ramps_into_the_enclosed_opening_of_the_frustum() {
     }
     plan.finish_report(&NEVER).unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();
-    assert_eq!(report["completed_layers"], 4);
+    // Round the frustum and in its opening, four layers each.
+    assert_eq!(report["completed_layers"], 8);
     assert_eq!(report["helical_entries"], 0);
     let mut reported_legs = 0;
-    for layer in report["layers"].as_array().unwrap() {
+    let (opening, round): (Vec<_>, Vec<_>) = report["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .partition(|l| l["clearing"].get("ramp_entries").is_some());
+    assert_eq!((opening.len(), round.len()), (4, 4));
+    for layer in opening {
         let clearing = &layer["clearing"];
         assert_eq!(clearing["helical_entries"], 0);
         // One ramp into the opening per layer. What its pass leaves beside
@@ -1716,7 +1775,23 @@ fn engagement_front_rapid_descent_stops_above_proven_cut_stock() {
     );
     assert!(deep > 0);
     assert!(nominal < before);
-    // Opt-in for engagement_front only, and positive.
+    // The default comes as near as the clearance height is to the stock's
+    // top, 2 mm; 0 keeps every rapid at that height, as it was.
+    let lowest = |history: &[camlib::motion::Motion]| {
+        history
+            .iter()
+            .filter(|m| m.kind == MoveKind::Rapid)
+            .map(|m| m.curve.end()[2])
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut off = serde_json::to_value(&base).unwrap();
+    off["operations"][0]["rapid_descent_clearance_mm"] = 0.into();
+    let (fed, slow) = run_engagement_front(&serde_json::from_value(off).unwrap());
+    let (default, _) = run_engagement_front(&base);
+    assert_eq!(lowest(&fed), 12.);
+    assert!((4.2 - 1e-6..12.).contains(&lowest(&default)), "{}", lowest(&default));
+    assert!(before < slow, "{before} against {slow} s");
+    // For engagement_front only, and not negative.
     let edit = |f: &dyn Fn(&mut serde_json::Value)| {
         let mut v = serde_json::to_value(&base).unwrap();
         f(&mut v["operations"][0]);
@@ -1733,7 +1808,7 @@ fn engagement_front_rapid_descent_stops_above_proven_cut_stock() {
         .err()
         .unwrap_or_default()
     };
-    assert!(edit(&|op| op["rapid_descent_clearance_mm"] = 0.0.into()).contains("positive"));
+    assert!(edit(&|op| op["rapid_descent_clearance_mm"] = (-0.5).into()).contains("positive"));
     assert!(
         edit(&|op| {
             op["rapid_descent_clearance_mm"] = 0.5.into();
@@ -2181,6 +2256,9 @@ fn economical_raster_preserves_cuts_whole_part_and_stock_with_half_the_navigatio
         // compared on whole boundary rings (#609 leaves out empty passes by default).
         op.contour_tolerance_mm = Some(0.);
         op.omit_empty_cuts = Some(false);
+        // And with every layer cut before the next (#26): the frozen counts
+        // and the rings found by their place in a layer are of that order.
+        op.region_first = Some(false);
         if angle != 0. {
             for triangle in std::sync::Arc::make_mut(&mut op.target.triangles) {
                 for p in triangle {
@@ -2297,10 +2375,10 @@ fn offset_roughing_preserves_whole_part_and_every_stock_cell_with_complete_reach
         }
         let run = scheduled_run(&manifest);
         assert_eq!(run.report["clearing"], "offset");
-        assert_eq!(
-            run.report["completed_layers"],
-            if floor == 0. { 5 } else { 4 }
-        );
+        // Round the frustum and in its opening (#26): four layers each to
+        // Z2, and to Z0 five round it and the three over the base in it.
+        assert_eq!(run.report["completed_layers"], 8);
+        assert_eq!(run.report["region_first_applied"], true);
         let target = run.report["target_z_mm"].as_f64().unwrap();
         for layer in run.report["layers"].as_array().unwrap() {
             let r = &layer["clearing"];
@@ -3466,13 +3544,20 @@ fn smaller_rest_rougher(offset: bool, clockwise: bool) {
         }
         plan.finish_report(&cancel).unwrap();
         let report = serde_json::to_value(plan.report()).unwrap();
-        assert_eq!(report["completed_layers"], 4);
+        // Round the frustum and in its opening, four layers each (#26).
+        assert_eq!(report["completed_layers"], 8);
         if offset {
             assert!(!rest || checked_arc_receipt);
             assert!(arcs > 0, "rest={rest}: lost analytic contours");
-            for layer in report["layers"].as_array().unwrap() {
+            // The rings round the frustum turn its corners on arcs; those in
+            // the square opening have none to turn.
+            let arcs_at = |l: &serde_json::Value| {
+                l["clearing"]["offset"]["arc_strokes"].as_u64().unwrap()
+            };
+            let layers = report["layers"].as_array().unwrap();
+            assert!(layers.iter().filter(|l| arcs_at(l) > 0).count() >= 4);
+            for layer in layers {
                 let clearing = &layer["clearing"];
-                assert!(clearing["offset"]["arc_strokes"].as_u64().unwrap() > 0);
                 assert_eq!(clearing["routing"]["reversed_rasters"], 0);
                 assert!(!clearing["rest_query_work_exhausted"].as_bool().unwrap());
                 if rest {
@@ -3537,6 +3622,10 @@ fn roughing_reports_preserve_progress_across_reads_rejections_and_finalization()
     // The golden counts below were taken with the exact shadow.
     if let Operation::Roughing(op) = &mut m.operations[0] {
         op.contour_tolerance_mm = Some(0.);
+        // And with every layer cut before the next and every descent fed
+        // (#26): off is off, move for move.
+        op.region_first = Some(false);
+        op.rapid_descent_clearance_mm = Some(0.);
     }
     let tool = m.tools[0].prepare().unwrap();
     let mut stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
@@ -3592,10 +3681,10 @@ fn roughing_reports_preserve_progress_across_reads_rejections_and_finalization()
         stock.apply_delta(&delta).unwrap();
     }
     // Golden count, with continued entry-helix turns counted as one motion.
-    // Measured with the engagement front (#190, #26). Steered at the whole
-    // width a pass is planned in more, shorter strokes than the 4162 it took
-    // under it, and takes 13% less time.
-    assert_eq!(count - continued_entry_turns(&curves) as u64, 5034);
+    // Measured with the engagement front (#190, #26): 5034 moves with
+    // straight links; the arcs that round the corners between cuts and curve
+    // the links are the rest.
+    assert_eq!(count - continued_entry_turns(&curves) as u64, 6164);
     assert_eq!(observed_layers.len(), 4);
     let drained = serde_json::to_value(plan.report()).unwrap();
     assert_eq!(drained["motions"], count);
@@ -3985,16 +4074,24 @@ fn step_up_layers_climb_each_stepdown_and_cut_the_wall_stair_without_touching_th
 
         // Schedule: each full layer, then its step-ups climbing back up,
         // evenly spaced at most 0.5 apart and below the layer above it.
+        // Each area for itself (#26): round the frustum, and in its opening.
         let layers = run.report["layers"].as_array().unwrap();
-        let full: Vec<f64> = base.report["layers"]
+        let area = |l: &serde_json::Value| l["region_index"].as_u64().unwrap();
+        let full: Vec<(u64, f64)> = base.report["layers"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|l| l["tip_z_mm"].as_f64().unwrap())
+            .map(|l| (area(l), l["tip_z_mm"].as_f64().unwrap()))
             .collect();
+        assert_eq!(full.len(), 8);
         let mut above = 10.;
         let mut index = 0;
-        for &z in &full {
+        let mut last_area = 0;
+        for &(of, z) in &full {
+            if of != last_area {
+                (last_area, above) = (of, 10.);
+            }
+            assert_eq!(area(&layers[index]), of);
             assert_eq!(layers[index]["tip_z_mm"].as_f64().unwrap(), z);
             assert!(layers[index].get("step_up_of_z_mm").is_none());
             index += 1;
@@ -4102,12 +4199,13 @@ fn engagement_front_clears_thin_remnants_from_the_side_not_by_helix() {
         }
     }
     assert!(starts.len() > 1);
-    for c in &starts[1..] {
-        assert!(
-            (13.0..=19.0).contains(&c[0]) && (11.0..=17.0).contains(&c[1]),
-            "helix at {c:?} outside the enclosed opening; helices {starts:?}"
-        );
-    }
+    // (The opening may be cut before what lies round the frustum, #26, so
+    // that first entry need not be the first helix.)
+    let outside = starts
+        .iter()
+        .filter(|c| !((13.0..=19.0).contains(&c[0]) && (11.0..=17.0).contains(&c[1])))
+        .count();
+    assert!(outside <= 1, "helices outside the enclosed opening: {starts:?}");
 }
 
 #[test]
@@ -4128,10 +4226,9 @@ fn engagement_front_links_feed_fast_only_through_cleared_air() {
         if motion.kind != MoveKind::Link {
             continue;
         }
-        let Curve::Line { start, end } = motion.curve else {
-            continue;
-        };
-        let length = (end[0] - start[0]).hypot(end[1] - start[1]);
+        // A line or an arc (#26).
+        let start = motion.curve.start();
+        let length = motion.curve.prepare(1e-5).unwrap().length_mm();
         if motion.feed_mm_min != Some(5000.) {
             assert_eq!(motion.feed_mm_min, Some(cutting));
             slow += length;
@@ -4140,11 +4237,8 @@ fn engagement_front_links_feed_fast_only_through_cleared_air() {
         fast += length;
         let n = (length / 0.1).ceil() as usize;
         for k in 0..=n {
-            let t = k as f64 / n.max(1) as f64;
-            let p = [
-                start[0] + (end[0] - start[0]) * t,
-                start[1] + (end[1] - start[1]) * t,
-            ];
+            let p = position(&motion.curve, k as f64 / n.max(1) as f64);
+            let p = [p[0], p[1]];
             let top = material_top(&history, i, p, 0.);
             assert!(
                 top <= start[2] + 1e-6,
@@ -4222,8 +4316,52 @@ fn engagement_front_thins_link_feed_only_as_far_as_the_chip_allows() {
         if motion.kind != MoveKind::Link || feed <= cutting {
             continue;
         }
+        if let Curve::Arc { start, sweep_rad, .. } = motion.curve {
+            // A smooth link's arc (#26): at poses 0.05 mm apart, the points of
+            // the rim's leading half, 0.008 mm apart, that lie in material. A tooth at the angle t from the heading there has the
+            // lateral offset r sin(t). (Nothing is taken off for what the
+            // move itself has cut by then.)
+            let length = motion.curve.prepare(1e-5).unwrap().length_mm();
+            let poses = (length / 0.05).ceil() as usize;
+            let mut lateral = r;
+            for k in 0..=poses {
+                let p = position(&motion.curve, k as f64 / poses as f64);
+                let (o, _) = circle(&motion.curve).unwrap();
+                let heading =
+                    (p[1] - o[1]).atan2(p[0] - o[0]) + sweep_rad.signum() * PI / 2.;
+                for j in 0..=400 {
+                    let t = PI * (j as f64 / 400. - 0.5);
+                    if (r * t.sin()).abs() >= lateral {
+                        continue;
+                    }
+                    let q = [p[0] + r * (heading + t).cos(), p[1] + r * (heading + t).sin()];
+                    if q[0] < 0. || q[0] > 32. || q[1] < 0. || q[1] > 28. {
+                        continue;
+                    }
+                    if history[..i]
+                        .iter()
+                        .filter(|old| old.kind != MoveKind::Rapid)
+                        .all(|old| exact_height(&old.curve, q) > start[2] + 1e-6)
+                    {
+                        lateral = (r * t.sin()).abs();
+                    }
+                }
+            }
+            if lateral < r {
+                let chip = feed * factor(r - (lateral - 0.01).max(0.));
+                worst = worst.max(chip / limit);
+                assert!(
+                    chip <= limit * (1. + 1e-9),
+                    "arc link {i} at {feed} mm/min meets material {lateral:.3} mm off its heading"
+                );
+            }
+            if feed < 5000. {
+                thinned += length;
+            }
+            continue;
+        }
         let Curve::Line { start, end } = motion.curve else {
-            panic!("link {i} is not a line");
+            panic!("link {i} is neither a line nor an arc");
         };
         let (dx, dy) = (end[0] - start[0], end[1] - start[1]);
         let length = dx.hypot(dy);

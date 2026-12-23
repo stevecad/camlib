@@ -1285,7 +1285,7 @@ fn simplify_boundary(b: &mut Boundary) {
 pub(crate) fn norm(a: Point, b: Point) -> f64 {
     metallic::hypot(a[0] - b[0], a[1] - b[1])
 }
-fn point_segment(p: Point, a: Point, b: Point) -> f64 {
+pub(crate) fn point_segment(p: Point, a: Point, b: Point) -> f64 {
     let d = [b[0] - a[0], b[1] - a[1]];
     let t = if a == b {
         0.
@@ -1306,7 +1306,7 @@ fn on_arc(p: Point, s: Stroke) -> bool {
     };
     travel <= sweep.abs() + 1e-12 || TAU - travel <= 1e-12
 }
-fn point_arc(p: Point, s: Stroke) -> f64 {
+pub(crate) fn point_arc(p: Point, s: Stroke) -> f64 {
     let (c, _) = s.arc.unwrap();
     let d = norm(p, c);
     let r = norm(s.a, c);
@@ -1669,6 +1669,9 @@ pub struct PocketPlan {
     /// A pocket deeper than the flutes (#727): what each feed move really
     /// cuts is checked against the committed stock, before it is handed out.
     move_depth: Option<crate::reach::DepthGate>,
+    /// Whether the cutter comes from the retract height of the area before,
+    /// and goes to that of the area after (`join_areas`).
+    joined: [bool; 2],
 }
 
 impl PocketPlan {
@@ -1788,17 +1791,6 @@ impl PocketPlan {
         )?;
         // What a rest pocket's levels leave over the flutes is the larger
         // tool's to have cleared: only its moves can tell.
-        if gate.is_some() && plan.operation.rest_tolerance_mm.is_none() {
-            crate::reach::refuse_levels_as_deep_as_the_flutes(
-                &plan.operation.id,
-                assembly,
-                "pocket depth",
-                [plan.operation.top_z_mm, target],
-                plan.operation.stepdown_mm,
-                plan.operation.tolerance_mm,
-            )
-            .map_err(|why| format!("invalid pocket parameters: {why}"))?;
-        }
         plan.report.reach_proof = gate.as_ref().map(|_| crate::reach::REACH_PROOF);
         plan.move_depth = gate;
         Ok(plan)
@@ -1808,12 +1800,14 @@ impl PocketPlan {
     /// its raster passes are never cut, so a `RampEntry` is not checked
     /// against them, and it admits its own entries and lists the areas no
     /// entry reaches (#310) instead of refusing them here.
+    /// `depth_reserve_mm`: as `prepare_layer`'s.
     pub(crate) fn prepare_region_guides(
         op: PocketOperation,
         assembly: &ToolAssembly,
         stock: &StockSpec,
         initial: Vec3,
         first_motion_id: u64,
+        depth_reserve_mm: f64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
         Self::prepare_core(
@@ -1824,7 +1818,7 @@ impl PocketPlan {
             first_motion_id,
             GuideMode::Region,
             0.,
-            0.,
+            depth_reserve_mm,
             false,
             cancel,
         )
@@ -1941,7 +1935,8 @@ impl PocketPlan {
             (
                 per_move_depth
                     || cutter.shape.indexable().is_some()
-                    || op.top_z_mm - target <= cutter.cutting_length_mm,
+                    || op.top_z_mm - target - depth_reserve_mm
+                        <= cutter.cutting_length_mm + reserve_slack(depth_reserve_mm),
                 crate::reach::ReachRefusal::cutting_length(
                     &op.id,
                     &op.tool,
@@ -2319,6 +2314,7 @@ impl PocketPlan {
             stock_top: None,
             entry_margin_mm: 0.,
             move_depth: None,
+            joined: [false; 2],
         };
         // Independent proof of the constructed path: every planned cutter-centre
         // stroke must keep radius + allowance (+ source error and guards) from
@@ -3019,7 +3015,12 @@ impl PocketPlan {
             || self.position != self.initial
             || first_id == 0
             || initial.iter().any(|x| !x.is_finite() || x.abs() > 1e6)
-            || initial[2] < self.operation.clearance_z_mm
+            || initial[2]
+                < if self.joined[0] {
+                    self.operation.retract_z()
+                } else {
+                    self.operation.clearance_z_mm
+                }
             || envelope != self.stock_spec
             || stock.max_mm[2] < self.stock_spec.max_mm[2]
         {
@@ -3030,6 +3031,13 @@ impl PocketPlan {
         self.next_id = first_id;
         self.stock_spec = stock.clone();
         Ok(())
+    }
+    /// One of an operation's areas, cut one after the other (#26): it is
+    /// come to from the retract height of the area `before`, and left at it
+    /// for the area `after`, as the parts of one region are. Without them it
+    /// starts and ends at the clearance height.
+    pub(crate) fn join_areas(&mut self, before: bool, after: bool) {
+        self.joined = [before, after];
     }
     pub(crate) fn guide_strokes(&self) -> &[Stroke] {
         &self.strokes
@@ -3466,7 +3474,12 @@ impl PocketPlan {
                 return Err("rest generation cancelled; prefix remains partial".into());
             }
             if self.pass == self.report.depth_passes || self.strokes.is_empty() {
-                self.queue_lift(self.position, self.operation.clearance_z_mm);
+                let to = if self.joined[1] {
+                    self.operation.retract_z()
+                } else {
+                    self.operation.clearance_z_mm
+                };
+                self.queue_lift(self.position, to);
                 self.finished = true;
             } else {
                 let z = (self.operation.top_z_mm

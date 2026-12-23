@@ -662,17 +662,6 @@ impl SlotPlan {
             0.,
             op.tolerance_mm,
         )?;
-        if move_depth.is_some() {
-            crate::reach::refuse_levels_as_deep_as_the_flutes(
-                &op.id,
-                assembly,
-                "slot depth",
-                depths,
-                op.stepdown_mm,
-                op.tolerance_mm,
-            )
-            .map_err(|why| format!("invalid trochoidal slot parameters: {why}"))?;
-        }
         let radius = op.width_mm / 2. - r - guard;
         let a = radius + r;
         let half_phi = op.max_engagement_deg.to_radians() / 2.;

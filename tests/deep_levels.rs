@@ -901,6 +901,50 @@ fn a_holder_that_would_meet_the_stocks_top_is_refused_naming_it() {
 }
 
 #[test]
+fn levels_as_deep_as_the_flutes_are_long_are_taken() {
+    // What is over the flutes starts exactly at the stock's top on the first
+    // level and on the floor of the level above on the others.
+    let helix = json!({"entry": {"kind": "helix", "angle_rad": 3f64.to_radians()}});
+    let spiral = json!({"path_strategy": "spiral"});
+    let mut ops = four().to_vec();
+    ops.push(("pocket, helix", with(ops[0].1.clone(), helix)));
+    ops.push(("bore, spiral", with(ops[3].1.clone(), spiral)));
+    for (name, op) in ops {
+        for (part, slimmer) in [("shank", None), ("neck", Some(0.25))] {
+            let name = format!("{name}, {part}");
+            // Three levels of 8 mm; and 9.7, which no binary number is, with
+            // a last level that is less.
+            for step in [8., 9.7] {
+                let op = with(op.clone(), json!({"stepdown_mm": step}));
+                let run = run(op, &mill(step, slimmer, 34.)).unwrap_or_else(|(why, _)| panic!("{name}, {step}: {why}"));
+                assert!(run.report["reach_proof"].is_string(), "{name}");
+                assert!(run.moves.iter().any(|m| m.curve.end()[2] == FLOOR), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_part_with_a_face_may_not_stand_where_the_flutes_end_may() {
+    // At the second level a holder 16 mm over the tip comes down exactly to
+    // the stock's top: it would rub on it. So would a shank wider than the
+    // cutter on the floor above.
+    let slim = |mut t: ToolAssembly| {
+        t.cutter.shank_diameter_mm = 10.;
+        t
+    };
+    for (name, op) in four() {
+        for (limit, tool) in [
+            (ReachLimit::Holder, mill(FLUTES, None, 16.)),
+            (ReachLimit::Shank, slim(mill(8., None, 34.))),
+        ] {
+            let (why, _) = run(op.clone(), &tool).err().unwrap_or_else(|| panic!("{name}, {limit:?}"));
+            assert_eq!(ReachRefusal::parse(&why).unwrap().limit, limit, "{name}: {why}");
+        }
+    }
+}
+
+#[test]
 fn a_pass_deeper_than_the_flutes_in_solid_stock_is_refused_before_any_motion() {
     for (name, op) in four() {
         for (part, tool) in mills() {
@@ -910,20 +954,6 @@ fn a_pass_deeper_than_the_flutes_in_solid_stock_is_refused_before_any_motion() {
                 .unwrap();
             assert!(why.contains("stepdown_mm 24") && why.contains("cutting length 10"), "{why}");
             assert!(moves.is_empty(), "{name}, {part}");
-            // Levels as deep as the flutes are long: what is over them would
-            // stand on the floor the level above leaves.
-            let (why, moves) = run(with(op.clone(), json!({"stepdown_mm": 10.})), &tool)
-                .err()
-                .unwrap();
-            assert!(moves.is_empty(), "{name}, {part}: {why}");
-            assert!(why.contains("stepdown_mm"), "{why}");
-            let r = ReachRefusal::parse(&why).unwrap_or_else(|| panic!("{name}: {why}"));
-            let expected = match (name, part) {
-                ("contour", "shank") => ReachLimit::Shank,
-                ("contour", _) => ReachLimit::Neck,
-                _ => ReachLimit::CuttingLength,
-            };
-            assert_eq!(r.limit, expected, "{name}, {part}: {why}");
         }
     }
 }

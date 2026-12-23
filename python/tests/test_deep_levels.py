@@ -173,11 +173,15 @@ class DeepLevels(unittest.TestCase):
             with self.subTest(make.__name__, step=24):
                 with self.assertRaisesRegex(SimulationError, "stepdown_mm 24.*cutting length 10"):
                     run(tool, make(tool, step=24))
-            with self.subTest(make.__name__, step=10):
-                with self.assertRaisesRegex(ReachRefused, "stepdown_mm") as caught:
-                    run(tool, make(tool, step=10))
-                limit = "shank" if make is contour else "cutting_length"
-                self.assertEqual(caught.exception.refusal.limit, limit)
+
+    def test_levels_as_deep_as_the_flutes_are_long_are_taken(self):
+        for make in FOUR:
+            for slimmer in (0, 0.25):
+                with self.subTest(make.__name__, slimmer=slimmer):
+                    tool = mill(slimmer, flutes=8)
+                    _, (report,), _, statuses = run(tool, make(tool))
+                    self.assertEqual(statuses, {"clear"})
+                    self.assertIn("reach_proof", report)
 
     def test_a_depth_within_the_flutes_is_as_it_was(self):
         for make in FOUR:

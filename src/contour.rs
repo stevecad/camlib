@@ -369,8 +369,7 @@ impl ContourPlan {
     /// Plans against the stock the earlier operations left (#727), which
     /// matters to a contour deeper than the flutes alone: the kept material
     /// is taken to stand as high as that stock does, not to the top of the
-    /// original one, and levels as deep as the flutes are long are refused
-    /// here where the stock stands over them.
+    /// original one.
     pub fn prepare_with_stock(
         op: ContourOperation,
         assembly: &ToolAssembly,
@@ -380,11 +379,7 @@ impl ContourPlan {
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
         let spec = stock.spec();
-        let plan = Self::prepare_over(op, assembly, spec, Some(stock), initial, first_id, cancel)?;
-        if let Some(gate) = &plan.move_depth {
-            plan.motion.check_levels(gate.depth(), stock, cancel)?;
-        }
-        Ok(plan)
+        Self::prepare_over(op, assembly, spec, Some(stock), initial, first_id, cancel)
     }
     fn prepare_over(
         op: ContourOperation,

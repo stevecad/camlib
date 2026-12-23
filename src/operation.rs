@@ -271,12 +271,9 @@ impl OperationPlan {
             Operation::Chamfer(p) => Ok(Self::Chamfer(Box::new(ChamferPlan::prepare_with_stock(
                 p, tool, stock, initial, first_id, cancel,
             )?))),
-            // Deeper than the flutes, a contour or trace reads what stands
-            // over them from the stock (#727).
+            // Deeper than the flutes, a contour reads how high the material it
+            // keeps stands from the stock (#727).
             Operation::Contour(p) => Ok(Self::Contour(Box::new(ContourPlan::prepare_with_stock(
-                p, tool, stock, initial, first_id, cancel,
-            )?))),
-            Operation::Trace(p) => Ok(Self::Trace(Box::new(TracePlan::prepare_with_stock(
                 p, tool, stock, initial, first_id, cancel,
             )?))),
             // Rest finishing reads the stock left by the operations before.

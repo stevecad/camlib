@@ -2286,7 +2286,12 @@ class Roughing:
     clearing_tolerance_mm: float | None = None
     require_part_at_first_depth: bool = False
     omit_empty_cuts: bool | None = None
-    region_first: bool = field(default=False, kw_only=True)
+    # Finish each separate area through its layers before the next, wherever
+    # that is shown to change only the travel between them (the report's
+    # area_order says how many areas, or why not), and let AdaptiveClearing's
+    # step-up layers go on from the layer below without a lift. None and True:
+    # yes. False: every layer is cut before the next.
+    region_first: bool | None = field(default=None, kw_only=True)
     rest_tolerance_mm: float | None = None
     # See Pocket.retract_z_mm/feed_z_mm. Raster, offset and engagement_front.
     retract_z_mm: float | None = None
@@ -2301,7 +2306,9 @@ class Roughing:
     stepup_mm: float | None = None
     # engagement_front only: a descent into a column the committed sweeps
     # prove clear for the whole tool is rapid down to this far above the
-    # proven height, then fed. None: rapid descent stops at feed_z_mm.
+    # proven height, then fed. None: the distance between feed_z_mm (else
+    # retract_z_mm, else clearance_z_mm) and the top of the stock. 0: every
+    # descent feeds from there. Without that proof a descent always does.
     rapid_descent_clearance_mm: float | None = None
     # engagement_front only: a rapid between passes travels this far above
     # the whole-cell stock bounds any tool section can meet over the
@@ -2326,6 +2333,14 @@ class Roughing:
     # the one at feed_mm_min and the clearing's radial engagement; capped at
     # link_feed_mm_min.
     link_chip_thinning: bool = False
+    # AdaptiveClearing only: the machine's own acceleration along the path
+    # (mm/s^2; GRBL $120-$122, LinuxCNC MAX_ACCELERATION; no default). It holds
+    # the feed v round a radius r only while v^2 / r is within it. Passes turn
+    # towards the material no tighter than v^2 / a, links turn no tighter than
+    # that at their own feed where such a curve is proven, and a move on a
+    # tighter arc runs at sqrt(a r), which the machine would slow to by itself
+    # (reported: turn_limited_moves, turn_limited_mm). None: no turn is limited.
+    path_acceleration_mm_s2: float | None = field(default=None, kw_only=True)
     # 'climb' (the default) or 'conventional' milling with a clockwise
     # spindle, along the part's walls, as Pocket and Contour. With
     # AdaptiveClearing it is the clearing's cutting_sense (state it once).
@@ -2367,8 +2382,10 @@ class Roughing:
             raise ValueError(
                 'omit_empty_cuts must be a boolean or None (raster and offset clearing leave out empty passes)'
             )
-        if self.region_first is False:
+        if self.region_first is None:
             result.pop('region_first')
+        elif type(self.region_first) is not bool:
+            raise ValueError('region_first must be a boolean or None (areas are finished one at a time)')
         if self.omit_empty_cuts is None:
             result.pop('omit_empty_cuts')
         if self.clearing_tolerance_mm is None:
@@ -2383,6 +2400,7 @@ class Roughing:
             'travel_clearance_mm',
             'ramp_clearance_mm',
             'link_feed_mm_min',
+            'path_acceleration_mm_s2',
         ):
             if result[key] is None:
                 result.pop(key)
@@ -2539,9 +2557,10 @@ class AdaptivePocket(Pocket):
     max_stay_down_mm and rest_tolerance_mm do not apply; the
     direction is cutting_sense ('climb' by default, or 'conventional').
 
-    The entry and link options are the ones Roughing's
-    adaptive clearing has. All are unset by default. The link options change
-    feeds only; the entry options change descents, never a cutting pass:
+    The entry, link and path options are the ones Roughing's
+    adaptive clearing has. The link options change feeds only; the entry
+    options change descents, never a cutting pass; the path acceleration
+    changes passes and links. Unset, each is off, but for the rapid descents:
 
     - link_feed_mm_min: stay-down links at depth (the returns between passes)
       feed at this rate wherever the committed stock bounds prove the whole
@@ -2555,9 +2574,29 @@ class AdaptivePocket(Pocket):
       prove clear for the whole tool (a level below one already cut) is rapid
       down to this far above the proven height, then fed; an entry beside
       the material it cuts descends a few stock cells back and feeds across at
-      depth. None: rapid descent stops at feed_z_mm.
+      depth. None: the distance between feed_z_mm (else retract_z_mm, else
+      clearance_z_mm) and the top of the stock. 0: every descent feeds from
+      there, as one without that proof always does.
     - ramp_clearance_mm: each helical entry starts this far above the
       material its bore meets (never above feed_z_mm). None: at that material.
+    - path_acceleration_mm_s2: the machine's own acceleration along the path
+      (GRBL ``$120``-``$122``, LinuxCNC ``MAX_ACCELERATION``; no default). It
+      holds the feed v round a radius r only while v^2 / r is within it.
+      Passes turn towards the material no tighter than v^2 / a, links turn no
+      tighter than that at their own feed where such a curve is proven, and a
+      move on a tighter arc runs at sqrt(a r), which the machine would slow to
+      by itself; each level's report has their length (turn_limited_mm).
+      None: no turn is limited.
+
+    A region of several separate parts is cut part by part, each through its
+    levels before the next (region_first, None or True), where that is shown to
+    change only the travel between them: a holder that could reach a part still
+    standing keeps the levels in order, and the report's area_order says so.
+    region_first=False cuts every level before the next.
+
+    Links at depth leave a pass along its tangent and meet the next one along
+    its own, where such a curve is proven as a straight link is; each level's
+    report counts those that are (smooth_links) and are not (sharp_links).
     """
 
     max_engagement_deg: float = 90
@@ -2571,6 +2610,8 @@ class AdaptivePocket(Pocket):
     # links link_chip_thinning thins.
     link_chip_thinning: bool = False
     max_corner_engagement_deg: float | None = field(default=None, kw_only=True)
+    path_acceleration_mm_s2: float | None = field(default=None, kw_only=True)
+    region_first: bool | None = field(default=None, kw_only=True)
 
     def to_dict(self):
         pocket = {
@@ -2605,13 +2646,23 @@ class AdaptivePocket(Pocket):
         if self.cutting_sense is not None:
             result["cutting_sense"] = self.cutting_sense
         # Written only when set: a job without them is the job it was.
-        for key in ("rapid_descent_clearance_mm", "ramp_clearance_mm", "link_feed_mm_min", "max_corner_engagement_deg"):
+        for key in (
+            "rapid_descent_clearance_mm",
+            "ramp_clearance_mm",
+            "link_feed_mm_min",
+            "max_corner_engagement_deg",
+            "path_acceleration_mm_s2",
+        ):
             if getattr(self, key) is not None:
                 result[key] = getattr(self, key)
         if type(self.link_chip_thinning) is not bool:
             raise ValueError("link_chip_thinning must be a boolean")
         if self.link_chip_thinning:
             result["link_chip_thinning"] = True
+        if self.region_first is not None:
+            if type(self.region_first) is not bool:
+                raise ValueError("region_first must be a boolean or None (areas are finished one at a time)")
+            result["region_first"] = self.region_first
         return result
 
 

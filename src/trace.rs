@@ -198,23 +198,6 @@ pub(crate) fn strokes(path: &TracePath, guard: f64) -> Result<(Vec<Stroke>, bool
 }
 
 impl TracePlan {
-    /// Plans against the stock the earlier operations left (#727): levels as
-    /// deep as the flutes are long are refused here where it stands over
-    /// them.
-    pub fn prepare_with_stock(
-        op: TraceOperation,
-        assembly: &ToolAssembly,
-        stock: &Stock,
-        initial: Vec3,
-        first_id: u64,
-        cancel: &impl CancelSignal,
-    ) -> Result<Self, String> {
-        let plan = Self::prepare(op, assembly, stock.spec(), initial, first_id, cancel)?;
-        if let Some(gate) = &plan.move_depth {
-            plan.motion.check_levels(gate.depth(), stock, cancel)?;
-        }
-        Ok(plan)
-    }
     pub fn prepare(
         op: TraceOperation,
         assembly: &ToolAssembly,

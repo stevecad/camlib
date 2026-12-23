@@ -1434,17 +1434,6 @@ impl BorePlan {
             guard,
             op.tolerance_mm,
         )?;
-        if move_depth.is_some() {
-            crate::reach::refuse_levels_as_deep_as_the_flutes(
-                &op.id,
-                assembly,
-                "bore depth",
-                depths,
-                op.stepdown_mm,
-                op.tolerance_mm,
-            )
-            .map_err(|why| format!("invalid bore parameters: {why}"))?;
-        }
         let layers = ((spec.max_mm[2] - target) / op.stepdown_mm).ceil() as usize;
         let rings = (rough / step).ceil() as usize;
         if layers == 0 || rings == 0 {
