@@ -2618,6 +2618,7 @@ struct PassMark {
     report: EngagementFrontReport,
     position: [f64; 3],
     heading: Option<Point>,
+    at_wall: bool,
 }
 
 type Pending = (Curve, MoveKind, Option<f64>);
@@ -5438,7 +5439,10 @@ impl EngagementFrontPlan {
             return Ok(false);
         }
         // (An interrupted search is asked again.)
-        let stepped = self.off_wall(stock, cancel)?;
+        let mark = self.checkpoint();
+        let stepped = self
+            .off_wall(stock, cancel)
+            .inspect_err(|_| self.rollback(&mark))?;
         self.at_wall = false;
         Ok(stepped)
     }
@@ -5949,6 +5953,7 @@ impl EngagementFrontPlan {
             report: self.report.clone(),
             position: self.position,
             heading: self.heading,
+            at_wall: self.at_wall,
         }
     }
     fn rollback(&mut self, mark: &PassMark) {
@@ -5959,6 +5964,7 @@ impl EngagementFrontPlan {
         self.report.engagement_replans = replans;
         self.position = mark.position;
         self.heading = mark.heading;
+        self.at_wall = mark.at_wall;
     }
 
     /// Follow the front from `start`, emit its cuts and prove each of them
