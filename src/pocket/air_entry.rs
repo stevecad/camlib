@@ -545,6 +545,49 @@ mod tests {
     use super::*;
     use crate::stock::SweepOptions;
 
+    /// #26: what a cutter sweeps along an arc lies in what one wider by the
+    /// sagitta sweeps along its chords: every point of the arc is within that
+    /// of a chord, and the sagitta within what was asked for.
+    #[test]
+    fn an_arc_lies_within_the_sagitta_of_its_chords() {
+        for (radius, sweep) in [
+            (0.004, 6.),
+            (0.2, 5.5),
+            (0.4, -PI / 2.),
+            (2., 3.),
+            (5., -0.4),
+            (900., 0.01),
+        ] {
+            let at = |a: f64| {
+                [
+                    3. + radius * metallic::cos(a),
+                    4. + radius * metallic::sin(a),
+                ]
+            };
+            let arc = Stroke {
+                a: at(0.7),
+                b: at(0.7 + sweep),
+                arc: Some(([3., 4.], sweep)),
+            };
+            let (chords, sagitta) = chords_of(arc, 0.005);
+            assert!(sagitta <= 0.005 + 1e-12, "{radius} {sweep}: {sagitta}");
+            assert_eq!((chords[0], chords[chords.len() - 1]), (arc.a, arc.b));
+            for i in 0..=2000 {
+                let p = at(0.7 + sweep * i as f64 / 2000.);
+                let off = chords
+                    .windows(2)
+                    .map(|c| point_segment(p, c[0], c[1]))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    off <= sagitta + 1e-9,
+                    "{radius} {sweep}: {off} over {sagitta}"
+                );
+            }
+        }
+        let line = Stroke::line([0., 0.], [5., 1.]);
+        assert_eq!(chords_of(line, 0.005), (vec![line.a, line.b], 0.));
+    }
+
     fn deep_cleared_path() -> (PocketPlan, Stock, Stock, Stroke) {
         let manifest: crate::stream::StreamManifest = serde_json::from_str(include_str!(
             "../../fixtures/operations/helical-pocket.json"

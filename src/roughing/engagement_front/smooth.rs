@@ -31,10 +31,15 @@ const SHORTEST: f64 = 0.01;
 /// the ratio of each radius tried to the one before.
 const LEAST_TURN: f64 = 0.1;
 const TURN_STEP: f64 = 0.7;
-/// The curves of one link proven against the committed cuts, and those looked
-/// at against the region, at most.
-const LINK_PROOFS: usize = 24;
-const LINK_LOOKS: usize = 600;
+/// The curves of one link looked at against the region, and those of them
+/// proven against the committed cuts, at most: for all of it, and to one place
+/// on it while there is a nearer one to go to instead.
+const LINK_LOOKS: usize = 800;
+const LINK_PROOFS: usize = 64;
+const PLACE_PROOFS: usize = 3;
+/// The work the proof of one proposed stroke may take. A proof that runs out
+/// proves nothing, and the join stands as it was.
+const PROPOSAL: (u64, u64) = (20_000, 1_000_000);
 
 /// A point and the unit direction of travel through it.
 #[derive(Clone, Copy, Debug)]
@@ -407,7 +412,11 @@ impl EngagementFrontPlan {
         if super::tests::review_reasons(&motion).is_some() {
             return Ok(None);
         }
-        let options = EngagementOptions::default();
+        let options = EngagementOptions {
+            max_nodes: PROPOSAL.0,
+            max_work: PROPOSAL.1,
+            ..Default::default()
+        };
         let report = scene.check_leading(&motion, self.r, limit, options, cancel)?;
         Ok((report.status == EngagementStatus::Bounded).then_some(report.upper_angle_deg))
     }
@@ -612,7 +621,7 @@ impl EngagementFrontPlan {
     /// corner before it stays, and the pass is proven on from there. A pass with
     /// entry motion in it, whose wider bound rests on what was cleared before
     /// it, stays as it is.
-    fn smooth_corners(
+    pub(super) fn smooth_corners(
         &mut self,
         stock: &Stock,
         from: usize,
@@ -775,31 +784,51 @@ impl EngagementFrontPlan {
         taken
     }
 
-    /// A way on arcs of `radius` from `from` (left in the direction it holds, if
-    /// any) through `through`, or as few of its places as need be, to the
-    /// last of them: no longer than `most`, inside the region, and proven
-    /// within `limit` after what `scene` holds cleared. With `clear_only` the
-    /// steering grid must have nothing on it either. Returns the way and the
-    /// largest bound proven; `scene` is left as it was.
+    /// Whether a way may be inside the region, by the steering grid: near every
+    /// point of it, a few cells apart, is a centre the grid allows. The grid
+    /// keeps its centres about two cells further from the walls than the cutter
+    /// needs, so a way right along one passes, and one that leaves the region
+    /// by more does not: it need not be asked of every wall.
+    fn grid_admits(&self, strokes: &[Stroke]) -> bool {
+        let layer = self.layer.as_ref().unwrap();
+        let c = layer.g.c;
+        let near = |p: Point| {
+            let d = 4. * c;
+            [[0., 0.], [d, 0.], [-d, 0.], [0., d], [0., -d]]
+                .iter()
+                .any(|o| layer.allowed_at([p[0] + o[0], p[1] + o[1]]))
+        };
+        strokes.iter().all(|&s| {
+            let n = (stroke_length(s) / (4. * c)).ceil().max(1.) as usize;
+            (0..=n).all(|i| near(stroke_part(s, 0., i as f64 / n as f64).b))
+        })
+    }
+
+    /// A way from `from` (left in the direction it holds, if any) through
+    /// `through`, or as few of its places as need be, to the last of them, on
+    /// arcs of one of `radii`: no longer than `most`, inside the region, and
+    /// proven within the engagement limit after what `scene` holds cleared.
+    /// With `clear_only` the steering grid must have nothing on it either.
+    /// Returns the way and the largest bound proven; `scene` is left as it was.
     ///
-    /// Each way goes on to the farthest place one is proven to, the shortest
-    /// one there: a link found round a corner of uncut stock need not pass the
-    /// places it was found over.
+    /// Each piece goes on to the farthest place one is proven to (a link found
+    /// round a corner of uncut stock need not pass the places it was found
+    /// over), on the largest arcs one is proven with, the shortest way first.
     #[allow(clippy::too_many_arguments)]
     fn smooth_through(
         &self,
         scene: &mut EngagementScene,
         from: (Point, Option<Point>),
         through: &[Pose],
-        radius: f64,
+        radii: &[f64],
         most: f64,
         clear_only: bool,
-        budget: &mut (usize, usize),
         cancel: &impl CancelSignal,
     ) -> Result<Option<(Vec<Stroke>, f64)>, String> {
         let limit = self.contact_limit();
         let set_out = scene.mark();
         let goal = through.last().expect("a place to go to").p;
+        let (mut looks, mut proofs) = (LINK_LOOKS / 2, LINK_PROOFS / 2);
         let (mut at, mut heading) = from;
         let mut found: Vec<Stroke> = vec![];
         let (mut length, mut upper) = (0., 0f64);
@@ -809,44 +838,54 @@ impl EngagementFrontPlan {
             'places: for i in (next..through.len()).rev() {
                 let to = through[i];
                 let left = metallic::hypot(goal[0] - to.p[0], goal[1] - to.p[1]);
-                let ways = match heading {
-                    Some(t) => curves(Pose { p: at, t }, to, radius),
-                    None => arrivals(at, to, radius),
-                };
-                for way in ways {
-                    if length + way.length + left > most || budget.0 == 0 || budget.1 == 0 {
-                        break;
-                    }
+                let mut here = if i > next { PLACE_PROOFS } else { usize::MAX };
+                for &radius in radii {
                     if cancel.is_cancelled() {
                         return Err("engagement_front planning cancelled".into());
                     }
-                    budget.0 -= 1;
-                    let fits = |s: &Stroke| self.guides.stroke_geometry_fits_radius(*s, self.r);
-                    if !way.strokes.iter().all(fits)
-                        || (clear_only && self.grid_takes(&way.strokes) > 0.)
-                    {
-                        continue;
-                    }
-                    budget.1 -= 1;
-                    let before = scene.mark();
-                    let mut proven = true;
-                    let mut bound = 0f64;
-                    for &s in &way.strokes {
-                        match self.bound_along(scene, s, MoveKind::Link, limit, cancel)? {
-                            Some(b) => bound = bound.max(b),
-                            None => {
-                                proven = false;
+                    let ways = match heading {
+                        Some(t) => curves(Pose { p: at, t }, to, radius),
+                        None => arrivals(at, to, radius),
+                    };
+                    for way in ways {
+                        if looks == 0 || proofs == 0 {
+                            break 'places;
+                        }
+                        if here == 0 {
+                            continue 'places;
+                        }
+                        if length + way.length + left > most {
+                            break;
+                        }
+                        if !self.grid_admits(&way.strokes) {
+                            continue;
+                        }
+                        looks -= 1;
+                        let fits = |s: &Stroke| self.guides.stroke_geometry_fits_radius(*s, self.r);
+                        if !way.strokes.iter().all(fits)
+                            || (clear_only && self.grid_takes(&way.strokes) > 0.)
+                        {
+                            continue;
+                        }
+                        proofs -= 1;
+                        here -= 1;
+                        let before = scene.mark();
+                        let mut bound = Some(0f64);
+                        for &s in &way.strokes {
+                            let one = self.bound_along(scene, s, MoveKind::Link, limit, cancel)?;
+                            bound = bound.zip(one).map(|(a, b)| a.max(b));
+                            if bound.is_none() {
                                 break;
                             }
+                            self.sweep_along(scene, s)?;
                         }
-                        self.sweep_along(scene, s)?;
+                        if let Some(bound) = bound {
+                            upper = upper.max(bound);
+                            taken = Some((i, way));
+                            break 'places;
+                        }
+                        scene.restore(before);
                     }
-                    if proven {
-                        upper = upper.max(bound);
-                        taken = Some((i, way));
-                        break 'places;
-                    }
-                    scene.restore(before);
                 }
             }
             let Some((i, way)) = taken else {
@@ -870,9 +909,10 @@ impl EngagementFrontPlan {
     ///
     /// **Which curve.** Radii are tried from the cutter's own, or v^2 / a at the
     /// link's feed where a path acceleration is declared and that is more, down
-    /// to a tenth of the cutter's, and the first with a proven curve is taken:
-    /// first of those that take nothing off the steering grid, then of those
-    /// that graze stock within the limit, as a straight link may. A smaller
+    /// to a tenth of the cutter's, and the first with a proven curve is taken
+    /// (round a corner, for each piece of the way): first of those that take
+    /// nothing off the steering grid, then of those that graze stock within the
+    /// limit, as a straight link may. A smaller
     /// turn is a shorter way, so none is taken that is longer than the straight
     /// one by more than the cutter's radius, or by what the machine would
     /// travel in the time two stops cost it (v / a each) if that is more; and
@@ -975,28 +1015,17 @@ impl EngagementFrontPlan {
         let mut found = None;
         if replace {
             let from = (start, heading);
-            'found: for clear_only in [true, false] {
-                let mut budget = (LINK_LOOKS / 2, LINK_PROOFS / 2);
-                let least = LEAST_TURN * r;
-                let mut radius = held.map_or(r, |turn| r.max(turn));
-                loop {
-                    found = self.smooth_through(
-                        &mut scene,
-                        from,
-                        &through,
-                        radius,
-                        most,
-                        clear_only,
-                        &mut budget,
-                        cancel,
-                    )?;
-                    if found.is_some() {
-                        break 'found;
-                    }
-                    if radius <= least || budget.0 == 0 || budget.1 == 0 {
-                        break;
-                    }
-                    radius = (TURN_STEP * radius).max(least);
+            let least = LEAST_TURN * r;
+            // (No wider than a pass's own arcs: beyond that an arc is a line.)
+            let mut radii = vec![held.map_or(r, |turn| turn.clamp(r, 1000. * r))];
+            while radii[radii.len() - 1] > least {
+                radii.push((TURN_STEP * radii[radii.len() - 1]).max(least));
+            }
+            for clear_only in [true, false] {
+                found = self
+                    .smooth_through(&mut scene, from, &through, &radii, most, clear_only, cancel)?;
+                if found.is_some() {
+                    break;
                 }
             }
         }
@@ -1068,5 +1097,299 @@ impl EngagementFrontPlan {
             layer.cut(*p, r);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// xorshift64*: values in 0 to 1, the same on every machine.
+    struct Random(u64);
+    impl Random {
+        fn next(&mut self) -> f64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn pose(&mut self) -> Pose {
+            let angle = TAU * self.next();
+            Pose {
+                p: [12. * self.next(), 12. * self.next()],
+                t: [angle.cos(), angle.sin()],
+            }
+        }
+    }
+
+    /// A pose moved `angle` along a circle of `radius` to the `side`.
+    fn along(q: Pose, side: f64, radius: f64, angle: f64) -> Pose {
+        let c = [
+            q.p[0] - side * radius * q.t[1],
+            q.p[1] + side * radius * q.t[0],
+        ];
+        let (sin, cos) = (side * angle).sin_cos();
+        let spin = |v: Point| [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
+        let e = spin([q.p[0] - c[0], q.p[1] - c[1]]);
+        Pose {
+            p: [c[0] + e[0], c[1] + e[1]],
+            t: spin(q.t),
+        }
+    }
+    /// The angle from `u` to `v` turning to the `side`, by whole angles.
+    fn swing(side: f64, u: Point, v: Point) -> f64 {
+        (side * (v[1].atan2(v[0]) - u[1].atan2(u[0]))).rem_euclid(TAU)
+    }
+    /// The zeros of `f` between 0 and a whole turn, by scan and bisection.
+    fn zeros(f: impl Fn(f64) -> f64) -> Vec<f64> {
+        const STEPS: usize = 20_000;
+        let at = |i: usize| TAU * i as f64 / STEPS as f64;
+        let mut found = vec![];
+        for i in 0..STEPS {
+            let (mut low, mut high) = (at(i), at(i + 1));
+            let sign = f(low);
+            if sign * f(high) > 0. {
+                continue;
+            }
+            for _ in 0..60 {
+                let middle = 0.5 * (low + high);
+                if sign * f(middle) > 0. {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            found.push(0.5 * (low + high));
+        }
+        found
+    }
+    /// Every way of the six words from `a` to `b`, as the three lengths of its
+    /// pieces, found without their closed forms: the first arc is scanned for
+    /// where the rest fits.
+    fn by_scan(a: Pose, b: Pose, r: f64) -> Vec<[f64; 3]> {
+        let mut found = vec![];
+        for (s1, s2) in [(1., 1.), (1., -1.), (-1., 1.), (-1., -1.)] {
+            let c = [b.p[0] - s2 * r * b.t[1], b.p[1] + s2 * r * b.t[0]];
+            // How far the last circle's centre is to the left of the line,
+            // which must be its radius to the side it turns.
+            let left = |t: f64| {
+                let q = along(a, s1, r, t);
+                (c[1] - q.p[1]) * q.t[0] - (c[0] - q.p[0]) * q.t[1] - s2 * r
+            };
+            for t in zeros(left) {
+                let q = along(a, s1, r, t);
+                let line = (c[0] - q.p[0]) * q.t[0] + (c[1] - q.p[1]) * q.t[1];
+                if line >= 0. {
+                    found.push([r * t, line, r * swing(s2, q.t, b.t)]);
+                }
+            }
+        }
+        for s in [1., -1.] {
+            let c = [b.p[0] - s * r * b.t[1], b.p[1] + s * r * b.t[0]];
+            let middle = |t: f64| {
+                let q = along(a, s, r, t);
+                [q.p[0] + s * r * q.t[1], q.p[1] - s * r * q.t[0]]
+            };
+            let gap = |t: f64| (middle(t)[0] - c[0]).hypot(middle(t)[1] - c[1]) - 2. * r;
+            for t in zeros(gap) {
+                let q = along(a, s, r, t);
+                let m = middle(t);
+                // The direction where the middle circle meets the last.
+                let e = [(c[0] - m[0]) / (2. * r), (c[1] - m[1]) / (2. * r)];
+                let u = [s * e[1], -s * e[0]];
+                found.push([r * t, r * swing(-s, q.t, u), r * swing(s, u, b.t)]);
+            }
+        }
+        found
+    }
+
+    /// A way as asked for: connected end to end from `a` to `b`, tangent at
+    /// both ends (`leaves`: in this direction) and between its moves, and its
+    /// arcs of this radius.
+    fn is_joined(way: &Way, a: Point, leaves: Option<Point>, b: Pose, radius: f64) {
+        let s = &way.strokes;
+        assert_eq!((s[0].a, s[s.len() - 1].b), (a, b.p));
+        let degree = 1f64.to_radians();
+        for w in s.windows(2) {
+            assert_eq!(w[0].b, w[1].a);
+            assert!(turn(w[0].tangent(true), w[1].tangent(false)) <= degree);
+        }
+        if let Some(t) = leaves {
+            assert!(turn(t, s[0].tangent(false)) <= degree, "{way:?}");
+        }
+        assert!(turn(s[s.len() - 1].tangent(true), b.t) <= degree, "{way:?}");
+        for s in s {
+            assert!(stroke_length(*s) >= SHORTEST);
+            s.curve(0.).prepare(1e-6).unwrap();
+            if let Some((c, _)) = s.arc {
+                assert!(((s.a[0] - c[0]).hypot(s.a[1] - c[1]) - radius).abs() < 1e-6);
+            }
+        }
+        let length: f64 = s.iter().map(|s| stroke_length(*s)).sum();
+        assert!((length - way.length).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_curves_are_the_shortest_of_the_six_words() {
+        // A way with a piece too short to be a move (or an arc of under half a
+        // degree, left to the line beside it) is given up or straightened, so
+        // the shortest is asked for among those with none, and allowed to be
+        // no shorter than the shortest of all but for that.
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        let mut words = [0; 2];
+        for _ in 0..120 {
+            let (a, b) = (random.pose(), random.pose());
+            let radius = 0.4 + 3.6 * random.next();
+            let found = curves(a, b, radius);
+            for way in &found {
+                is_joined(way, a.p, Some(a.t), b, radius);
+            }
+            assert!(found.windows(2).all(|w| w[0].length <= w[1].length));
+            let scanned = by_scan(a, b, radius);
+            let total = |w: &[f64; 3]| w.iter().sum::<f64>();
+            let plain = 2. * SHORTEST + radius * 1f64.to_radians();
+            let least = |all: &mut dyn Iterator<Item = &[f64; 3]>| {
+                all.map(total).fold(f64::INFINITY, f64::min)
+            };
+            let any = least(&mut scanned.iter());
+            let clean = least(&mut scanned.iter().filter(|w| w.iter().all(|l| *l > plain)));
+            let best = found[0].length;
+            assert!(
+                best <= clean + 1e-6,
+                "{best} over {clean}: {a:?} {b:?} {radius}"
+            );
+            assert!(best >= any - 1e-2 * radius, "{best} under {any}");
+            words[usize::from(found[0].strokes.iter().all(|s| s.arc.is_some()))] += 1;
+        }
+        // Both kinds came up as the shortest.
+        assert!(words.iter().all(|n| *n > 0), "{words:?}");
+    }
+
+    #[test]
+    fn an_arrival_from_rest_is_the_shorter_line_and_arc() {
+        let mut random = Random(77);
+        let mut found = 0;
+        for _ in 0..200 {
+            let (a, b) = (random.pose().p, random.pose());
+            let radius = 0.4 + 3.6 * random.next();
+            let ways = arrivals(a, b, radius);
+            for way in &ways {
+                is_joined(way, a, None, b, radius);
+            }
+            // Back from `b` along either circle to where the line from `a`
+            // runs along it.
+            let mut least = f64::INFINITY;
+            for side in [1., -1.] {
+                let back = |q: f64| along(b, side, radius, -q);
+                let off = |q: f64| {
+                    let p = back(q);
+                    (p.p[0] - a[0]) * p.t[1] - (p.p[1] - a[1]) * p.t[0]
+                };
+                for q in zeros(off) {
+                    let p = back(q);
+                    let line = (p.p[0] - a[0]) * p.t[0] + (p.p[1] - a[1]) * p.t[1];
+                    let plain = 2. * SHORTEST + radius * 1f64.to_radians();
+                    if line > plain && radius * q > plain {
+                        least = least.min(line + radius * q);
+                    }
+                }
+            }
+            let Some(best) = ways.first() else {
+                assert!(least.is_infinite(), "{least}: {a:?} {b:?} {radius}");
+                continue;
+            };
+            assert!(best.length <= least + 1e-6, "{} over {least}", best.length);
+            found += 1;
+        }
+        assert!(found > 100, "{found}");
+    }
+
+    #[test]
+    fn a_straight_way_on_is_a_line_and_a_u_turn_costs_its_loops() {
+        let east = [1., 0.];
+        let a = Pose {
+            p: [0., 0.],
+            t: east,
+        };
+        let ahead = &curves(
+            a,
+            Pose {
+                p: [5., 0.],
+                t: east,
+            },
+            1.,
+        )[0];
+        assert_eq!(ahead.strokes.len(), 1);
+        assert!(ahead.strokes[0].arc.is_none() && ahead.length == 5.);
+        // To the place 2 r to the side, facing back: half a circle.
+        let back = &curves(
+            a,
+            Pose {
+                p: [0., 2.],
+                t: [-1., 0.],
+            },
+            1.,
+        )[0];
+        assert_eq!(back.strokes.len(), 1, "{back:?}");
+        assert!((back.length - PI).abs() < 1e-9);
+        // To a place behind, facing the same way: round both ends, a turn and
+        // twice the way between the circles less once.
+        let behind = &curves(
+            a,
+            Pose {
+                p: [-5., 0.],
+                t: east,
+            },
+            0.5,
+        )[0];
+        assert!((behind.length - (5. + PI)).abs() < 1e-9, "{behind:?}");
+    }
+
+    #[test]
+    fn a_biarc_joins_two_directions_and_cuts_a_corner_by_a_quarter_angle() {
+        // Between two lines that meet at an angle w, the same distance t from
+        // the corner on each: one arc, t tan(w/4) from the corner.
+        for degrees in [3f64, 20., 60., 90., 140.] {
+            let w = degrees.to_radians();
+            let t = 0.7;
+            let (a, b) = (
+                Pose {
+                    p: [-t, 0.],
+                    t: [1., 0.],
+                },
+                Pose {
+                    p: [t * w.cos(), t * w.sin()],
+                    t: [w.cos(), w.sin()],
+                },
+            );
+            let arcs = biarc(a, b).unwrap();
+            assert_eq!(arcs.len(), 1, "{degrees}: {arcs:?}");
+            let off = distance([0., 0.], arcs[0]);
+            assert!((off - t * (w / 4.).tan()).abs() < 1e-9, "{degrees}: {off}");
+        }
+        // Between any two poses that face each other within a right angle.
+        let mut random = Random(5);
+        for _ in 0..500 {
+            let turn_by = |v: f64| (v - 0.5) * PI;
+            let (u, v) = (turn_by(random.next()), turn_by(random.next()));
+            let (a, b) = (
+                Pose {
+                    p: [0., 0.],
+                    t: [u.cos(), u.sin()],
+                },
+                Pose {
+                    p: [2., 0.],
+                    t: [v.cos(), v.sin()],
+                },
+            );
+            let arcs = biarc(a, b).unwrap();
+            assert_eq!((arcs[0].a, arcs[arcs.len() - 1].b), (a.p, b.p));
+            assert!(turn(a.t, arcs[0].tangent(false)) < 1e-6);
+            assert!(turn(arcs[arcs.len() - 1].tangent(true), b.t) < 1e-6);
+            for w in arcs.windows(2) {
+                assert_eq!(w[0].b, w[1].a);
+                assert!(turn(w[0].tangent(true), w[1].tangent(false)) < 1e-6);
+            }
+        }
     }
 }
