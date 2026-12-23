@@ -2194,9 +2194,10 @@ impl RoughingPlan {
                     cancel,
                     |i, _| {
                         let Some(region) = &shapes[i].region else {
-                            return Ok(None);
+                            return Ok(Ok(None));
                         };
-                        area_order::split(region, r + op.radial_allowance_mm, options, |part| {
+                        let reach = r + op.radial_allowance_mm;
+                        let split = area_order::split(region, reach, options, |part| {
                             // Outside the stock there is nothing to
                             // follow; whole raster and offset layers run
                             // over all of their region.
@@ -2216,11 +2217,14 @@ impl RoughingPlan {
                                     )
                                     .is_err_and(|e| e.contains("leave nothing"))
                             }))
-                        })
-                        .map(Some)
+                        });
+                        Ok(split.map(Some))
                     },
-                    |_| Ok(()),
+                    |_: &Result<_, String>| Ok(()),
                 )?;
+                // (Of several refusals the first layer's, on any number of
+                // cores: the report repeats it.)
+                let splits = splits.into_iter().collect::<Result<Vec<_>, _>>()?;
                 if splits.iter().flatten().all(|parts| parts.len() < 2) {
                     return Ok(Err(None));
                 }
@@ -2265,10 +2269,8 @@ impl RoughingPlan {
                                 (layer, region.ok_or("an idle layer has no region")?, None)
                             }
                         };
-                        match plan_region(layer, &shapes[layer], region, at, signal) {
-                            Err(e) if needs_exact(&shapes[layer], &e) => Ok(Err((layer, e))),
-                            planned => Ok(Ok(planned?)),
-                        }
+                        let planned = plan_region(layer, &shapes[layer], region, at, signal);
+                        Ok(planned.map_err(|e| (layer, e)))
                     },
                     |planned: &Result<PreparedLayer, (usize, String)>| {
                         if let Ok(layer) = planned {
@@ -2279,21 +2281,22 @@ impl RoughingPlan {
                     },
                 )?;
                 let mut layers = Vec::with_capacity(prepared.len());
-                let mut exact = false;
+                let mut exact = vec![];
                 for planned in prepared {
                     match planned {
                         Ok(layer) => layers.push(layer),
+                        Err((layer, _)) if exact.contains(&layer) => (),
                         // Its areas are others then, and are ordered again.
-                        Err((layer, e)) if shapes[layer].simplified() => {
+                        Err((layer, e)) if needs_exact(&shapes[layer], &e) => {
                             let work = shapes[layer].work;
                             shapes[layer] = layer_shape(layer, Some(&e), cancel)?;
                             shapes[layer].work += work;
-                            exact = true;
+                            exact.push(layer);
                         }
-                        Err(_) => (),
+                        Err((_, e)) => return Err(e),
                     }
                 }
-                if exact {
+                if !exact.is_empty() {
                     continue;
                 }
                 // One steering grid for every area, so that each hands on
