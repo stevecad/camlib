@@ -29,7 +29,7 @@ const CORNER_DEG: f64 = 2.;
 /// path is fitted to its steps with. The steering grid is cleared along the
 /// steps, so what is planned next is true to the stock only as far as the path
 /// is to them.
-const CORNER_SHARE: f64 = 0.5;
+pub(super) const CORNER_SHARE: f64 = 0.5;
 /// The shortest move a smooth join is made with (mm).
 const SHORTEST: f64 = 0.01;
 /// The smallest radius of a link's arc, as a share of the cutter's radius, and

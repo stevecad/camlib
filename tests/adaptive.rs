@@ -729,8 +729,13 @@ fn engagement_front_pocket_links_are_smooth_or_counted_sharp() {
                 assert_entire_l_sweep(&motions[i].curve, 2.);
                 i += 1;
             }
-            // A way ends on a cut. After a descent it may set out anywhere.
-            assert_eq!(motions[i].kind, MoveKind::Cut, "{:?}", motions[i]);
+            // A way ends on a cut, or on the entry motion a confined place is
+            // cut with. After a descent it may set out anywhere.
+            assert!(
+                matches!(motions[i].kind, MoveKind::Cut | MoveKind::Lead),
+                "{:?}",
+                motions[i]
+            );
             let before = &motions[first - 1];
             let flat = before.curve.start()[2] == before.curve.end()[2] && before.kind.cuts();
             let from = if flat { first - 1 } else { first };

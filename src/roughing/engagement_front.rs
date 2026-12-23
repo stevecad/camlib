@@ -12269,7 +12269,7 @@ mod tests {
     fn a_corner_between_two_cuts_is_rounded_within_the_fit() {
         for degrees in [8., 15., 45., -30.] {
             let (mut plan, stock, pts) = cornered_pass(degrees);
-            let tolerance = FIT_FRACTION * plan.layer.as_ref().unwrap().g.c;
+            let tolerance = smooth::CORNER_SHARE * FIT_FRACTION * plan.layer.as_ref().unwrap().g.c;
             assert_eq!(plan.pending.len(), 2);
             let corner = junction_angles(&queued_strokes(&plan))[0].to_degrees();
             assert!((corner - f64::abs(degrees)).abs() < 1e-6, "{corner}");
