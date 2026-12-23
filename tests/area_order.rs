@@ -332,6 +332,8 @@ fn framed(holder_radius: f64, kind: &str) -> Value {
         ([28., 3., 47., 17.], 1.),
     ];
     let mut v = roughing([50., 20., 13.], &tops, 9., (9., holder_radius));
+    // Slimmer than the cutter, for it goes down between the walls.
+    v["tools"][0]["cutter"]["shank_diameter_mm"] = json!(5.5);
     let op = &mut v["operations"][0];
     op["floor_z_mm"] = json!(1.);
     op["clearing"] = clearing(kind);
@@ -389,6 +391,32 @@ fn a_holder_that_would_reach_a_neighbours_stock_keeps_the_layers_in_order() {
         let off = run(&with(job, "region_first", json!(false)), near);
         assert!(curves(&on) == curves(&off), "{kind}");
     }
+}
+
+#[test]
+fn a_shank_as_wide_as_the_cutter_keeps_adaptive_layers_in_order() {
+    // Flutes of 5 mm in pockets 12 mm deep: the shank goes down between walls
+    // the layers above cut, with nothing to spare. Adaptive passes are not
+    // the same ones in another order; offsets are.
+    let deep = |kind: &str| {
+        let mut v = framed(5., kind);
+        v["tools"][0]["cutter"]["cutting_length_mm"] = json!(5.);
+        v["tools"][0]["cutter"]["shank_diameter_mm"] = json!(6.);
+        v["tools"][0]["stickout_mm"] = json!(30.);
+        v["tools"][0]["gauge_length_mm"] = json!(60.);
+        v["tools"][0]["holders"] = json!([{"z_min_mm": 30., "z_max_mm": 60.,
+            "radius_min_mm": 5., "radius_max_mm": 5.}]);
+        v
+    };
+    let on = run(&deep("adaptive"), Some(1.));
+    let order = &on.report["area_order"];
+    assert_eq!(order["applied"], false, "{order}");
+    assert!(order["reason"].as_str().unwrap().contains("as wide as the cutter"), "{order}");
+    let off = run(&with(deep("adaptive"), "region_first", json!(false)), Some(1.));
+    assert!(curves(&on) == curves(&off));
+    let offset = run(&deep("offset"), None);
+    assert_eq!(offset.report["area_order"]["applied"], true);
+    same_stock(&offset.stock, &on.stock, "offset and adaptive");
 }
 
 #[test]

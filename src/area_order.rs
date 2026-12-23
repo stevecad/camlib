@@ -346,6 +346,9 @@ pub(crate) struct Rule {
     /// Per section wider than the cutter: how far above the tip its lowest
     /// point is, and how much wider it is.
     wider: Vec<(f64, f64)>,
+    /// The lowest point above the tip of a section over the flutes just as wide
+    /// as the cutter (`rubbing`).
+    full_from: Option<f64>,
     top_mm: f64,
     slack_mm: f64,
 }
@@ -358,12 +361,20 @@ impl Rule {
         tolerance_mm: f64,
     ) -> Result<Self, String> {
         let r = tool.cutter().definition().diameter_mm / 2.;
-        let sections = crate::verification::parts(tool)?
-            .iter()
-            .map(|p| (p.min, p.radius.max_over(p.min, p.max)))
-            .collect::<Vec<_>>();
+        let parts = crate::verification::parts(tool)?;
+        let widest = |p: &crate::verification::Part| (p.min, p.radius.max_over(p.min, p.max));
+        let sections = parts.iter().map(widest).collect::<Vec<_>>();
         let (_, _, cell) = spec.grid()?;
-        Ok(Self::of(r, &sections, cell, top_mm, tolerance_mm))
+        Ok(Self {
+            full_from: parts
+                .iter()
+                .filter(|p| p.kind != crate::verification::ToolPart::Cutter)
+                .map(widest)
+                .filter(|(_, radius)| (radius - r).abs() <= 64. * tolerance_mm)
+                .map(|(bottom, _)| bottom)
+                .reduce(f64::min),
+            ..Self::of(r, &sections, cell, top_mm, tolerance_mm)
+        })
     }
     fn of(r: f64, sections: &[(f64, f64)], cell: [f64; 2], top_mm: f64, tolerance_mm: f64) -> Self {
         Self {
@@ -372,9 +383,28 @@ impl Rule {
                 .filter(|(_, radius)| *radius > r)
                 .map(|(bottom, radius)| (*bottom, radius - r))
                 .collect(),
+            full_from: None,
             top_mm: top_mm + 64. * tolerance_mm,
             slack_mm: 2. * metallic::hypot(cell[0], cell[1]) + 64. * tolerance_mm,
         }
+    }
+    /// Why an adaptive clearing with its lowest tip at `floor` keeps its
+    /// layers in order, if it does. A shank as wide as the cutter, down in
+    /// what the layers above cut, has no room beside a wall: it is proven
+    /// clear there only where a pass runs as one above it did. An adaptive
+    /// layer's passes follow from where the cutter comes from, so another
+    /// order gives others, and a job that runs could be refused. (The module's
+    /// claim holds: the stock is the same. What may fail is a proof with
+    /// nothing to spare.) Rows and offsets lie the same on every layer of an
+    /// area; a slimmer section has room, and a wider one fits beside no wall
+    /// in any order.
+    pub(crate) fn rubbing(&self, floor: f64) -> Option<String> {
+        self.full_from
+            .is_some_and(|bottom| floor + bottom < self.top_mm)
+            .then(|| {
+                "the tool above its flutes is as wide as the cutter and goes down into the cut, where it is clear only beside passes that run as the layer above did; a neck gives it room"
+                    .into()
+            })
     }
     /// How far outside its region a tool with its tip at `floor` can meet
     /// stock.

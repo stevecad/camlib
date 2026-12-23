@@ -2228,6 +2228,11 @@ impl RoughingPlan {
                 if splits.iter().flatten().all(|parts| parts.len() < 2) {
                     return Ok(Err(None));
                 }
+                if matches!(op.clearing, RoughingClearing::Adaptive { .. })
+                    && let Some(why) = rule.rubbing(floor)
+                {
+                    return Err(why);
+                }
                 let (mut areas, mut pieces, mut parts) = (vec![], vec![], vec![]);
                 // Layers nothing is cut in: planned whole for their report.
                 let mut idle = vec![];

@@ -323,6 +323,9 @@ impl PocketFrontPlan {
                 .collect();
             let top = spec.max_mm[2].max(pocket.top_z_mm) + guard;
             let rule = area_order::Rule::new(&tool.prepare()?, spec, top, pocket.tolerance_mm)?;
+            if let Some(why) = rule.rubbing(pocket.floor_z_mm) {
+                return Err(why);
+            }
             let (areas, parts): (Vec<_>, Vec<_>) = parts
                 .into_iter()
                 .map(|p| (p.area, (p.component, p.region)))

@@ -184,11 +184,13 @@ class RoughingTest(unittest.TestCase):
                             for m in moves
                             if m["kind"] == "rapid"
                         )
-                        retracts = sum(
+                        # A lift beside standing stock is two moves, fed past it and rapid from there (#441).
+                        up = [
                             m["curve"]["end"][2] > m["curve"]["start"][2]
                             and m["curve"]["start"][:2] == m["curve"]["end"][:2]
                             for m in moves
-                        )
+                        ]
+                        retracts = sum(now and not before for before, now in zip([False, *up], up))
                         player = Player(posted)
                         player.seek(Cursor(posted.status()["available"]))
                         measurements.append((result["text"], rapid, retracts, seconds, player.state.volume()))
