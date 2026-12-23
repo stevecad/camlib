@@ -64,6 +64,23 @@ impl ReachRefusal {
             z_mm,
         }
     }
+    /// The error text of a `stepdown` that is refused, saying `message`: of
+    /// levels deeper than the `flutes`, where the depth is too, it is a
+    /// refusal of the tool's reach (`depths`: the top and the target).
+    pub(crate) fn of_stepdown(
+        operation: &str,
+        tool: &str,
+        [top, target]: [f64; 2],
+        stepdown: f64,
+        flutes: f64,
+        message: impl std::fmt::Display,
+    ) -> String {
+        if stepdown > flutes && top - target > flutes {
+            Self::cutting_length(operation, tool, top, target, flutes).error(message)
+        } else {
+            message.to_string()
+        }
+    }
     /// The error text: `message`, then the marker line with this refusal.
     /// A refusal that cannot be encoded (a non-finite value) keeps the
     /// message alone rather than inventing values.
@@ -658,8 +675,13 @@ mod tests {
             )
         };
         sweep(&pass).unwrap();
-        // 0.01 mm into the block's outline: refused, naming the corner cell.
-        let into = cut("ball6s", [80.405, -4.495, 18.], [80.195, -2.990, 18.]);
+        // 0.01 mm into the block's outline and as deep as the flutes are
+        // long: they cut it, the shank ends at its top (#727).
+        let level = cut("ball6s", [80.405, -4.495, 18.], [80.195, -2.990, 18.]);
+        depth.check(&level, &block, &crate::stock::NEVER).unwrap();
+        sweep(&level).unwrap();
+        // A hundredth deeper: refused, naming the corner cell.
+        let into = cut("ball6s", [80.405, -4.495, 17.99], [80.195, -2.990, 17.99]);
         let reach = sweep(&into).unwrap_err();
         assert!(reach.contains("cutting length cannot span"), "{reach}");
         let error = depth
@@ -846,7 +868,7 @@ mod tests {
         levels.check(&beside, &block, &crate::stock::NEVER).unwrap();
         // A shank as wide as the cutter starts where the flutes end: it is
         // the one named.
-        let full = tool("em6", 3., 6., 12., 2.5);
+        let full = tool("em6", 3., 6., 12., 3.);
         let error = MoveDepth::for_levels("finish", &full, 1e-5)
             .unwrap()
             .check(&into, &block, &crate::stock::NEVER)
@@ -868,7 +890,7 @@ mod tests {
         let mut gate = gate(30.5);
         let never = &crate::stock::NEVER;
         assert!(DepthGate::held(&mut gate, &block).unwrap().is_none());
-        let into = cut("ball6s", [80.405, -4.495, 18.], [80.195, -2.990, 18.]);
+        let into = cut("ball6s", [80.405, -4.495, 17.99], [80.195, -2.990, 17.99]);
         DepthGate::admit(&mut gate, Some(into.clone()), &block, never).unwrap_err();
         // It is held for the same stock alone, and refused again.
         let other = stock([80., 80., 30.], 0.5, |_| 30.);

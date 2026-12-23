@@ -953,6 +953,9 @@ fn a_pass_deeper_than_the_flutes_in_solid_stock_is_refused_before_any_motion() {
                 .err()
                 .unwrap();
             assert!(why.contains("stepdown_mm 24") && why.contains("cutting length 10"), "{why}");
+            let r = ReachRefusal::parse(&why).unwrap_or_else(|| panic!("{name}: {why}"));
+            assert_eq!(r.limit, ReachLimit::CuttingLength);
+            assert_eq!((r.depth_needed_mm, r.depth_available_mm), (24., 10.));
             assert!(moves.is_empty(), "{name}, {part}");
         }
     }

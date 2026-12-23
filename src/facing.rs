@@ -470,9 +470,16 @@ impl FacingPlan {
                 ),
                 (
                     op.stepdown_mm > guard && op.stepdown_mm <= cutter.cutting_length_mm,
-                    format!(
-                        "stepdown_mm {} must be positive and at most the cutting length {}",
-                        op.stepdown_mm, cutter.cutting_length_mm
+                    crate::reach::ReachRefusal::of_stepdown(
+                        &op.id,
+                        &op.tool,
+                        [spec.max_mm[2], op.floor_z_mm],
+                        op.stepdown_mm,
+                        cutter.cutting_length_mm,
+                        format_args!(
+                            "stepdown_mm {} must be positive and at most the cutting length {}",
+                            op.stepdown_mm, cutter.cutting_length_mm
+                        ),
                     ),
                 ),
                 (

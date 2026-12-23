@@ -862,6 +862,23 @@ impl DexelStock {
         }
         stats.changed_rays = changes.len();
         let (view_changes, _) = self.validate(&changes)?;
+        // Between walls the levels above cut, columns partly in a wall count as
+        // material over the flutes; the passes themselves tell that nothing
+        // stands there (as off +Z below, #727).
+        let undercut = if undercut > 0
+            && axis == Axis::PosZ
+            && !tool.cutter().definition().undercuts()
+            && self.view.flutes_end_clearance(
+                motion,
+                profile.radius,
+                profile.cutting,
+                &mut { options.max_cell_visits },
+                cancel,
+            )? {
+            0
+        } else {
+            undercut
+        };
         // A cutter that narrows toward the spindle leaves material above its
         // widest section in its footprint: never a height-field move.
         let buried = undercut > 0 || axis != Axis::PosZ || tool.cutter().definition().undercuts();

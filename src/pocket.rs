@@ -1906,9 +1906,16 @@ impl PocketPlan {
             (
                 op.stepdown_mm - depth_reserve_mm
                     <= cutter.cutting_length_mm + reserve_slack(depth_reserve_mm),
-                format!(
-                    "stepdown_mm {} exceeds the cutting length {}",
-                    op.stepdown_mm, cutter.cutting_length_mm
+                crate::reach::ReachRefusal::of_stepdown(
+                    &op.id,
+                    &op.tool,
+                    [op.top_z_mm, target],
+                    op.stepdown_mm,
+                    cutter.cutting_length_mm,
+                    format_args!(
+                        "stepdown_mm {} exceeds the cutting length {}",
+                        op.stepdown_mm, cutter.cutting_length_mm
+                    ),
                 ),
             ),
             (

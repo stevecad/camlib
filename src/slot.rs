@@ -573,10 +573,10 @@ impl SlotPlan {
                 ),
                 (
                     op.stepdown_mm > guard && op.stepdown_mm <= cutter.cutting_length_mm,
-                    format!(
+                    crate::reach::ReachRefusal::of_stepdown(&op.id, &op.tool, [op.top_z_mm, op.floor_z_mm], op.stepdown_mm, cutter.cutting_length_mm, format_args!(
                         "stepdown_mm {} must be positive and at most the cutting length {}",
                         op.stepdown_mm, cutter.cutting_length_mm
-                    ),
+                    )),
                 ),
                 (
                     op.floor_z_mm >= spec.min_mm[2] && op.floor_z_mm < op.top_z_mm,

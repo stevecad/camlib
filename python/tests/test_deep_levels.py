@@ -8,7 +8,7 @@ import unittest
 
 import camlib
 from camlib.planar import Boundary, Component, PlanarRegion
-from camlib.simulation import OperationUpdate, ReachRefused, Simulation, SimulationError, Update, VerificationUpdate
+from camlib.simulation import OperationUpdate, ReachRefused, Simulation, Update, VerificationUpdate
 from camlib.tools import Neck
 
 from test_deep_roughing import pocket as pocket_part
@@ -171,8 +171,9 @@ class DeepLevels(unittest.TestCase):
         tool = mill()
         for make in FOUR:
             with self.subTest(make.__name__, step=24):
-                with self.assertRaisesRegex(SimulationError, "stepdown_mm 24.*cutting length 10"):
+                with self.assertRaisesRegex(ReachRefused, "stepdown_mm 24.*cutting length 10") as caught:
                     run(tool, make(tool, step=24))
+                self.assertEqual(caught.exception.refusal.limit, "cutting_length")
 
     def test_levels_as_deep_as_the_flutes_are_long_are_taken(self):
         for make in FOUR:

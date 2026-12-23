@@ -507,10 +507,10 @@ impl ContourPlan {
                 ),
                 (
                     op.stepdown_mm > guard && op.stepdown_mm <= cutter.cutting_length_mm,
-                    format!(
+                    crate::reach::ReachRefusal::of_stepdown(&op.id, &op.tool, [spec.max_mm[2], target], op.stepdown_mm, cutter.cutting_length_mm, format_args!(
                         "stepdown_mm {} must be positive and at most the cutting length {} (a pass cuts what stands beside the whole tool, also where it takes only the allowance other passes left: a deeper wall is cut in levels, or with longer flutes)",
                         op.stepdown_mm, cutter.cutting_length_mm
-                    ),
+                    )),
                 ),
                 (
                     op.clearance_z_mm > spec.max_mm[2] + guard && op.clearance_z_mm.abs() <= 1e6,
