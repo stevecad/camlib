@@ -5488,6 +5488,8 @@ impl EngagementFrontPlan {
         };
         let way = Stroke::line(from, to);
         self.certify(way)?;
+        // (To meet nothing is to be within the engagement limit.)
+        self.report.engagement_proved_strokes += 1;
         self.link(stock, way, 0., cancel)?;
         Ok(true)
     }

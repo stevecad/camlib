@@ -500,4 +500,74 @@ mod tests {
             .contains("cancelled")
         );
     }
+
+    #[test]
+    fn areas_are_visited_the_short_way_from_the_start_to_any_of_them() {
+        let never = &crate::stock::NEVER;
+        assert!(areas(&[], [0., 0.], never).unwrap().is_empty());
+        assert_eq!(areas(&[[5., 5.]], [0., 0.], never).unwrap(), [0]);
+        // In a row, given shuffled: from either end, along the row. The last
+        // is not held in place, as a hole pattern's is.
+        let row = [[30., 0.], [10., 0.], [40., 0.], [20., 0.]];
+        assert_eq!(areas(&row, [0., 0.], never).unwrap(), [1, 3, 0, 2]);
+        assert_eq!(areas(&row, [50., 0.], never).unwrap(), [2, 0, 3, 1]);
+        // As good a way as the given one leaves the given one.
+        assert_eq!(
+            areas(&[[-15., 0.], [15., 0.]], [0., 0.], never).unwrap(),
+            [0, 1]
+        );
+        // Against every order of eight: never longer than given, and within
+        // a tenth of the best here.
+        let points = [
+            [46., 62.],
+            [38., 86.],
+            [38., 30.],
+            [62., 70.],
+            [14., 54.],
+            [94., 46.],
+            [70., 38.],
+            [22., 6.],
+        ];
+        let length = |order: &[usize]| {
+            let mut at = [0., 0.];
+            let mut sum = 0.;
+            for &i in order {
+                let p: Point = points[i];
+                sum += (p[0] - at[0]).hypot(p[1] - at[1]);
+                at = p;
+            }
+            sum
+        };
+        fn every(order: &mut Vec<usize>, left: &mut Vec<usize>, visit: &mut impl FnMut(&[usize])) {
+            if left.is_empty() {
+                visit(order);
+            }
+            for i in 0..left.len() {
+                let next = left.remove(i);
+                order.push(next);
+                every(order, left, visit);
+                order.pop();
+                left.insert(i, next);
+            }
+        }
+        let mut best = f64::INFINITY;
+        every(&mut vec![], &mut (0..8).collect(), &mut |o| {
+            best = best.min(length(o));
+        });
+        let found = areas(&points, [0., 0.], never).unwrap();
+        let mut seen = found.clone();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..8).collect::<Vec<_>>());
+        assert!(length(&found) <= length(&[0, 1, 2, 3, 4, 5, 6, 7]));
+        assert!(
+            length(&found) <= 1.1 * best,
+            "{} against {best}",
+            length(&found)
+        );
+        assert!(
+            areas(&points, [0., 0.], &|| true)
+                .unwrap_err()
+                .contains("cancelled")
+        );
+    }
 }

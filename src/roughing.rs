@@ -1811,9 +1811,7 @@ impl RoughingPlan {
         // ordered collection and shared cancellation; use that path for a
         // multi-layer job as well as for expensive individual mesh shadows.
         let workers = if depths.len() >= 4 || target.mesh.triangles.len() >= 4096 {
-            std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(16)
+            parallel::workers()
         } else {
             1
         };
@@ -2989,5 +2987,67 @@ mod shadow_cache_tests {
                 .shadow_for_cutter(f64::NAN, 0., 5., &mut 0, &cancel)
                 .err()
         );
+    }
+}
+
+#[cfg(test)]
+mod area_tests {
+    use super::*;
+    use crate::stock::NEVER;
+
+    /// Layers and their areas are planned on all cores; the plan does not
+    /// depend on how many there are.
+    #[test]
+    fn the_plan_is_the_same_on_one_core_and_on_several() {
+        for adaptive in [false, true] {
+            let text = if adaptive {
+                include_str!("../fixtures/operations/roughing-adaptive.json")
+            } else {
+                include_str!("../fixtures/operations/roughing.json")
+            };
+            let m: crate::stream::StreamManifest = serde_json::from_str(text).unwrap();
+            let crate::pocket::Operation::Roughing(op) = m.operations[0].clone() else {
+                panic!("a roughing fixture")
+            };
+            let tool = m.tools[0].prepare().unwrap();
+            let run = |workers: usize| {
+                parallel::WORKERS.with(|w| w.set(Some(workers)));
+                let mut stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
+                let mut plan = RoughingPlan::prepare_with_stock(
+                    op.clone(),
+                    &m.tools[0],
+                    &stock,
+                    m.initial_position_mm,
+                    1,
+                    &NEVER,
+                )
+                .unwrap();
+                parallel::WORKERS.with(|w| w.set(None));
+                let mut curves = vec![];
+                // (The first areas of an adaptive run say enough.)
+                while curves.len() < 1500
+                    && let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap()
+                {
+                    let delta = stock
+                        .preview_sweep(&tool, &motion, 1., m.sweep, &NEVER)
+                        .unwrap();
+                    stock.apply_delta(&delta).unwrap();
+                    curves.push((motion.kind, motion.curve));
+                }
+                let layers = &plan.report().layers;
+                let order: Vec<_> = layers
+                    .iter()
+                    .map(|l| (l.region_index, l.component_index, l.tip_z_mm.to_bits()))
+                    .collect();
+                (curves, order)
+            };
+            let (curves, order) = run(1);
+            assert_eq!(order.len(), 8, "round the frustum and in its opening");
+            for workers in [2, 7] {
+                let (again, same) = run(workers);
+                assert_eq!(same, order, "{workers} workers");
+                assert!(again == curves, "{workers} workers plan other moves");
+            }
+        }
     }
 }

@@ -637,3 +637,415 @@ pub(crate) fn order(
         beside: pairs.beside,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{planar::Boundary, stock::NEVER};
+
+    const OPTIONS: ConstructionOptions = ConstructionOptions { tolerance_mm: 1e-5 };
+
+    /// `[x0, y0, x1, y1]`.
+    type Rect = [f64; 4];
+
+    fn ring(r: Rect) -> Boundary {
+        Boundary {
+            vertices: vec![
+                [r[0], r[1], 0.],
+                [r[2], r[1], 0.],
+                [r[2], r[3], 0.],
+                [r[0], r[3], 0.],
+            ],
+        }
+    }
+    fn region(parts: &[(Rect, &[Rect])]) -> PlanarRegion {
+        PlanarRegion {
+            version: 1,
+            units: "mm".into(),
+            name: "areas".into(),
+            boundary_error_mm: 0.,
+            components: parts
+                .iter()
+                .map(|(outer, holes)| Component {
+                    outer: ring(*outer),
+                    holes: holes.iter().map(|h| ring(*h)).collect(),
+                })
+                .collect(),
+            source: serde_json::Value::Null,
+        }
+    }
+    fn area(outer: Rect, holes: &[Rect]) -> Area {
+        let prepared = region(&[(outer, holes)]).prepare(OPTIONS).unwrap();
+        Area::new(prepared, OPTIONS.tolerance_mm).unwrap()
+    }
+    /// The gap between two boxes.
+    fn gap(a: Rect, b: Rect) -> f64 {
+        let d = |k: usize| (b[k] - a[k + 2]).max(a[k] - b[k + 2]).max(0.);
+        d(0).hypot(d(1))
+    }
+    /// A small reproducible generator (Lehmer's, modulus 2^31 - 1).
+    struct Dice(u64);
+    impl Dice {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0 * 48271 % 2_147_483_647;
+            self.0 as usize % n
+        }
+        fn between(&mut self, lo: f64, hi: f64) -> f64 {
+            lo + (hi - lo) * self.below(100_001) as f64 / 100_000.
+        }
+    }
+
+    #[test]
+    fn near_measures_regions_apart_nested_and_overlapping() {
+        let near = |a: &Area, b: &Area, reach: f64| {
+            let one = a.near(b, reach).unwrap();
+            assert_eq!(one, b.near(a, reach).unwrap());
+            one
+        };
+        let mut dice = Dice(7);
+        for _ in 0..300 {
+            let mut side = || {
+                let (x, y) = (dice.between(0., 40.), dice.between(0., 40.));
+                [x, y, x + dice.between(1., 15.), y + dice.between(1., 15.)]
+            };
+            let (a, b) = (side(), side());
+            let apart = gap(a, b);
+            let (a, b) = (area(a, &[]), area(b, &[]));
+            assert!(near(&a, &b, apart + 1e-6), "{apart}");
+            if apart > 2e-6 {
+                assert!(!near(&a, &b, apart - 1e-6), "{apart}");
+            }
+        }
+        // A pocket inside a ring: apart by the wall between them, though the
+        // boxes overlap.
+        let ring = area([0., 0., 60., 60.], &[[20., 20., 40., 40.]]);
+        let pocket = area([24., 25., 34., 35.], &[]);
+        assert!(!near(&ring, &pocket, 3.999));
+        assert!(near(&ring, &pocket, 4.001));
+        // One region well inside another overlaps it, however far their
+        // boundaries are apart.
+        assert!(near(&area([0., 0., 60., 60.], &[]), &pocket, 0.));
+        // Many segments: circles 30 mm apart, 1.5 mm between them.
+        let circle = |x: f64, r: f64| {
+            let region = PlanarRegion::circle("c", [x, 0.], r).unwrap();
+            let prepared = region.prepare(OPTIONS).unwrap();
+            Area::new(prepared, OPTIONS.tolerance_mm).unwrap()
+        };
+        let (left, right) = (circle(0., 14.), circle(30., 14.5));
+        assert!(!near(&left, &right, 1.499));
+        assert!(near(&left, &right, 1.501));
+    }
+
+    /// The heights a part's columns stand at, on a grid of 1 mm cells.
+    struct Columns {
+        n: usize,
+        top: Vec<f64>,
+    }
+    impl Columns {
+        fn cell(&self, k: usize) -> Rect {
+            let (x, y) = ((k % self.n) as f64, (k / self.n) as f64);
+            [x, y, x + 1., y + 1.]
+        }
+    }
+    /// One piece of the brute-force test: a rectangle cut to a floor.
+    #[derive(Clone, Copy, Debug)]
+    struct Cut {
+        rect: Rect,
+        layer: usize,
+        floor: f64,
+    }
+    /// The sections (by their place) and cells that overlap; and the heights
+    /// of the cells under a piece's own region.
+    type Met = (Vec<(usize, usize)>, Vec<(usize, f64)>);
+    /// What cutting `cut` meets: the cells in which some section, somewhere on
+    /// the piece's centres, overlaps material standing above its lowest point;
+    /// and the heights of the cells under its own region. Then cut it.
+    fn meet(columns: &mut Columns, cut: Cut, r: f64, sections: &[(f64, f64)]) -> Met {
+        let centres = [
+            cut.rect[0] + r,
+            cut.rect[1] + r,
+            cut.rect[2] - r,
+            cut.rect[3] - r,
+        ];
+        let (mut met, mut own) = (vec![], vec![]);
+        for k in 0..columns.top.len() {
+            let cell = columns.cell(k);
+            for (s, (bottom, radius)) in sections.iter().enumerate() {
+                if gap(centres, cell) < *radius && columns.top[k] > cut.floor + bottom {
+                    met.push((s, k));
+                }
+            }
+            if gap(cut.rect, cell) == 0. {
+                own.push((k, columns.top[k]));
+            }
+        }
+        for (k, _) in &own {
+            let cell = columns.cell(*k);
+            // A cell the region only partly covers keeps its bound.
+            let whole = cell[0] >= cut.rect[0]
+                && cell[1] >= cut.rect[1]
+                && cell[2] <= cut.rect[2]
+                && cell[3] <= cut.rect[3];
+            if whole {
+                columns.top[*k] = columns.top[*k].min(cut.floor);
+            }
+        }
+        (met, own)
+    }
+
+    #[test]
+    fn no_order_the_rule_allows_brings_a_section_nearer_to_stock_or_changes_a_cut() {
+        const TOP: f64 = 12.;
+        let mut dice = Dice(20_261_223);
+        let (mut changed, mut held, mut free, mut hazards) = (0, 0, 0, 0);
+        for trial in 0..400 {
+            let r = 1.5;
+            // The flutes; a shank at any height, as wide or wider; a holder.
+            let shank = dice.between(1.5, 4.);
+            let above = dice.between(2., 9.);
+            let sections = [
+                (0., r),
+                (above, shank),
+                (above + dice.between(1., 6.), dice.between(4., 14.)),
+            ];
+            // Up to four pockets in a row, walls of any width between them,
+            // each to its own depth; some go on as two below a ledge.
+            let layers = 2 + dice.below(3);
+            let mut pockets: Vec<(Rect, usize, bool)> = vec![];
+            let mut x = 1. + dice.between(0., 2.);
+            for _ in 0..2 + dice.below(3) {
+                let width = dice.between(3.5, 13.);
+                let y = dice.between(1., 5.);
+                let rect = [x, y, x + width, y + dice.between(3.5, 14.)];
+                pockets.push((rect, 1 + dice.below(layers), dice.below(3) == 0));
+                x += width + dice.between(0.5, 9.);
+            }
+            let mut cuts = vec![];
+            for layer in 0..layers {
+                let floor = TOP - 3. * (layer + 1) as f64;
+                for &([x0, y0, x1, y1], depth, splits) in &pockets {
+                    if layer >= depth {
+                        continue;
+                    }
+                    let third = (x1 - x0) / 3.;
+                    let parts = if splits && layer > 0 && third > 3.2 {
+                        vec![[x0, y0, x0 + third, y1], [x1 - third, y0, x1, y1]]
+                    } else {
+                        vec![[x0, y0, x1, y1]]
+                    };
+                    cuts.extend(parts.into_iter().map(|rect| Cut { rect, layer, floor }));
+                }
+            }
+            let areas: Vec<Area> = cuts.iter().map(|c| area(c.rect, &[])).collect();
+            let pieces: Vec<Piece> = cuts
+                .iter()
+                .enumerate()
+                .map(|(area, c)| Piece {
+                    area,
+                    layer: c.layer,
+                    floor_mm: c.floor,
+                })
+                .collect();
+            let rule = Rule::of(r, &sections, [1., 1.], TOP, 1e-5);
+            let pairs = Pairs::new(&areas, &pieces, &rule, &NEVER).unwrap();
+            let run = |sequence: &[usize]| {
+                let n = 96;
+                let mut columns = Columns {
+                    n,
+                    top: vec![TOP; n * 24],
+                };
+                let mut seen = vec![(vec![], vec![]); cuts.len()];
+                for &i in sequence {
+                    seen[i] = meet(&mut columns, cuts[i], r, &sections);
+                }
+                (seen, columns.top)
+            };
+            let given: Vec<usize> = (0..cuts.len()).collect();
+            let (by_layer, left) = run(&given);
+            let found = order(&areas, &pieces, &rule, [0., 0.], &NEVER).unwrap();
+            changed += usize::from(found.changes(&pieces));
+            held += usize::from(found.held_pairs > 0);
+            // The order chosen, and others the rule allows: any piece whose
+            // kept predecessors are cut may be next.
+            let mut orders = vec![found.sequence.clone()];
+            for _ in 0..3 {
+                let mut waiting = given.clone();
+                let mut sequence = vec![];
+                while !waiting.is_empty() {
+                    let ready: Vec<usize> = waiting
+                        .iter()
+                        .copied()
+                        .filter(|&j| waiting.iter().all(|&i| !pairs.before.at(j, i)))
+                        .collect();
+                    let next = ready[dice.below(ready.len())];
+                    waiting.retain(|&j| j != next);
+                    sequence.push(next);
+                }
+                orders.push(sequence);
+            }
+            for sequence in &orders {
+                let mut all = sequence.clone();
+                all.sort_unstable();
+                assert_eq!(all, given, "trial {trial}: a piece is lost or cut twice");
+                let (seen, stock) = run(sequence);
+                assert_eq!(stock, left, "trial {trial}: other stock is left");
+                for (i, ((met, own), (met_before, own_before))) in
+                    seen.iter().zip(&by_layer).enumerate()
+                {
+                    assert_eq!(
+                        own, own_before,
+                        "trial {trial}: piece {i} finds other stock"
+                    );
+                    let new: Vec<_> = met.iter().filter(|m| !met_before.contains(m)).collect();
+                    assert!(
+                        new.is_empty(),
+                        "trial {trial}, {sequence:?}: cutting {:?} a section meets {new:?}",
+                        cuts[i]
+                    );
+                }
+                free += 1;
+            }
+            // The rule is needed: pocket by pocket without it a section does
+            // come to stand in stock in some of these.
+            let mut by_area = given.clone();
+            by_area.sort_by(|&a, &b| {
+                let pocket = |i: usize| {
+                    let at = |p: &(Rect, usize, bool)| gap(p.0, cuts[i].rect) == 0.;
+                    pockets.iter().position(at)
+                };
+                pocket(a).cmp(&pocket(b)).then(a.cmp(&b))
+            });
+            let (seen, _) = run(&by_area);
+            hazards += usize::from(
+                seen.iter()
+                    .zip(&by_layer)
+                    .any(|((met, _), (before, _))| met.iter().any(|m| !before.contains(m))),
+            );
+        }
+        assert_eq!(free, 1600);
+        assert!(changed > 50, "{changed} orders changed");
+        assert!(held > 50, "{held} held by a section");
+        assert!(hazards > 20, "{hazards} orders without the rule meet stock");
+    }
+
+    /// Two pockets side by side under one opening, and a third apart.
+    fn split_below() -> (Vec<Area>, Vec<Piece>) {
+        let rects = [
+            // Z9: the opening, and the pocket apart.
+            ([0., 0., 40., 20.], 0, 9.),
+            ([60., 0., 80., 20.], 0, 9.),
+            // Z6 and Z3: the opening's two pockets, and the one apart.
+            ([0., 0., 15., 20.], 1, 6.),
+            ([25., 0., 40., 20.], 1, 6.),
+            ([60., 0., 80., 20.], 1, 6.),
+            ([0., 0., 15., 20.], 2, 3.),
+            ([25., 0., 40., 20.], 2, 3.),
+            ([60., 0., 80., 20.], 2, 3.),
+        ];
+        let areas = rects.iter().map(|(r, _, _)| area(*r, &[])).collect();
+        let pieces = rects
+            .iter()
+            .enumerate()
+            .map(|(area, &(_, layer, floor_mm))| Piece {
+                area,
+                layer,
+                floor_mm,
+            })
+            .collect();
+        (areas, pieces)
+    }
+
+    #[test]
+    fn an_area_that_splits_is_finished_one_branch_at_a_time() {
+        let (areas, pieces) = split_below();
+        let slim = Rule::of(3., &[(0., 3.), (20., 9.)], [0.5, 0.5], 12., 1e-5);
+        let found = order(&areas, &pieces, &slim, [0., 0.], &NEVER).unwrap();
+        // The opening, its near pocket down, its far one down, the one apart.
+        // (From the opening's middle both pockets are as near: the first
+        // stays first, and the far one leaves the shorter way on.)
+        assert_eq!(found.sequence, [0, 2, 5, 3, 6, 1, 4, 7]);
+        assert_eq!(found.group, [0, 1, 0, 0, 1, 0, 0, 1]);
+        assert_eq!((found.groups, found.held_pairs), (2, 0));
+        assert!(found.changes(&pieces));
+        let report = found.report(true);
+        assert_eq!((report.areas, report.pieces, report.reason), (2, 8, None));
+        // From the other side the pocket apart comes first.
+        let found = order(&areas, &pieces, &slim, [90., 0.], &NEVER).unwrap();
+        assert_eq!(found.sequence, [1, 4, 7, 0, 2, 5, 3, 6]);
+    }
+
+    #[test]
+    fn a_holder_that_would_reach_standing_stock_keeps_the_layers_in_order() {
+        let (areas, pieces) = split_below();
+        // 5 mm above the tip, a holder 12 mm wider than the cutter: at Z6 it
+        // stands at Z11, under the stock's top at Z12, and reaches over the
+        // 10 mm between the opening's pockets, not the 20 mm to the third.
+        let wide = Rule::of(3., &[(0., 3.), (5., 15.)], [0.5, 0.5], 12., 1e-5);
+        let found = order(&areas, &pieces, &wide, [0., 0.], &NEVER).unwrap();
+        assert_eq!(found.sequence, [0, 2, 3, 5, 6, 1, 4, 7]);
+        // (2, 3), (2, 6), (3, 5) and (5, 6).
+        assert_eq!(found.held_pairs, 4);
+        // Reaching every other from each, nothing may change places.
+        let wider = Rule::of(3., &[(0., 3.), (5., 50.)], [0.5, 0.5], 12., 1e-5);
+        let found = order(&areas, &pieces, &wider, [0., 0.], &NEVER).unwrap();
+        assert!(!found.changes(&pieces), "{:?}", found.sequence);
+        let report = found.report(false);
+        assert!(report.reason.unwrap().contains("section of the tool"));
+        // The same holder above the stock's top reaches nothing.
+        let high = Rule::of(3., &[(0., 3.), (9.1, 25.)], [0.5, 0.5], 12., 1e-5);
+        let found = order(&areas, &pieces, &high, [0., 0.], &NEVER).unwrap();
+        assert_eq!(found.sequence, [0, 2, 5, 3, 6, 1, 4, 7]);
+    }
+
+    #[test]
+    fn parts_nothing_is_cut_in_stay_with_the_first_that_is() {
+        let hairline = [0., 30., 40., 30.5];
+        let outside = [100., 0., 140., 20.];
+        let parts = [
+            (hairline, [].as_slice()),
+            ([0., 0., 15., 20.], &[]),
+            (outside, &[]),
+            ([25., 0., 40., 20.], &[]),
+        ];
+        let idle = |part: &PreparedRegion| Ok(part.bounds().unwrap()[0] >= 100.);
+        let found = split(&region(&parts), 3., OPTIONS, idle).unwrap();
+        let which: Vec<_> = found
+            .iter()
+            .map(|s| (s.component, s.region.components.len()))
+            .collect();
+        assert_eq!(which, [(1, 3), (3, 1)]);
+        // Too little area for a disk, though its box has room.
+        let thin_ring = [([0., 0., 40., 40.], [[0.4, 0.4, 39.6, 39.6]].as_slice())];
+        assert!(PlanarRegion::prepare(&region(&thin_ring), OPTIONS).is_ok());
+        let found = split(&region(&thin_ring), 5., OPTIONS, |_| Ok(false)).unwrap();
+        assert!(found.is_empty(), "64 mm2 hold no disk of 78 mm2");
+    }
+
+    #[test]
+    fn ordering_stops_when_cancelled_and_refuses_too_many_pieces() {
+        let (areas, pieces) = split_below();
+        let rule = Rule::of(3., &[(0., 3.)], [0.5, 0.5], 12., 1e-5);
+        let polls = std::cell::Cell::new(0);
+        let full = || {
+            polls.set(polls.get() + 1);
+            false
+        };
+        order(&areas, &pieces, &rule, [0., 0.], &full).unwrap();
+        let needed = polls.get();
+        assert!(needed > pieces.len());
+        for stop in [1, needed / 2, needed] {
+            polls.set(0);
+            let cancel = || {
+                polls.set(polls.get() + 1);
+                polls.get() >= stop
+            };
+            let error = order(&areas, &pieces, &rule, [0., 0.], &cancel)
+                .err()
+                .unwrap();
+            assert!(error.contains("cancelled"), "{error}");
+        }
+        let many = vec![pieces[0]; MOST_PIECES + 1];
+        let error = order(&areas, &many, &rule, [0., 0.], &NEVER).err().unwrap();
+        assert!(error.contains("4097 separate parts"), "{error}");
+    }
+}
