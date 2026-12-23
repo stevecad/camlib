@@ -394,10 +394,11 @@ fn a_holder_that_would_reach_a_neighbours_stock_keeps_the_layers_in_order() {
 }
 
 #[test]
-fn a_shank_as_wide_as_the_cutter_keeps_adaptive_layers_in_order() {
+fn areas_are_finished_one_at_a_time_under_a_shank_as_wide_as_the_cutter() {
     // Flutes of 5 mm in pockets 12 mm deep: the shank goes down between walls
-    // the layers above cut, with nothing to spare. Adaptive passes are not
-    // the same ones in another order; offsets are.
+    // the layers above cut, with nothing to spare (#725). In another order an
+    // adaptive layer's passes are others; what is over the flutes is clear all
+    // the same. (`run` checks it against the stock on every move.)
     let deep = |kind: &str| {
         let mut v = framed(5., kind);
         v["tools"][0]["cutter"]["cutting_length_mm"] = json!(5.);
@@ -408,15 +409,13 @@ fn a_shank_as_wide_as_the_cutter_keeps_adaptive_layers_in_order() {
             "radius_min_mm": 5., "radius_max_mm": 5.}]);
         v
     };
-    let on = run(&deep("adaptive"), Some(1.));
-    let order = &on.report["area_order"];
-    assert_eq!(order["applied"], false, "{order}");
-    assert!(order["reason"].as_str().unwrap().contains("as wide as the cutter"), "{order}");
-    let off = run(&with(deep("adaptive"), "region_first", json!(false)), Some(1.));
-    assert!(curves(&on) == curves(&off));
-    let offset = run(&deep("offset"), None);
-    assert_eq!(offset.report["area_order"]["applied"], true);
-    same_stock(&offset.stock, &on.stock, "offset and adaptive");
+    for (kind, near) in [("adaptive", Some(1.)), ("offset", None)] {
+        let on = run(&deep(kind), near);
+        assert_eq!(on.report["area_order"]["applied"], true, "{kind}");
+        let off = run(&with(deep(kind), "region_first", json!(false)), near);
+        same_stock(&on.stock, &off.stock, kind);
+        assert!(lifts(&on, 13.) <= lifts(&off, 13.), "{kind}");
+    }
 }
 
 #[test]
