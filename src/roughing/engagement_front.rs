@@ -7592,6 +7592,22 @@ impl EngagementFrontPlan {
         }
         Some(self.report.unentered_areas.first()?.message(&self.op.id))
     }
+    /// Whether the level would be refused for an area no entry reaches if it
+    /// started on this stock, before the operation makes its first motion.
+    /// Nothing is kept: the level looks again when it starts.
+    pub(crate) fn check_entries(
+        &mut self,
+        stock: &Stock,
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
+        let report = self.report.clone();
+        let checked = self
+            .build_layer(stock, cancel)
+            .and_then(|()| self.note_unentered(cancel));
+        self.layer = None;
+        self.report = report;
+        checked
+    }
     /// At the start of the level: list the areas no entry reaches, and
     /// refuse with the first where the operation asks for that.
     fn note_unentered(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {

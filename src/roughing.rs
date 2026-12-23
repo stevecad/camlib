@@ -2174,6 +2174,15 @@ impl RoughingPlan {
         // more than one area).
         type ByArea = Result<(Vec<PreparedLayer>, AreaOrderReport), Option<AreaOrderReport>>;
         let by_area = |shapes: &mut [LayerShape]| -> Result<ByArea, String> {
+            // The stock less a hair along its sides: what a part holds of that
+            // lies along its own boundary, nearer than a cutter centre comes.
+            let hair = 32. * op.tolerance_mm;
+            let inner_stock = rect_region(
+                stock_outline.definition(),
+                [spec.min_mm[0] + hair, spec.min_mm[1] + hair],
+                [spec.max_mm[0] - hair, spec.max_mm[1] - hair],
+            )
+            .prepare(options)?;
             let rule = area_order::Rule::new(
                 &prepared_tool,
                 spec,
@@ -2194,7 +2203,7 @@ impl RoughingPlan {
                             // follow; whole raster and offset layers run
                             // over all of their region.
                             if matches!(op.clearing, RoughingClearing::Adaptive { .. })
-                                && stock_outline
+                                && inner_stock
                                     .boolean(part, Boolean::Intersection)
                                     .is_ok_and(|both| both.region.components.is_empty())
                             {
@@ -2323,12 +2332,16 @@ impl RoughingPlan {
         let mut area_order = None;
         let mut applied = false;
         let (prepared, work, vertices, guides) = if region_first {
+            let mut vertices = 0usize;
             let mut shapes = parallel::ordered(
                 depths.len(),
                 workers,
                 cancel,
                 |i, signal| layer_shape(i, None, signal),
-                |_| Ok(()),
+                |shape| {
+                    vertices += shape.region.as_ref().map_or(0, count_vertices);
+                    memory(vertices, 0)
+                },
             )?;
             let ordered = by_area(&mut shapes);
             check(cancel)?;

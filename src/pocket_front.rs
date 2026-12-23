@@ -96,6 +96,11 @@ pub struct PocketFrontPlan {
     plans: VecDeque<EngagementFrontPlan>,
     prefix: Vec<Event>,
     suffix: Vec<Event>,
+    /// The depth level of each of the report's layers.
+    levels: Vec<usize>,
+    /// The areas of the first level are looked at for an entry before any of
+    /// them is cut, as a level cut whole is when it starts (#250).
+    entries_checked: bool,
     activated: bool,
     position: Vec3,
     next_id: u64,
@@ -335,7 +340,7 @@ impl PocketFrontPlan {
                 let (component, region) = &parts[pieces[i].area];
                 let at = &depths[pieces[i].layer];
                 plans.push((
-                    at.z,
+                    at,
                     Some((order.group[i], *component)),
                     plan_level(at, region)?,
                 ));
@@ -400,18 +405,21 @@ impl PocketFrontPlan {
                 if !plan.cutter_fits() {
                     return Err(fits_nowhere());
                 }
-                planned.push((at.z, None, plan));
+                planned.push((at, None, plan));
             }
         } else if depths.iter().any(|at| {
             !planned
                 .iter()
-                .any(|(z, _, plan)| *z == at.z && plan.cutter_fits())
+                .any(|(level, _, plan)| level.level == at.level && plan.cutter_fits())
         }) {
             return Err(fits_nowhere());
         }
-        for (z, at, plan) in planned {
+        let mut in_level = vec![];
+        let entries_checked = planned.iter().all(|(_, at, _)| at.is_none());
+        for (level, at, plan) in planned {
+            in_level.push(level.level);
             layers.push(PocketFrontLayer {
-                tip_z_mm: z,
+                tip_z_mm: level.z,
                 region_index: at.map(|(area, _)| area),
                 component_index: at.map(|(_, component)| component),
                 clearing: serde_json::to_value(plan.report()).unwrap(),
@@ -436,6 +444,8 @@ impl PocketFrontPlan {
             plans,
             prefix,
             suffix,
+            levels: in_level,
+            entries_checked,
             activated: false,
             position: initial,
             next_id: first_id,
@@ -555,6 +565,19 @@ impl PocketFrontPlan {
         if let Some(bound) = &mut self.stock_top {
             bound.validate(stock, cancel)?;
         }
+        let refused = |error: String, level: usize, z: f64| {
+            format!("{error}; adaptive pocket level {level} at Z{z}")
+        };
+        if !self.entries_checked {
+            for (k, plan) in self.plans.iter_mut().enumerate() {
+                let (level, z) = (self.levels[k], self.report.layers[k].tip_z_mm);
+                if level == 0 {
+                    plan.check_entries(stock, cancel)
+                        .map_err(|error| refused(error, level, z))?;
+                }
+            }
+            self.entries_checked = true;
+        }
         loop {
             let Some(plan) = self.plans.front_mut() else {
                 return Ok(None);
@@ -572,9 +595,10 @@ impl PocketFrontPlan {
             let motion = match plan.next_motion_with_stock(stock, cancel) {
                 Ok(motion) => motion,
                 Err(error) => {
-                    let error = format!(
-                        "{error}; adaptive pocket level {layer} at Z{}",
-                        self.report.layers[layer].tip_z_mm
+                    let error = refused(
+                        error,
+                        self.levels[layer],
+                        self.report.layers[layer].tip_z_mm,
                     );
                     if plan.corner_cap_refused() {
                         self.corner_refusal = Some(error.clone());
