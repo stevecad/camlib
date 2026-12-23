@@ -54,6 +54,7 @@ fn facets(kind: &str) -> Vec<[Vec3; 3]> {
                     let d2 = (x - 15.).powi(2) + (y - 10.).powi(2);
                     (1600. - d2).sqrt() - 31.5
                 }
+                "level" => 6.,
                 // Every vertex at a height of its own.
                 "rough" => {
                     state ^= state << 13;
@@ -217,8 +218,8 @@ fn run(case: &Case, workers: usize, plainly: bool) -> Run {
         refusal,
         report,
         work,
-        taken: plan.ahead.taken,
-        missed: plan.ahead.missed,
+        taken: plan.ahead.taken.iter().sum(),
+        missed: plan.ahead.missed.iter().sum(),
     }
 }
 
@@ -257,6 +258,12 @@ fn a_plan_on_any_number_of_threads_is_the_plain_plan_bit_for_bit() {
             1.5,
             json!({"pattern": spiral, "fit_arcs": true, "fit_helices": true}),
         ),
+        (
+            "waves",
+            &ball,
+            1.5,
+            json!({"pattern": spiral, "fit_arcs": true}),
+        ),
         ("dome", &ball, 0., json!({"pattern": radial})),
         ("waves", &CutterShape::Flat, 4., json!({})),
         ("waves", &bull, 4., json!({"link_within_mm": 0.})),
@@ -290,6 +297,56 @@ fn a_plan_on_any_number_of_threads_is_the_plain_plan_bit_for_bit() {
                     other.taken
                 );
             }
+        }
+    }
+}
+
+/// Rings about the middle projected on the part: short passes, each chorded
+/// twice.
+fn rings(kind: &str, helices: bool) -> Case {
+    let paths: Vec<Value> = (1..=16)
+        .map(|k| {
+            let r = 0.5 * k as f64;
+            let ring = json!({
+                "kind": "arc", "center_mm": [15., 10.], "sweep_rad": std::f64::consts::TAU
+            });
+            json!({"start_mm": [15. + r, 10.], "segments": [ring]})
+        })
+        .collect();
+    let pattern = json!({"kind": "project", "paths": paths});
+    let settings = json!({
+        "pattern": pattern, "link_within_mm": 0., "fit_arcs": true, "fit_helices": helices
+    });
+    case(kind, CutterShape::Ball, 0., settings)
+}
+#[test]
+fn passes_chorded_twice_are_chosen_ahead_as_they_are_in_turn() {
+    // Only the finer chords planned, as on the level a ring is a few arcs; the
+    // pass's own over the waves; both where helices are tried on the dome.
+    for (kind, helices) in [("level", false), ("waves", false), ("dome", true)] {
+        let case = rings(kind, helices);
+        let plain = run(&case, 1, true);
+        let alone = run(&case, 1, false);
+        assert_eq!(plain.refusal, None, "{kind}");
+        for workers in [1, 2, 5] {
+            let other = run(&case, workers, false);
+            assert_eq!(other.refusal, None, "{kind} on {workers} threads");
+            assert_eq!(other.moves, plain.moves, "{kind} on {workers} threads");
+            assert_eq!(other.report, plain.report, "{kind} on {workers} threads");
+            assert_eq!(other.work, alone.work, "{kind} on {workers} threads");
+        }
+        // Workers have planned the passes after the first to their ends.
+        let never = AtomicBool::new(false);
+        let mut plan = case.plan(&low_stock(), 3);
+        plan.setup_row(&never).unwrap();
+        assert!(plan.planned.is_some(), "{kind}");
+        assert!(!plan.ahead.passes.is_empty(), "{kind}");
+        for (row, lifted, steps) in &plan.ahead.passes {
+            assert!(lifted.planned.is_some() && steps.is_empty(), "{kind} {row}");
+        }
+        if kind == "level" {
+            let fitted = plain.report["fitted_arcs"].as_u64().unwrap();
+            assert!(fitted >= 16, "{fitted} arcs in 16 rings");
         }
     }
 }
@@ -421,10 +478,13 @@ fn a_long_pass_is_lifted_the_same_in_parts() {
                 .collect(),
         ];
         let course = plan.course();
-        let whole = course.lift(0, &plan.flat_scratch, &never).unwrap();
+        let (pass, fine) = (&plan.passes[0], course.rules.leaves_room());
+        let whole = course
+            .lift_pass(pass, fine, &plan.flat_scratch, &never)
+            .unwrap();
         let bits = |v: &[Vec3]| v.iter().map(|p| p.map(f64::to_bits)).collect::<Vec<_>>();
         for workers in [2, 5] {
-            let parts = course.lift_together(0, workers, &never).unwrap();
+            let parts = course.lift_together(pass, fine, workers, &never).unwrap();
             assert_eq!(bits(&parts.vertices), bits(&whole.vertices));
             assert_eq!(parts.air_start, whole.air_start);
             assert_eq!(parts.air_end, whole.air_end);

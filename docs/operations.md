@@ -58,6 +58,20 @@ stock within reach stands at or above `feed_z_mm`, the whole lift stays at
 feed. The stock-contact check, when configured, verifies each rapid again.
 `Setup(rapid_retracts=False)` keeps every retract at feed, in one move.
 
+A tool that leans or goes round the part leaves along its own axis: `Wrap`,
+`RotaryRoughing`, `RotaryFinishing`, `Swarf`, `MultiaxisFinish` and
+`MultiaxisContour`. What stands above it that way, the rays of the
+`DexelStockSpec` stock decide. The tool feeds until they show the rest of the
+way clear for the whole assembly and one stock cell further, and goes on at
+rapid; where they show all of it clear, all of it is a rapid. Under stock that
+stands over it (a wide cutter under a ledge) it stays at feed. So does a lift
+that ends within two cells of where it comes clear, and one that is not known to
+run in a straight line: in a head that swivels, the way out moves two or three
+axes, and unless the `crash_model` says `rapid_mode="linear"` each may run at
+its own rate. On rotary tables the tool leaves by one axis. The way down to the
+work is a rapid only to the feed height, as above; `RotaryRoughing` and the
+five-axis passes come nearer where the stock lets them.
+
 ## Machining limits: avoid areas and containment
 
 Any operation can be limited to where it may cut:
@@ -2191,9 +2205,11 @@ wall; deviations are then from the wall with it.
 `lead_radius_mm` through `lead_angle_deg` (at most 90), tangent to the cut, so
 it neither stops nor turns on the wall. On a closed wall the arc also follows
 the wall, and over a floor it stays level with the floor. A lead that cuts deeper than the tolerance is refused. Down to the
-lead and back up the tool moves along its own axis, at feed inside the stock's
-box; it travels over the stock at `approach_mm` or more from the box, turning
-its axis there, and starts and ends upright at or above `clearance_z_mm`.
+lead and back up the tool moves along its own axis: down at feed inside the
+stock's box, and up at feed until the stock is shown clear of it
+([Common parameters](#common-parameters)). It travels over the stock at
+`approach_mm` or more from the box, turning its axis there, and starts and ends
+upright at or above `clearance_z_mm`.
 `feed_mm_min` is the speed of the faster end of the flutes: where the axis
 turns the tip's feed is lower.
 
@@ -2420,15 +2436,20 @@ one depth to within rounding (the heights of a pass lifted onto a level CAD
 face come out a few 1e-15 mm apart, and a level facet's own corners likewise;
 what they differ by is counted in the arc's band), and one arc takes up to
 128 chords: a circle projected on a flat top is three arcs (#23; it was 284
-lines, since the pattern is chorded four times finer to leave room for the
-arc). Where no arc fits, as on a sloping pass, that room goes to merging the
-finer chords again wherever the merged chord holds the path error, so the
-option costs few blocks there (3% more on a 40 mm dome; fewer than without
-it where part of the pass is level). Beside the part, where the ball rests
-on the machining base and on no face, level runs are fitted as well (#40):
-the ball cannot go below the base, so there is nothing more to bound a chord
-against (a spiral round a 60 x 50 mm block: 209 arcs there for 850 of its
-2,350 lines; the rest is where the ball rolls over the block's edge).
+lines). A `Spiral`, `Project` or `Morph` pass is chorded twice from the same
+curve: at the whole path error, as without the option, and at 3/16 of it, to
+leave room for the arcs. The passes themselves (how many, where, and how they
+are linked) are those of `fit_arcs=False`. A pass is cut in the finer chords
+only where the arcs make that fewer moves; where none fits, as on a sloping
+plane, it is cut move for move as without the option, so `fit_arcs=True` adds
+no blocks. Passes cut as arcs beside passes cut as chords are the stepover
+apart to within the path error. Where the pass at the whole path error cannot
+be planned, the finer one, which is proven on its own, is cut. Beside the
+part, where the ball rests on the machining base and on no face, level runs
+are fitted as well (#40): the ball cannot go below the base, so there is
+nothing more to bound a chord against (a spiral round a 60 x 50 mm block: 209
+arcs there for 850 of its 2,350 lines; the rest is where the ball rolls over
+the block's edge).
 
 `fit_helices=True` (with `fit_arcs`, #40) also fits runs that climb: a turn of
 a spiral on a slope is cut as a helix, a G2/G3 block with a Z word, its
@@ -2436,12 +2457,12 @@ height linear in the angle about the arc's centre. What the run's own heights
 are off that line is counted in the arc's band with its distance from the
 run in plan, and each climbing chord is bounded against the part by its own
 contact, in pieces where one support does not reach its ends. A spiral over a
-20 mm dome on a 60 x 50 mm block, 0.5 mm pitch, posts in 530 blocks with it
-where its lines were 8,600 (240 helices on the dome). Two things decide how
+20 mm dome on a 60 x 50 mm block, 0.5 mm pitch, posts in 379 blocks with it
+where its lines were 8,418 (172 helices on the dome). Two things decide how
 much is fitted. The mesh: the ball's path follows the facets, and an arc may
 be half the path error (0.0025 mm by default) off its run, so on a mesh
 coarser than that the path wanders more than a helix can follow (the same
-dome meshed to 0.01 mm: 334 helices, and 3,600 of its 8,542 lines left);
+dome meshed to 0.01 mm: 266 helices, and 3,045 of its 8,279 lines left);
 give curved faces a mesh as fine as the arc's band if helices are wanted. And
 the controller: a helix whose climb is under the post's output resolution is
 refused at posting ("helix pitch collapses at output precision"), which is
@@ -2457,7 +2478,7 @@ than a quarter of the arc's band off the chord), and the fit and the proof
 are then the same as for the other patterns, in the row's plane. Where no
 arc fits the chords are merged again as far as the path error allows, so a
 row over a flat is still one line. Measured on a 60 x 50 mm block with a
-20 mm dome, 0.5 mm stepover: 9,365 chords to 547 arcs and 1,847 lines, the
+20 mm dome, 0.5 mm stepover: 9,365 chords to 405 arcs and 1,642 lines, the
 dome left as the lines left it (within 0.006 mm); posted, each arc is one
 `G2`/`G3` block in G18. Rows at `pass_angle_deg` lie in no machine plane and
 stay lines, as do rows under slope, rest or machining limits. To retain
@@ -3904,7 +3925,15 @@ whole turn; there is no seam.
   inside arc hardly wider than the cutter, which stands a little off it. Beyond
   the tolerance either is refused with the number. In an inside corner the pass
   comes to touch both walls and leaves the cutter's own radius
-  (`wall_corner_stock_mm`, from the corner to the cutter).
+  (`wall_corner_stock_mm`, from the corner to the cutter). A short wall between
+  two corners, which the cutter has no room to run beside upright, is cut while
+  it turns from the one corner to the other, and once more a little higher where
+  that does not reach it all the way. Material that still stays on a wall between
+  its corners, or where a curve drawn as lines bends, more than
+  `wall_deviation_mm` and `path_error_mm`, is told as that: `wall_stock` is the
+  most there is and where (`stock_mm`, `x_mm`, `turn_rad`, `radius_mm`), never
+  less than what stands. Above the walls' tolerance `diagnostics` says it in
+  words too. A smaller cutter takes it.
 - **Floors.** Every place the cutter's centre passes over is at the drawn
   depth. A flat end leaves a flat beside walls that run along the axis.
 - **`Wrap.target(x_mm, error_mm=0.02, after=())`** is the solid the work leaves
@@ -4094,6 +4123,9 @@ job = camlib.Job(
 )
 ```
 
+- The stock is the box, or what stands in it: `DexelStockSpec.round_bar(radius_mm, from_mm, to_mm, cell_size_mm, axis=,
+  point_mm=)` for a round bar, `DexelStockSpec.from_mesh(StockMesh(...), cell_size_mm)` for any closed solid (a casting,
+  a forging, a pre-machined blank) with its undercuts and holes. Rapids, entries and rest cuts see it as it is.
 - `Setup.frame` places a setup in the part: its origin and directions in the part's coordinates, its z the way the tool
   points (tip to spindle). Every operation is written in the setup's own coordinates, as in any setup, with +Z up.
 - Leave `Setup.stock` `None`. Planners work from a height view of the shared stock along the setup's Z, on a grid over
@@ -4206,7 +4238,8 @@ model's `initial_rotary_deg`, or an `index_position_mm` for the first setup too,
 `job.programs()` gives the planned programs to a post of your own, each with a `RotarySetup`: its joint values, its index
 position and the planned way to it (`index_moves`).
 
-Not supported: lathe setups, declared blanks (`InitialStock`) and the regeneration cache on a shared stock.
+Not supported: lathe setups, per-cell blank bounds (`InitialStock`: give the blank's solid to the job's stock) and the
+regeneration cache on a shared stock.
 
 ## Plasma and laser cutting: `ThermalCut`
 

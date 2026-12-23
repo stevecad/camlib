@@ -57,8 +57,10 @@ use std::f64::consts::TAU;
 
 mod centres;
 mod envelope;
+mod left;
 mod radial;
 mod target;
+pub use left::WallStock;
 pub use target::{target, target_after};
 
 /// The work, in the unwrapped plane (z = 0 on the wrap radius).
@@ -456,6 +458,12 @@ pub struct WrapReport {
     /// Radial walls, once they are cut: the most that stays in their inside
     /// corners, from the corner to the cutter (its own radius stays).
     pub wall_corner_stock_mm: Option<f64>,
+    /// Radial walls, once they are cut: where the most stays on a wall between
+    /// its corners, or where a curve drawn as lines bends, and how much. None:
+    /// nowhere more than `wall_deviation_mm` and the path's error.
+    pub wall_stock: Option<WallStock>,
+    /// What whoever cuts it should know.
+    pub diagnostics: Vec<String>,
     pub path_error_mm: f64,
     /// The least and greatest angle of the drawing (rad).
     pub turn_rad: [f64; 2],
@@ -634,6 +642,8 @@ impl WrapPlan {
             wall_deviation_mm: deviation,
             oblique_wall_stock_mm: slant,
             wall_corner_stock_mm: None,
+            wall_stock: None,
+            diagnostics: vec![],
             path_error_mm: op.tolerance_mm,
             turn_rad: [extent[1] / op.radius_mm, extent[3] / op.radius_mm],
             stock_read: false,
@@ -793,6 +803,11 @@ impl WrapPlan {
         }
         self.report.geometric_residual_status = ResidualStatus::Unknown;
         Ok(())
+    }
+    /// The run made two moves of the retract handed out last.
+    pub(crate) fn retract_split(&mut self) -> Result<(), String> {
+        self.report.moves += 1;
+        self.writer.split()
     }
     /// Plan against the run's solid stock, not a full bar.
     pub(crate) fn read_solid(
@@ -1067,6 +1082,22 @@ impl WrapPlan {
                     // on either side, which are along other radii than it is.
                     let off = &mut self.report.wall_deviation_mm;
                     *off = off.map(|off| off.max(left.arcs));
+                    // Up to what the walls may be off by it is told, and no
+                    // reason to warn.
+                    let allowed = match self.op.walls {
+                        Walls::Radial { tolerance_mm, .. } => tolerance_mm,
+                        _ => 0.,
+                    };
+                    if let Some(s) = left.wall.filter(|s| s.stock_mm > allowed) {
+                        self.report.diagnostics.push(format!(
+                            "a wall keeps up to {:.4} mm of material near x {:.4}, {:.3}° round, {:.4} mm from the rotary axis: beside the walls next to it the cutter is too wide to come to it there. Finish it with a smaller cutter, or leave the stock where it does no harm",
+                            s.stock_mm,
+                            s.x_mm,
+                            s.turn_rad.to_degrees(),
+                            s.radius_mm
+                        ));
+                    }
+                    self.report.wall_stock = left.wall;
                     Stage::Home
                 }
                 Stage::Home => {

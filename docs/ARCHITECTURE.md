@@ -524,6 +524,8 @@ none (its columns reach its box's faces).
   of the state the last one left (`Cutter::step`), so a worker starts from the
   state the plan is expected to come to, and the plan takes a move made ahead
   only from that very state, bit for bit; otherwise it makes the move itself.
+  With `fit_arcs`, a pass chorded twice is planned to its end by the same
+  function, in one chording or both, before it is entered.
   A search told where to look (`PreparedSurface::contact_near`,
   `segment_clear_over`) returns what the full search returns, and what it was
   told is part of the state, so even the counts of work in a report are the

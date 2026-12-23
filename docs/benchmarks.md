@@ -101,7 +101,7 @@ The last command prints the spans of `camlib::planning_profile` after each workl
 
 | Span | What it times |
 |---|---|
-| `finishing.lift` | A pass lifted onto the part, or short passes lifted and cut together |
+| `finishing.lift` | A pass lifted onto the part, or short passes lifted and cut together; with `fit_arcs`, also planning a pass in the chords it is cut in |
 | `finishing.step` | One move, taken from those made ahead or made in turn |
 | `finishing.window` | Waiting for a window of moves made ahead |
 | `finishing.sift` | A pass's samples judged against rest, slope and machining limits |

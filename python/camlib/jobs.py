@@ -229,8 +229,10 @@ class Setup:
     # space above it in a height field, and no whole-cell stock bound within
     # reach of the tool stands above it there (#430). A lift beside a wall the
     # cutter just cut feeds through that stock to the highest bound within
-    # reach, and rapids the rest of the way (#441). False keeps every retract
-    # at feed.
+    # reach, and rapids the rest of the way (#441). A tool that leans or goes
+    # round the part leaves along its own axis, at rapid from where the rays of
+    # its DexelStockSpec stock show the way clear. False keeps every retract at
+    # feed.
     rapid_retracts: bool = True
     # A lathe setup: its turning definition (camlib.turning.TurningSetup:
     # the part's profile and bore, the chuck, clearance and tolerance). Its
@@ -813,7 +815,9 @@ class Job:
         requests = []
         for setup in setups:
             if setup.turning is not None or setup.initial_stock is not None:
-                raise ValueError(f"setup {setup.id!r}: a lathe setup, or one with its own blank, shares no stock")
+                raise ValueError(
+                    f"setup {setup.id!r}: a lathe setup, or one with its own blank, shares no stock (give the blank to Job(stock=...))"
+                )
             if setup.stock is not None and (not isinstance(setup.stock, StockSpec) or setup.stock.mesh is not None):
                 raise ValueError(
                     f"setup {setup.id!r}: the job's stock is shared; leave the setup's stock None, or give the grid it "

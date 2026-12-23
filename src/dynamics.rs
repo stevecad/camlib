@@ -95,6 +95,10 @@ pub struct RotaryLimits {
     /// Each linear joint's highest speed (`Machine.max_axis_feed_mm_min`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_axis_feed_mm_min: Option<Vec3>,
+    /// The acceleration the linear joints may need to follow a block's path
+    /// at its steady feed (`Machine.max_normal_accel_mm_s2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_normal_accel_mm_s2: Option<f64>,
 }
 /// How far a block moves the tip and each joint: over a block whose joints
 /// turn at a constant rate the distance itself, otherwise the fastest rate
@@ -122,6 +126,12 @@ impl RotaryLimits {
             return Err(
                 "rotary limits: max_axis_feed_mm_min must be three positive finite speeds".into(),
             );
+        }
+        if self
+            .max_normal_accel_mm_s2
+            .is_some_and(|v| !(v.is_finite() && v > 0.))
+        {
+            return Err("rotary limits: max_normal_accel_mm_s2 must be positive and finite".into());
         }
         Ok(())
     }
@@ -509,6 +519,8 @@ fn path_accel(length: f64, turned: [f64; 2], machine: &PreparedKinematics, accel
 struct RotaryCap {
     length: f64,
     turned: [f64; 2],
+    /// The least time the linear joints' own acceleration leaves the move.
+    bend_seconds: f64,
     feed_mm_min: f64,
     accel: f64,
 }
@@ -524,23 +536,25 @@ fn rotary_cap(
         max_feed_mm_min: settings.max_feed_mm_min,
         rapid_feed_mm_min: Some(settings.policy.rapid_feed_mm_min),
         max_axis_feed_mm_min: settings.max_axis_feed_mm_min,
+        max_normal_accel_mm_s2: settings.max_normal_accel_mm_s2,
     };
     let machine = track.machine();
     let seconds = limits.least_seconds(&demand, None, motion.feed_mm_min.is_none(), machine);
     // A feed set from this same limit is on it but for the last digit.
     let mut feed_mm_min = 60. * demand.tip_mm / seconds * (1. + 1e-12);
-    if let (Some(limit), true) = (settings.max_normal_accel_mm_s2, motion.axis.is_fixed()) {
-        let at_unit = motion
-            .curve
-            .prepare(tolerance)?
-            .nominal_normal_acceleration(60.)?;
-        if at_unit > 0. {
-            feed_mm_min = feed_mm_min.min(60. * (limit / at_unit).sqrt());
+    // Taken on the linear joints' own path (4.3): with the rotary joints held
+    // it is the tip's, and the limit the plain v^2 / R.
+    let mut bend_seconds = 0.;
+    if let Some(limit) = settings.max_normal_accel_mm_s2 {
+        bend_seconds = (track.bend(motion, tolerance)? / limit).sqrt();
+        if bend_seconds > 0. {
+            feed_mm_min = feed_mm_min.min(60. * demand.tip_mm / bend_seconds);
         }
     }
     Ok(RotaryCap {
         length: demand.tip_mm,
         turned: demand.rotary_rad,
+        bend_seconds,
         feed_mm_min,
         accel: path_accel(
             demand.tip_mm,
@@ -559,7 +573,7 @@ fn turning_segment(
     settings: &Settings,
     track: &RotaryTrack,
 ) -> Result<Segment, String> {
-    let seconds = turning_seconds(cap.turned, track.machine());
+    let seconds = turning_seconds(cap.turned, track.machine()).max(cap.bend_seconds);
     Ok(Segment {
         event_index,
         motion_id: motion.id,
@@ -724,6 +738,8 @@ pub fn schedule(
     let mut previous: Option<(usize, Vec3)> = None;
     let mut limited = 0;
     let mut unmodeled = 0;
+    // The turns in place that lead into a segment, as time.
+    let mut in_place: Vec<(usize, f64)> = vec![];
     let mut identity = Sha256::new();
     identity.update(b"camlib-motion-policy-v1\0");
     identity.update(serde_json::to_vec(&settings).map_err(|e| e.to_string())?);
@@ -755,6 +771,17 @@ pub fn schedule(
             unmodeled += 1;
             continue;
         };
+        if let Some(track) = &mut track {
+            let turned = track.turn_in_place(motion)?;
+            if turned != [0.; 2] {
+                previous = None;
+                let seconds = turning_seconds(turned, track.machine());
+                in_place.push((
+                    segments.len(),
+                    add_seconds(seconds, settings.policy.per_block_s, motion.id)?,
+                ));
+            }
+        }
         let (segment, accel) = match &track {
             None => (
                 capped_segment(motion, index, program.tolerance_mm, &settings)?,
@@ -841,6 +868,7 @@ pub fn schedule(
         ));
     }
     let mut seconds = 0.;
+    let mut in_place = in_place.into_iter().peekable();
     for (i, s) in segments.iter_mut().enumerate() {
         cancelled(cancel)?;
         // A move of the rotary joints alone has its whole time already.
@@ -849,6 +877,9 @@ pub fn schedule(
             if joins[i + 1] == 0. {
                 s.seconds = add_seconds(s.seconds, settings.policy.per_block_s, s.motion_id)?;
             }
+        }
+        if let Some((_, turn)) = in_place.next_if(|(at, _)| *at == i) {
+            s.seconds = add_seconds(s.seconds, turn, s.motion_id)?;
         }
         seconds = add_seconds(seconds, s.seconds, s.motion_id)?;
         identity.update(s.scheduled_feed_mm_min.unwrap_or(0.).to_le_bytes());
@@ -863,7 +894,7 @@ pub fn schedule(
         unmodeled_state_events: unmodeled,
         segments,
         scope: if track.is_some() {
-            "Nominal tip path of a program on a rotary machine; constant scalar tangential acceleration lowered to each rotary joint's own, every linear and rotary joint's declared rate, no jerk or linear axis-acceleration model. Stops at state events, rapid boundaries and non-tangent corners; each stop adds the policy's per-block seconds. A move of the rotary joints alone takes their rest-to-rest time. Rapid speed is an authored estimate. Excludes tool-change/spindle/operator dwell, endpoint correction and controller behavior; not physical cycle time."
+            "Nominal tip path of a program on a rotary machine; constant scalar tangential acceleration lowered to each rotary joint's own, every linear and rotary joint's declared rate, no jerk or linear axis-acceleration model. Stops at state events, rapid boundaries and non-tangent corners; each stop adds the policy's per-block seconds. A move of the rotary joints alone takes their rest-to-rest time, as does the outer joint's turn in place where a planned tool axis leaves that joint's own axis, counted with the move it leads into. Rapid speed is an authored estimate. Excludes tool-change/spindle/operator dwell, endpoint correction and controller behavior; not physical cycle time."
         } else {
             "Nominal line/arc/helix path; constant scalar tangential acceleration, optional separate normal/axis-speed limits, no jerk or axis-acceleration model. Stops at state events (a beam power change on the move is none), rapid boundaries and non-tangent corners; each stop adds the policy's per-block seconds. Rapid speed is an authored estimate. Excludes tool-change/spindle/operator dwell, endpoint correction and controller behavior; not physical cycle time."
         },

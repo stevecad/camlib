@@ -19,11 +19,16 @@
 //! there with the next segment already looked at. One step on the two agree, so
 //! the worker before goes that one step past its end.
 //!
-//! What is worked out ahead is held to a window, so that a run stops within
+//! A pass chorded twice (`ParallelPlan::finer_passes`) is cut in the chords
+//! that take fewer moves, which only the end of the pass tells, so it is
+//! planned to its end before it is entered (`Ahead::choose`): a short one by one
+//! worker, a long one with its parts shared out as above.
+//!
+//! What else is worked out ahead is held to a window, so that a run stops within
 //! milliseconds of being cancelled, its first move does not wait for the last
 //! and the memory stays bounded. On one core, or where threads cannot be had
 //! (WebAssembly reports no parallelism), nothing is worked out ahead.
-use super::cutting::{CutState, Cutter, LIFT_RUN, Rules, Scratch, Step};
+use super::cutting::{CutState, Cutter, LIFT_RUN, Moved, Rules, Scratch, Step, Tally};
 use super::*;
 use std::collections::VecDeque;
 
@@ -44,6 +49,9 @@ const LIFT_PART: usize = 8 * LIFT_RUN;
 /// Stretches between two points of a long pass given their vertices
 /// (`row_vertices`) by one worker at a time.
 const DENSE_PART: usize = 8;
+/// Moves planned ahead of a pass between two looks at the memory there is: a
+/// look reads the system's own account of it.
+const MEMORY_CHECK: usize = 1024;
 
 /// The signal a worker is given. One type of its own: the planner is compiled
 /// for it once, not once more for every caller's signal (#194).
@@ -67,6 +75,9 @@ pub(super) struct Course<'a> {
     pub(super) rules: Rules<'a>,
     /// The passes, empty for the plain rows of a raster.
     pub(super) passes: &'a [Pass],
+    /// Each of them in finer chords, where it has them
+    /// (`ParallelPlan::finer_passes`).
+    pub(super) finer: &'a [Option<Pass>],
     /// Those rows: their coordinates where they are not evenly spaced
     /// (`ParallelPlan::raster_coordinates`), their number and pitch, and how
     /// far they run outside the stock before the cutter comes down.
@@ -79,9 +90,34 @@ pub(super) struct Course<'a> {
 /// A pass on the part.
 pub(super) struct Lifted {
     pub(super) vertices: Vec<Vec3>,
+    /// Its chording (`Cutter::fine`).
+    pub(super) fine: bool,
+    /// Its moves, where it was planned to its end to choose its chords.
+    pub(super) planned: Option<Planned>,
     pub(super) air_start: Vec3,
     pub(super) air_end: Vec3,
     pub(super) work: SurfaceWork,
+}
+/// The moves of a pass planned before it is entered.
+pub(super) struct Planned {
+    /// Those still to come.
+    pub(super) cuts: VecDeque<Moved>,
+    /// How many there were that cut: the others are vertical transitions.
+    cutting: usize,
+    /// What they add to the report (`Tally::add_planned`).
+    pub(super) tally: Tally,
+}
+impl Lifted {
+    /// Whether this pass, planned, is cut in place of `finer`, the same one in
+    /// finer chords: always where that one was not planned.
+    fn pays_over(&self, finer: &Self) -> bool {
+        match (&self.planned, &finer.planned) {
+            (Some(own), Some(finer)) => {
+                own.cuts.len() <= finer.cuts.len() || own.cutting < finer.cutting
+            }
+            _ => true,
+        }
+    }
 }
 impl Course<'_> {
     /// A raster row's ends, from the pass's start to its end, and which way
@@ -110,58 +146,71 @@ impl Course<'_> {
         let [low, high] = ends;
         (if reverse { [high, low] } else { ends }, reverse)
     }
-    /// Lift pass `row` onto the part.
-    ///
-    /// A pattern pass is entered and left vertically. Above a contact the
-    /// cutter only moves away from the protected solid, which is extruded
-    /// downward, so those vertical moves need no further clearance proof. A
-    /// raster row is entered and left along itself, which is proven here.
-    pub(super) fn lift(
+    /// Lift raster row `row` onto the part. It is entered and left along
+    /// itself, which is proven here.
+    fn lift_row(
         &self,
         row: usize,
         scratch: &Scratch,
         cancel: &impl CancelSignal,
     ) -> Result<Lifted, String> {
-        let cutter = Cutter {
-            rules: self.rules,
-            vertices: &[],
-            scratch,
-        };
+        let cutter = self.rules.lifter(scratch);
         let mut work = SurfaceWork::default();
-        let (vertices, air) = if self.passes.is_empty() {
-            let (ends, reverse) = self.row(row);
-            let vertices = cutter.lift(&ends, &mut work, cancel)?;
-            let (a, b) = (vertices[0], vertices[1]);
-            let (mut air_start, mut air_end) = (a, b);
-            let axis = self.rules.axis;
-            air_start[axis] = if reverse { self.high } else { self.low };
-            air_end[axis] = if reverse { self.low } else { self.high };
-            if !cutter.clear(air_start, a, &mut work, cancel)?
-                || !cutter.clear(b, air_end, &mut work, cancel)?
-            {
-                return Err("parallel exterior entry/exit is not continuously clear".into());
-            }
-            (vertices, [air_start, air_end])
-        } else {
-            let vertices = cutter.lift(&self.passes[row], &mut work, cancel)?;
-            let ends = [vertices[0], vertices[vertices.len() - 1]];
-            (vertices, ends)
-        };
+        let (ends, reverse) = self.row(row);
+        let vertices = cutter.lift(&ends, &mut work, cancel)?;
+        let (a, b) = (vertices[0], vertices[1]);
+        let (mut air_start, mut air_end) = (a, b);
+        let axis = self.rules.axis;
+        air_start[axis] = if reverse { self.high } else { self.low };
+        air_end[axis] = if reverse { self.low } else { self.high };
+        if !cutter.clear(air_start, a, &mut work, cancel)?
+            || !cutter.clear(b, air_end, &mut work, cancel)?
+        {
+            return Err("parallel exterior entry/exit is not continuously clear".into());
+        }
         Ok(Lifted {
             vertices: cutter.row_vertices(vertices, &mut work, cancel)?,
-            air_start: air[0],
-            air_end: air[1],
+            fine: self.rules.leaves_room(),
+            planned: None,
+            air_start,
+            air_end,
             work,
         })
     }
-    /// `lift` for a long pass, its points shared out.
+    /// Lift a pattern pass onto the part. `fine`: its chording
+    /// (`Cutter::fine`).
+    ///
+    /// It is entered and left vertically. Above a contact the cutter only
+    /// moves away from the protected solid, which is extruded downward, so
+    /// those vertical moves need no further clearance proof.
+    pub(super) fn lift_pass(
+        &self,
+        pass: &[[f64; 2]],
+        fine: bool,
+        scratch: &Scratch,
+        cancel: &impl CancelSignal,
+    ) -> Result<Lifted, String> {
+        let cutter = self.rules.lifter(scratch);
+        let mut work = SurfaceWork::default();
+        let vertices = cutter.lift(pass, &mut work, cancel)?;
+        let (air_start, air_end) = (vertices[0], vertices[vertices.len() - 1]);
+        Ok(Lifted {
+            vertices: cutter.row_vertices(vertices, &mut work, cancel)?,
+            fine,
+            planned: None,
+            air_start,
+            air_end,
+            work,
+        })
+    }
+    /// `lift_pass` for a long pass, its points shared out.
     fn lift_together(
         &self,
-        row: usize,
+        pass: &[[f64; 2]],
+        fine: bool,
         workers: usize,
         cancel: &impl CancelSignal,
     ) -> Result<Lifted, String> {
-        let pass = &self.passes[row];
         let parts: Vec<_> = pass.chunks(LIFT_PART).collect();
         let lifted = spread(parts.len(), workers, cancel, |i, stop| {
             self.lift_points(parts[i], &Stop(stop))
@@ -188,6 +237,8 @@ impl Course<'_> {
         }
         Ok(Lifted {
             vertices,
+            fine,
+            planned: None,
             air_start,
             air_end,
             work,
@@ -200,12 +251,7 @@ impl Course<'_> {
     ) -> Result<(Vec<Vec3>, SurfaceWork), String> {
         let mut work = SurfaceWork::default();
         let scratch = self.rules.scratch();
-        let cutter = Cutter {
-            rules: self.rules,
-            vertices: &[],
-            scratch: &scratch,
-        };
-        let vertices = cutter.lift(points, &mut work, stop)?;
+        let vertices = self.rules.lifter(&scratch).lift(points, &mut work, stop)?;
         Ok((vertices, work))
     }
     fn dense_points(
@@ -215,30 +261,33 @@ impl Course<'_> {
     ) -> Result<(Vec<Vec3>, SurfaceWork), String> {
         let mut work = SurfaceWork::default();
         let scratch = self.rules.scratch();
-        let cutter = Cutter {
-            rules: self.rules,
-            vertices: &[],
-            scratch: &scratch,
-        };
-        let vertices = cutter.row_vertices(points, &mut work, stop)?;
+        let vertices = self
+            .rules
+            .lifter(&scratch)
+            .row_vertices(points, &mut work, stop)?;
         Ok((vertices, work))
     }
-    /// Pass `row` lifted and cut to its end; None where that is refused: the
-    /// plan finds the refusal itself when it comes to it.
+    /// Pass `row` lifted and cut to its end, in the chords chosen for it where
+    /// it is chorded twice; None where that is refused: the plan finds the
+    /// refusal itself when it comes to it.
     fn whole_pass(
         &self,
         row: usize,
         stop: &Stop<'_>,
     ) -> Result<Option<(Lifted, Vec<Noted>)>, String> {
         let scratch = self.rules.scratch();
-        let lifted = match self.lift(row, &scratch, stop) {
+        let lifted = match Ahead::with(1).lift(self, row, &scratch, stop) {
             Ok(lifted) => lifted,
             Err(e) if stop.is_cancelled() => return Err(e),
             Err(_) => return Ok(None),
         };
+        if lifted.planned.is_some() {
+            return Ok(Some((lifted, vec![])));
+        }
         let cutter = Cutter {
             rules: self.rules,
             vertices: &lifted.vertices,
+            fine: lifted.fine,
             scratch: &scratch,
         };
         let start = cutter.expected(0);
@@ -251,22 +300,32 @@ impl Course<'_> {
             let ([a, b], _) = self.row(row);
             return weight(a, b, radius);
         }
-        self.passes[row]
-            .windows(2)
-            .map(|w| weight(w[0], w[1], radius))
-            .sum()
+        let along =
+            |pass: &Pass| -> f64 { pass.windows(2).map(|w| weight(w[0], w[1], radius)).sum() };
+        let finer = self.finer.get(row).and_then(Option::as_ref);
+        along(&self.passes[row]) + finer.map_or(0., along)
     }
 }
-impl Rules<'_> {
+impl<'a> Rules<'a> {
     /// Scratch for one thread.
     fn scratch(&self) -> Scratch {
         self.flat.map_or_else(Scratch::default, |f| f.scratch())
+    }
+    /// A cutter with no pass yet, to lift one.
+    fn lifter(&self, scratch: &'a Scratch) -> Cutter<'a> {
+        Cutter {
+            rules: *self,
+            vertices: &[],
+            fine: false,
+            scratch,
+        }
     }
     /// A stretch of a lifted pass cut from `start` to the step after it has
     /// passed vertex `end`.
     fn stretch(
         &self,
         vertices: &[Vec3],
+        fine: bool,
         start: Option<&CutState>,
         first: usize,
         end: usize,
@@ -276,6 +335,7 @@ impl Rules<'_> {
         let cutter = Cutter {
             rules: *self,
             vertices,
+            fine,
             scratch: &scratch,
         };
         let start = start.cloned().unwrap_or_else(|| cutter.expected(first));
@@ -382,9 +442,11 @@ pub(super) struct Ahead {
     /// threads are started less often.
     parts: usize,
     /// Steps taken from those noted, and steps made by the plan itself while
-    /// there were noted ones to take.
-    taken: usize,
-    missed: usize,
+    /// there were noted ones to take: apart for the two chordings
+    /// (`Cutter::fine`), as arcs carried from one start seldom meet those
+    /// carried from another.
+    taken: [usize; 2],
+    missed: [usize; 2],
 }
 impl Default for Ahead {
     fn default() -> Self {
@@ -400,17 +462,180 @@ impl Ahead {
             steps: VecDeque::new(),
             until: 0,
             parts: workers,
-            taken: 0,
-            missed: 0,
+            taken: [0; 2],
+            missed: [0; 2],
         }
     }
     fn grow(&mut self) {
         self.parts = (2 * self.parts).min(8 * self.workers);
     }
-    /// The current pass is not the one the steps noted for it were made on.
-    pub(super) fn forget_pass(&mut self) {
+    /// The steps noted were made on another pass than the current one.
+    fn forget_pass(&mut self) {
         self.steps.clear();
         self.until = 0;
+    }
+    /// Pass `row`, lifted as it now is, in the chords it is cut in.
+    pub(super) fn lift(
+        &mut self,
+        course: &Course<'_>,
+        row: usize,
+        scratch: &Scratch,
+        cancel: &impl CancelSignal,
+    ) -> Result<Lifted, String> {
+        self.forget_pass();
+        if course.passes.is_empty() {
+            return course.lift_row(row, scratch, cancel);
+        }
+        let pass = &course.passes[row];
+        if let Some(Some(finer)) = course.finer.get(row) {
+            return self.choose(course, pass, finer, scratch, cancel);
+        }
+        self.lift_pass(course, pass, course.rules.leaves_room(), scratch, cancel)
+    }
+    fn lift_pass(
+        &self,
+        course: &Course<'_>,
+        pass: &[[f64; 2]],
+        fine: bool,
+        scratch: &Scratch,
+        cancel: &impl CancelSignal,
+    ) -> Result<Lifted, String> {
+        if self.workers > 1 && pass.len() > LIFT_PART {
+            return course.lift_together(pass, fine, self.workers, cancel);
+        }
+        course.lift_pass(pass, fine, scratch, cancel)
+    }
+    /// A pass that is chorded twice (`ParallelPlan::finer_passes`), lifted and
+    /// planned in the chords that take fewer moves (#23), or in those of the
+    /// two that can be planned. The finer chords
+    /// leave room for arcs; where none is fitted, or too few to pay for the
+    /// finer chords between them, the pass is cut in its own chords, move for
+    /// move as without `fit_arcs`, so the option adds no blocks. Both are the
+    /// same stretch of the same curve and lie within the path error of it, so
+    /// whichever is cut beside whichever, the passes stay the stepover apart
+    /// to within that error.
+    ///
+    /// Each chording is planned only where it can be the one cut: the finer
+    /// one where the pass has a run an arc can be fitted to, the pass's own
+    /// where it could take fewer moves (`least_moves`). The work counted is
+    /// that of all that was planned, cut or not.
+    fn choose(
+        &mut self,
+        course: &Course<'_>,
+        pass: &[[f64; 2]],
+        finer: &[[f64; 2]],
+        scratch: &Scratch,
+        cancel: &impl CancelSignal,
+    ) -> Result<Lifted, String> {
+        let op = course.rules.op;
+        let mut work = SurfaceWork::default();
+        let planned = self
+            .lift_pass(course, finer, true, scratch, cancel)
+            .and_then(|mut fine| {
+                work += fine.work;
+                if op.fit_helices || has_level_run(&fine.vertices, 16. * op.tolerance_mm) {
+                    fine.planned = Some(self.plan(course, &fine, scratch, &mut work, cancel)?);
+                }
+                Ok(fine)
+            });
+        let mut lifted = match planned {
+            Ok(fine) => fine,
+            Err(why) if cancel.is_cancelled() || why.contains("cancelled") => return Err(why),
+            // As without `fit_arcs`, where that can be cut.
+            Err(why) => {
+                let own = self.plan_own(course, pass, scratch, &mut work, cancel)?;
+                self.forget_pass();
+                return own.map(|own| Lifted { work, ..own }).ok_or(why);
+            }
+        };
+        let least = least_moves(pass, op.tolerance_mm);
+        if lifted
+            .planned
+            .as_ref()
+            .is_none_or(|p| p.cuts.len() >= least)
+            && let Some(own) = self.plan_own(course, pass, scratch, &mut work, cancel)?
+            && own.pays_over(&lifted)
+        {
+            lifted = own;
+        }
+        self.forget_pass();
+        lifted.work = work;
+        Ok(lifted)
+    }
+    /// The pass in its own chords (at the whole path error, as it is cut
+    /// without `fit_arcs`), planned to its end. None where that cannot be
+    /// planned: the finer chords of the same pass, proven on their own, then
+    /// stand. A cancelled plan is no such answer and is passed on.
+    pub(super) fn plan_own(
+        &mut self,
+        course: &Course<'_>,
+        pass: &[[f64; 2]],
+        scratch: &Scratch,
+        work: &mut SurfaceWork,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<Lifted>, String> {
+        let planned = self
+            .lift_pass(course, pass, false, scratch, cancel)
+            .and_then(|mut own| {
+                *work += own.work;
+                own.planned = Some(self.plan(course, &own, scratch, work, cancel)?);
+                Ok(own)
+            });
+        match planned {
+            Ok(own) => Ok(Some(own)),
+            Err(why) if cancel.is_cancelled() || why.contains("cancelled") => Err(why),
+            Err(_) => Ok(None),
+        }
+    }
+    /// Every move of a lifted pass, from the tool at its first vertex to its
+    /// end. `work` is added to even where the pass is refused.
+    pub(super) fn plan(
+        &mut self,
+        course: &Course<'_>,
+        lifted: &Lifted,
+        scratch: &Scratch,
+        work: &mut SurfaceWork,
+        cancel: &impl CancelSignal,
+    ) -> Result<Planned, String> {
+        self.forget_pass();
+        let cutter = Cutter {
+            rules: course.rules,
+            vertices: &lifted.vertices,
+            fine: lifted.fine,
+            scratch,
+        };
+        let mut planned = Planned {
+            cuts: VecDeque::new(),
+            cutting: 0,
+            tally: Tally::default(),
+        };
+        let mut state = cutter.expected(0);
+        loop {
+            let step = self.step(&cutter, &state, cancel)?;
+            *work += step.tally.work;
+            planned.tally.add_planned(&step.tally);
+            let Some(moved) = step.moved else {
+                return Ok(planned);
+            };
+            // As `ParallelPlan::emit`: a line too short to be a move is none,
+            // and any other must be one that can be moved along. An arc was
+            // asked that when it was fitted.
+            let line = moved.curve.is_none();
+            if !(line && already_there(state.position, moved.end)) {
+                if line {
+                    let (start, end) = (state.position, moved.end);
+                    Curve::Line { start, end }.prepare(course.rules.op.tolerance_mm)?;
+                }
+                planned.cutting += usize::from(moved.kind == MoveKind::Cut);
+                planned.cuts.push_back(moved);
+                let n = planned.cuts.len();
+                if n.is_multiple_of(MEMORY_CHECK) {
+                    let bytes = n as u128 * std::mem::size_of::<Moved>() as u128;
+                    crate::resources::check_memory(bytes, "planned finishing cuts")?;
+                }
+            }
+            state = step.after;
+        }
     }
     /// Pass `row`, lifted; the short passes that follow it are lifted and cut
     /// with it.
@@ -423,7 +648,6 @@ impl Ahead {
     ) -> Result<Lifted, String> {
         #[cfg(feature = "profile-planning")]
         let _profile = crate::planning_profile::span("finishing.lift");
-        self.forget_pass();
         while self.passes.front().is_some_and(|(r, ..)| *r < row) {
             self.passes.pop_front();
         }
@@ -458,10 +682,7 @@ impl Ahead {
             self.until = lifted.vertices.len();
             return Ok(lifted);
         }
-        if self.workers > 1 && course.passes.get(row).is_some_and(|p| p.len() > LIFT_PART) {
-            return course.lift_together(row, self.workers, cancel);
-        }
-        course.lift(row, scratch, cancel)
+        self.lift(course, row, scratch, cancel)
     }
     /// The step from `state`, made now or taken from those noted.
     pub(super) fn step(
@@ -484,7 +705,7 @@ impl Ahead {
             found = self.find(state);
         }
         let Some(at) = found else {
-            self.missed += usize::from(!self.steps.is_empty());
+            self.missed[usize::from(cutter.fine)] += usize::from(!self.steps.is_empty());
             return cutter.step(state, cancel);
         };
         // Taken only once nothing can stop the move any more: a run cancelled
@@ -492,7 +713,7 @@ impl Ahead {
         if cancel.is_cancelled() {
             return Err("parallel planning cancelled".into());
         }
-        self.taken += 1;
+        self.taken[usize::from(cutter.fine)] += 1;
         self.steps.drain(..at);
         self.steps
             .pop_front()
@@ -518,8 +739,9 @@ impl Ahead {
         // Expectations that go wrong more often than not are not worth their
         // threads: chords merged two by two from an odd vertex never meet
         // those merged from an even one.
-        if self.missed > 256 && self.missed > self.taken {
-            self.workers = 1;
+        let fine = usize::from(cutter.fine);
+        if self.missed[fine] > 256 && self.missed[fine] > self.taken[fine] {
+            self.until = vertices.len();
             return Ok(());
         }
         let mut starts = vec![state.cursor];
@@ -555,10 +777,17 @@ impl Ahead {
         }
         #[cfg(feature = "profile-planning")]
         let _profile = crate::planning_profile::span("finishing.window");
-        let rules = cutter.rules;
+        let (rules, chording) = (cutter.rules, cutter.fine);
         let parts = spread(starts.len() - 1, self.workers, cancel, |i, stop| {
             let from = (i == 0).then_some(state);
-            rules.stretch(vertices, from, starts[i], starts[i + 1], &Stop(stop))
+            rules.stretch(
+                vertices,
+                chording,
+                from,
+                starts[i],
+                starts[i + 1],
+                &Stop(stop),
+            )
         })?;
         self.steps = parts.into_iter().flatten().collect();
         self.until = end + 1;

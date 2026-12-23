@@ -166,6 +166,43 @@ pub(super) struct Moved {
     pub(super) kind: MoveKind,
     pub(super) curve: Option<Curve>,
 }
+impl Moved {
+    /// A move planned before the pass was entered, from where the tool is.
+    /// The way to a pass's start ends within `MIN_LINE_MM` of it, not always
+    /// on it to the bit (a ramp whose last point is there already:
+    /// `ParallelPlan::emit`), and a curve starts where the one before it
+    /// ended.
+    pub(super) fn starting_at(&self, tip: Vec3) -> Self {
+        let mut moved = self.clone();
+        match &mut moved.curve {
+            Some(Curve::Arc {
+                start,
+                end,
+                center,
+                plane,
+                ..
+            }) => {
+                let w = plane.axes()[2];
+                *start = tip;
+                end[w] = tip[w];
+                center[w] = tip[w];
+                moved.end = *end;
+            }
+            Some(Curve::Helix {
+                start,
+                center,
+                plane,
+                ..
+            }) => {
+                let w = plane.axes()[2];
+                *start = tip;
+                center[w] = tip[w];
+            }
+            Some(Curve::Line { .. }) | None => {}
+        }
+        moved
+    }
+}
 /// What a step adds to the report.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Tally {
@@ -180,6 +217,30 @@ pub(super) struct Tally {
     fitted_helices: usize,
 }
 impl Tally {
+    /// The arc or helix a move is, if it is one.
+    pub(super) fn fitted(curve: Option<&Curve>) -> Self {
+        let helix = matches!(curve, Some(Curve::Helix { .. }));
+        let arc = matches!(curve, Some(Curve::Arc { .. }));
+        Self {
+            fitted_arcs: usize::from(arc || helix),
+            fitted_helices: usize::from(helix),
+            ..Self::default()
+        }
+    }
+    /// What the steps of a pass planned before it is entered add besides the
+    /// work, counted when it is done, and the arcs, counted as they are cut.
+    pub(super) fn add_planned(&mut self, step: &Self) {
+        self.reused_segments += step.reused_segments;
+        self.adaptive_splits += step.adaptive_splits;
+        self.compacted_vertices += step.compacted_vertices;
+        self.vertical_transitions += step.vertical_transitions;
+        self.max_transition_height_mm = self
+            .max_transition_height_mm
+            .max(step.max_transition_height_mm);
+        if let Some(excess) = step.excess_mm {
+            self.excess_mm = Some(self.excess_mm.map_or(excess, |w| w.max(excess)));
+        }
+    }
     pub(super) fn add_to(&self, report: &mut ParallelReport) {
         report.work += self.work;
         report.reused_segments += self.reused_segments;
@@ -228,7 +289,37 @@ struct Fitted {
     curve: Curve,
     cursor: usize,
     excess: f64,
-    helix: bool,
+}
+/// The first of `counts`, the longest first, that `fit` fits a curve to. Where
+/// a longer one failed before it, the length is searched for between the two by
+/// halving, to carry the curve as far as it cleanly fits. No run of fewer than
+/// four vertices is tried.
+fn furthest(
+    counts: impl IntoIterator<Item = usize>,
+    mut fit: impl FnMut(usize) -> Result<Option<Fitted>, String>,
+) -> Result<Option<Fitted>, String> {
+    let mut failed = None;
+    for count in counts {
+        if count < 4 {
+            break;
+        }
+        let Some(mut best) = fit(count)? else {
+            failed = Some(count);
+            continue;
+        };
+        let (mut low, mut high) = (count, failed.unwrap_or(count));
+        while low + 1 < high {
+            let middle = (low + high) / 2;
+            if let Some(longer) = fit(middle)? {
+                low = middle;
+                best = longer;
+            } else {
+                high = middle;
+            }
+        }
+        return Ok(Some(best));
+    }
+    Ok(None)
 }
 /// Whether the tool at `from` is already at `end`: no motion line is that
 /// short (1e-9 mm). Two passes whose end and start coincide but for rounding
@@ -267,12 +358,21 @@ impl Rules<'_> {
             && self.op.pass_angle_deg.is_none()
             && self.flat.is_none()
     }
+    /// Whether a pass chorded once leaves part of the path error unspent
+    /// (`Cutter::fine`). A curve given in plan is chorded at the whole of it.
+    pub(super) fn leaves_room(&self) -> bool {
+        fine_chords(self.op) && !chorded_pattern(&self.op.pattern)
+    }
 }
 /// The rules, the pass they are applied to and one thread's scratch.
 pub(super) struct Cutter<'a> {
     pub(super) rules: Rules<'a>,
     /// The pass, lifted onto the part (`ParallelPlan::vertices`).
     pub(super) vertices: &'a [Vec3],
+    /// Whether the pass leaves part of the path error for fitting arcs and
+    /// merging chords. A pass chorded at the whole path error does not: an
+    /// arc or a merge there would spend it twice.
+    pub(super) fine: bool,
     pub(super) scratch: &'a Scratch,
 }
 impl<'a> std::ops::Deref for Cutter<'a> {
@@ -432,17 +532,21 @@ impl Cutter<'_> {
     }
     /// How far from a merged chord, in XY, a vertex it leaves out may lie.
     ///
-    /// Vertices on one straight line are merged. With `fit_arcs` the pattern
-    /// was chorded finer (`FINE_CHORD`), to leave three quarters of the path
-    /// error for an arc; where no arc is fitted those three quarters go to
-    /// merging chords instead: a chord may leave out vertices up to that far
-    /// from it (the pattern is within the rest of the chords it was given as)
-    /// (#23).
+    /// Vertices on one straight line are merged. Where the pass leaves part of
+    /// the path error for it (`fine`), that part goes to merging chords no arc
+    /// was fitted to: a chord may leave out vertices up to that far from it,
+    /// as the curve is within the rest of the chords it was given as (#23):
+    /// `FINE_CHORD` of the path error for a pattern chorded that fine, a
+    /// quarter for the others. A pass in its own chords has spent the whole
+    /// path error on them: only points on the merged chord are left out, with
+    /// and without `fit_arcs`.
     pub(super) fn off_chord(&self) -> f64 {
-        if fine_chords(self.op) {
-            0.75 * self.op.path_error_mm
-        } else {
+        if !self.fine {
             self.op.tolerance_mm
+        } else if chorded_pattern(&self.op.pattern) {
+            (1. - FINE_CHORD) * self.op.path_error_mm
+        } else {
+            0.75 * self.op.path_error_mm
         }
     }
     /// The next move of the pass from `state`.
@@ -458,6 +562,7 @@ impl Cutter<'_> {
         let Some(arc) = self.fitted_cut(state, &mut search, cancel)? else {
             return self.next_cut(state, search, cancel);
         };
+        let arcs = Tally::fitted(Some(&arc.curve));
         Ok(Step {
             moved: Some(Moved {
                 end: arc.end,
@@ -471,9 +576,7 @@ impl Cutter<'_> {
             tally: Tally {
                 work: search.work,
                 excess_mm: Some(arc.excess),
-                fitted_arcs: 1,
-                fitted_helices: usize::from(arc.helix),
-                ..Tally::default()
+                ..arcs
             },
         })
     }
@@ -488,6 +591,7 @@ impl Cutter<'_> {
         cancel: &impl CancelSignal,
     ) -> Result<Option<Fitted>, String> {
         if !self.op.fit_arcs
+            || !self.fine
             || self.flat.is_some()
             || self.shift != 0.
             || (self.op.pattern.is_raster() && self.op.pass_angle_deg.is_some())
@@ -501,6 +605,9 @@ impl Cutter<'_> {
             return Ok(None);
         }
         let budget = (self.op.path_error_mm / 2.).min((self.inflated - self.protected) / 2.);
+        if budget <= 0. {
+            return Ok(None);
+        }
         // Where the run starts: the vertex the tool is at. After a line,
         // `next_cut` has the segment that follows it ready
         // (`CutState::prepared`) and the cursor on that segment's end, so the
@@ -554,18 +661,18 @@ impl Cutter<'_> {
             .into_iter()
             .flat_map(|n| [1, 2, 4, 8, 16].map(|k| n.div_ceil(k)))
             .collect();
+        if flat >= 5 {
+            counts.push(flat - 1);
+        }
         counts.sort_unstable_by(|a, b| b.cmp(a));
         counts.dedup();
         // A shorter attempt keeps the same start and never consumes a
         // segment until an arc has been proved.
-        for count in counts {
-            if count < 4 || budget <= 0. {
-                break;
-            }
+        let fitted = furthest(counts, |count| {
             let vertices = &vertices[..count];
             let xy: Vec<_> = vertices.iter().map(|p| [p[0], p[1]]).collect();
             let Some((center, sweep, band)) = arc_band(&xy, budget) else {
-                continue;
+                return Ok(None);
             };
             // The arc starts at the height the tool is at. A level run
             // (its last vertex within rounding of that height) is cut as an
@@ -595,10 +702,10 @@ impl Cutter<'_> {
             }
             let band = band + rise;
             if band > budget {
-                continue;
+                return Ok(None);
             }
             let Some(maximum) = self.run_excess(vertices, band, level, search, cancel)? else {
-                continue;
+                return Ok(None);
             };
             let end = [
                 vertices[count - 1][0],
@@ -623,27 +730,26 @@ impl Cutter<'_> {
                 }
             };
             let Ok(prepared) = curve.prepare(self.op.tolerance_mm) else {
-                continue;
+                return Ok(None);
             };
             let bounds = prepared.bounds();
             if (0..2).any(|k| {
                 bounds.min[k] < self.spec.min_mm[k] - self.radius
                     || bounds.max[k] > self.spec.max_mm[k] + self.radius
             }) {
-                continue;
+                return Ok(None);
             }
-            if cancel.is_cancelled() {
-                return Err("parallel planning cancelled".into());
-            }
-            return Ok(Some(Fitted {
+            Ok(Some(Fitted {
                 end,
                 curve,
                 cursor: first + count - 1,
                 excess: maximum,
-                helix: climb != 0.,
-            }));
+            }))
+        })?;
+        if fitted.is_some() && cancel.is_cancelled() {
+            return Err("parallel planning cancelled".into());
         }
-        Ok(None)
+        Ok(fitted)
     }
 
     /// The proof of a fitted run (`fitted_cut`): every chord of it clear of
@@ -765,23 +871,15 @@ impl Cutter<'_> {
             .take(FITTED_RUN)
             .take_while(|p| p[w] == row)
             .count();
-        for count in [
-            n,
-            n.div_ceil(2),
-            n.div_ceil(4),
-            n.div_ceil(8),
-            n.div_ceil(16),
-        ] {
-            if count < 4 || budget <= 0. {
-                break;
-            }
+        let counts = [1, 2, 4, 8, 16].map(|k| n.div_ceil(k));
+        let fitted = furthest(counts, |count| {
             let run: Vec<Vec3> = self.vertices[first..first + count].to_vec();
             let flat: Vec<[f64; 2]> = run.iter().map(|p| [p[u], p[v]]).collect();
             let Some((center, sweep, band)) = arc_band(&flat, budget) else {
-                continue;
+                return Ok(None);
             };
             let Some(maximum) = self.run_excess(&run, band, level, search, cancel)? else {
-                continue;
+                return Ok(None);
             };
             let last = run[count - 1];
             let end = [last[0], last[1], last[2] - self.tip_offset];
@@ -799,27 +897,26 @@ impl Cutter<'_> {
                 sweep_rad: sweep,
             };
             let Ok(prepared) = curve.prepare(self.op.tolerance_mm) else {
-                continue;
+                return Ok(None);
             };
             let bounds = prepared.bounds();
             if (0..2).any(|k| {
                 bounds.min[k] < self.spec.min_mm[k] - self.radius
                     || bounds.max[k] > self.spec.max_mm[k] + self.radius
             }) {
-                continue;
+                return Ok(None);
             }
-            if cancel.is_cancelled() {
-                return Err("parallel planning cancelled".into());
-            }
-            return Ok(Some(Fitted {
+            Ok(Some(Fitted {
                 end,
                 curve,
                 cursor: first + count - 1,
                 excess: maximum,
-                helix: false,
-            }));
+            }))
+        })?;
+        if fitted.is_some() && cancel.is_cancelled() {
+            return Err("parallel planning cancelled".into());
         }
-        Ok(None)
+        Ok(fitted)
     }
 
     /// With `fit_arcs`, a raster row is given the vertices an arc can be

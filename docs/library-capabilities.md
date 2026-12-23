@@ -110,7 +110,9 @@ combinations and impossible dimensions are rejected before any motion.
   the cut left the tool and by the stock's whole-cell bounds, so a lift beside
   a wall it just cut feeds through the stock beside it, to the highest
   whole-cell bound within reach of the tool, and rapids from there
-  (`Setup(rapid_retracts=False)` keeps them all fed).
+  (`Setup(rapid_retracts=False)` keeps them all fed). A tool that leans or
+  goes round the part leaves along its own axis the same way, by the stock's
+  rays.
 - Pocket links stay at depth only through stock proven cleared, when faster
   than leaving, or up to `max_stay_down_mm`.
 - `Setup(tool_change=ToolChangePosition(...))`, `ToolChangeTable(...)` or
@@ -281,7 +283,10 @@ gives an indexed setup the stock's heights along its own Z
 and height-field checks read the run's height view (a valid height-field
 bound of the same material), so three-axis jobs plan the same toolpaths on
 either stock; the rays decide stock contact the height view leaves
-uncertain. Tri-dexel runs take no regeneration cache. Memory and time
+uncertain. It starts as its box, as a round bar
+(`DexelStockSpec.round_bar`) or as any closed mesh
+(`DexelStockSpec.from_mesh`: a casting, a forging, a pre-machined blank), whose
+undercuts, holes and voids it keeps; what is removed is counted from that blank. Tri-dexel runs take no regeneration cache. Memory and time
 against the height field are in [Tri-dexel benchmarks](benchmarks-dexel.md).
 
 Configured checks examine every line/arc/helix continuously (not just its
