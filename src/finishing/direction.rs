@@ -892,7 +892,7 @@ fn runs(rings: &[Vec<[f64; 2]>], places: &[f64], [u, v]: [[f64; 2]; 2]) -> Vec<V
         .into_iter()
         .map(|mut row| {
             row.sort_by(f64::total_cmp);
-            row.chunks_exact(2).map(|pair| [pair[0], pair[1]]).collect()
+            row.as_chunks::<2>().0.to_vec()
         })
         .collect()
 }
