@@ -4342,7 +4342,9 @@ mod chord_tests {
         assert_eq!(plan.planned.as_ref().unwrap().cuts.len(), arcs);
         // Nor do finer chords that cannot be planned refuse a pass its own
         // chords can cut; where neither can, the reason is the finer ones'.
+        // (With helices to fit, the finer ones are planned in any case.)
         let mut plan = circle(false);
+        plan.op.fit_helices = true;
         plan.finer_passes[0] = Some(unplannable());
         plan.setup_pass(&never).unwrap();
         assert!(!plan.pass_fine && plan.planned.is_some());

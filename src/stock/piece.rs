@@ -333,8 +333,13 @@ mod tests {
                         .unwrap();
                     let prepared = motion.curve.prepare(options.tolerance_mm).unwrap();
                     let guard = delta.stats.numerical_guard_mm;
-                    let pieces =
+                    let mut pieces =
                         segments(&motion.curve, &prepared, 1., options, guard, &never).unwrap();
+                    // A move along Z alone is swept as one piece.
+                    if w[0][0] == w[1][0] && w[0][1] == w[1][1] {
+                        pieces[0].b = pieces[pieces.len() - 1].b;
+                        pieces.truncate(1);
+                    }
                     for s in &pieces {
                         for (index, h) in expected.iter_mut().enumerate() {
                             plain(&stock, &tool, s, index, h);
