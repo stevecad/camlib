@@ -26,7 +26,7 @@
 //!
 //! # The proof
 //!
-//! `W` is split into pieces, each proven by one of three certificates.
+//! `W` is split into pieces, each proven by one of four certificates.
 //!
 //! 1. **Path identity (no margin, exact).** If `q` is a point of `P_i` and
 //!    `R <= r_i`, then `D(q, R)` is inside `D(q, r_i)`, which is inside
@@ -63,7 +63,17 @@
 //!    (1) the declared paths are compared: towards that one side, and along
 //!    the path, no error is added; across it on the other side all are.
 //!
-//! 3. **Convex tiles (a margin of the sweeps' own error).** What remains is
+//! 3. **Behind an end of a path (no margin on that side).** In an inside
+//!    corner two walls' paths meet in a point `e`, and what a section sweeps
+//!    towards the corner is held by the disk about `e` alone. Let a tile and
+//!    `Q` be such that `(x - e) . (q - e) <= 0` for all `x` of the one and `q`
+//!    of the other. An `x` of `W` is within `R` of some `q`, and
+//!    `|x - q|^2 = |x - e|^2 + |q - e|^2 - 2 (x - e) . (q - e) >= |x - e|^2`,
+//!    so `|x - e| <= R <= r_i`: it is in the disk. The product is linear in
+//!    each, so the corners of the tile and of a polygon round `Q` decide. (To
+//!    the last digits again.)
+//!
+//! 4. **Convex tiles (a margin of the sweeps' own error).** What remains is
 //!    cut into convex polygons in the path's own frame: for a line the
 //!    rectangle `|u| <= R` across the uncovered stretch, for an arc annular
 //!    sectors (each enclosed in a trapezoid: inner chord, outer tangent), and
@@ -364,6 +374,33 @@ impl Path {
         let pad = 1e-6;
         off <= sweep.abs() + pad || off >= TAU - pad
     }
+}
+
+/// The corners of a polygon round `q`: for an arc of less than a third of a
+/// turn its ends and where its tangents meet. None: a longer arc.
+fn round(q: &Path) -> Option<Vec<Point>> {
+    let mut corners = vec![q.a, q.b];
+    if let Some((c, rho, angle, sweep)) = q.arc {
+        if sweep.abs() > 2. {
+            return None;
+        }
+        let out = rho / (sweep / 2.).cos();
+        let middle = angle + sweep / 2.;
+        corners.push([c[0] + out * middle.cos(), c[1] + out * middle.sin()]);
+    }
+    Some(corners)
+}
+
+/// Whether the disk about the end `e` of a path holds what the convex polygon
+/// has of a section, no wider than `radius`, whose path is within `round`
+/// (certificate 3).
+fn holds_behind(e: Point, radius: f64, round: &[Point], polygon: &[Point], last: f64) -> bool {
+    round.iter().all(|q| {
+        let q = [q[0] - e[0], q[1] - e[1]];
+        polygon
+            .iter()
+            .all(|x| (x[0] - e[0]) * q[0] + (x[1] - e[1]) * q[1] <= radius * last)
+    })
 }
 
 /// The sides of the path of `s` all of `q` keeps to, `last` being the last
@@ -671,6 +708,7 @@ fn contains_impl(
             }
         })
         .collect();
+    let round = round(&path);
     let mut budget = TILES;
     let mut hint = 0;
     while let Some((tile, depth)) = tiles.pop() {
@@ -699,6 +737,12 @@ fn contains_impl(
         // A sweep holding the polygon holds its box within its own.
         let may_hold =
             |s: &ClearedSweep| (0..2).all(|k| lo[k] >= s.bounds[0][k] && hi[k] <= s.bounds[1][k]);
+        let behind = |s: &ClearedSweep| {
+            radius <= s.radius
+                && s.ends()
+                    .iter()
+                    .any(|&e| distance(e, mid) <= s.radius + s.error + guard)
+        };
         let n = eligible.len();
         // Every candidate tested costs work; out of it, the scan stops and
         // the section is not proven (a witness past the budget proves nothing).
@@ -709,7 +753,7 @@ fn contains_impl(
             // (On the side it keeps to, the polygon may stand out.)
             let sided = beside[i] != [None; 2]
                 && shape_distance(&s.shape, mid) <= s.radius + s.error + guard;
-            if !whole && !sided {
+            if !whole && !sided && !behind(s) {
                 return false;
             }
             if *work == 0 {
@@ -723,6 +767,12 @@ fn contains_impl(
                         .iter()
                         .flatten()
                         .any(|&side| holds_beside(s, side, &polygon, guard, last))
+                || behind(s)
+                    && round.as_ref().is_some_and(|round| {
+                        s.ends()
+                            .iter()
+                            .any(|&e| holds_behind(e, s.radius, round, &polygon, last))
+                    })
         });
         if exhausted {
             return Ok(false);
@@ -1249,6 +1299,31 @@ mod tests {
             4.,
             B
         ));
+        // Into an inside corner, a hair inside the two walls that meet there,
+        // straight and rolling in.
+        let mut corner = cuts.clone();
+        corner.push((line([120., 60.], [120., 40.], 5.), 4.));
+        let corner = sweeps(&corner);
+        for off in [0., 1e-9, 1e-5, 1e-3] {
+            let (x, y) = (120. - off, 60. - off);
+            assert!(
+                proven(&corner, &line([112., y], [x, y], 6.), 4., B),
+                "{off}"
+            );
+            assert!(proven(&corner, &line([x, y], [x, 50.], 6.), 4., B), "{off}");
+            assert!(
+                proven(&corner, &line([113., 54.], [x, y], 6.), 4., B),
+                "{off}"
+            );
+            let onto = arc([x - 2., y - 2.], [x, y], [x, y - 2.], -FRAC_PI_2, 6.);
+            assert!(proven(&corner, &onto, 4., B), "{off}");
+        }
+        for past in [
+            line([112., 60.], [120.00001, 60.], 6.),
+            line([113., 54.], [120.00001, 60.], 6.),
+        ] {
+            assert!(!proven(&corner, &past, 4., B));
+        }
         assert!(deep(line([75., 59.9999], [80., 60.], 6.)));
         assert!(!deep(line([75., 60.0001], [80., 60.], 6.)));
 
