@@ -890,11 +890,7 @@ two parts of layers change places only if
   further apart than that.
 
 So a part always waits for the layers above it, and a short or wide holder that
-could meet a neighbour's uncut stock keeps the layers in order. Adaptive
-clearing deeper than the flutes keeps them too where the tool above the flutes
-is as wide as the cutter: such a shank has no room beside a wall, and is proven
-clear only where a pass runs as the layer above did, which adaptive passes do
-not in another order. A neck gives it room.
+could meet a neighbour's uncut stock keeps the layers in order.
 [`src/area_order.rs`](../src/area_order.rs) has the proof. Moves are proven and
 checked against the committed stock as before, whatever the order.
 
