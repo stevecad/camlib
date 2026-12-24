@@ -789,6 +789,10 @@ fn uncached<C: CancelSignal>(
             let own = crate::motion::WorkFrame::identity();
             let frame = manifest.indexed.as_ref().map_or(&own, |setup| &setup.frame);
             plan.read_solid(solid, frame, cancel)?;
+            if let Some((axis, aside)) = plan.about() {
+                let axis = axis.placed(frame);
+                producer.turns_about(axis, aside);
+            }
         }
         meter.report(plan.progress())?;
         send(&encode_operation_control(

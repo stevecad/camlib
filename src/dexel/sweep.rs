@@ -39,6 +39,7 @@ use super::{
 };
 use crate::{
     engagement::cover::Floor,
+    kinematics::PoseMove,
     motion::{Curve, Motion, Plane, PreparedCurve, Vec3, WorkFrame},
     stock::{CancelSignal, SweepOptions, cancelled, segments},
     tool::{CutterShape, PreparedAssembly, valid_id},
@@ -800,6 +801,7 @@ impl DexelStock {
                 &chords,
                 motion,
                 setup.as_ref(),
+                options,
                 &mut stats,
                 cancel,
             )?;
@@ -909,6 +911,22 @@ impl DexelStock {
             // Nothing stands above this pass in its footprint.
             self.record_clearance(&mut proven, tool, local, frame, options);
         }
+        if fraction == 1. && self.round.is_some() {
+            let pose = self.pose_along(motion, setup.as_ref(), options)?;
+            let mut budget = super::pose::Budget {
+                visits: stats.visited_rays,
+                most: options.max_cell_visits,
+            };
+            self.record_round(
+                &mut proven,
+                tool,
+                motion,
+                &pose,
+                options,
+                &mut budget,
+                cancel,
+            )?;
+        }
         cancelled(cancel)?;
         Ok(DexelDelta {
             base_generation: self.generation,
@@ -920,6 +938,18 @@ impl DexelStock {
             stats,
             setup: proven,
         })
+    }
+
+    /// The move as a pose in the stock's coordinates.
+    fn pose_along(
+        &self,
+        motion: &Motion,
+        setup: Option<&(Motion, WorkFrame)>,
+        options: SweepOptions,
+    ) -> Result<PoseMove, String> {
+        let up = WorkFrame::identity();
+        let (local, frame) = setup.map_or((motion, &up), |(local, frame)| (local, frame));
+        PoseMove::of(local, frame, options.tolerance_mm, None)
     }
 
     /// Whether a straight feed down the tool's own axis takes its neck only
@@ -964,6 +994,7 @@ impl DexelStock {
         chords: &[Chord],
         motion: &Motion,
         setup: Option<&(Motion, WorkFrame)>,
+        options: SweepOptions,
         stats: &mut DexelSweepStats,
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
@@ -988,6 +1019,11 @@ impl DexelStock {
                 &mut work,
                 cancel,
             )?,
+        };
+        let held = held || {
+            let pose = self.pose_along(motion, setup, options)?;
+            let work = kernel.max_visits.saturating_sub(kernel.visits);
+            self.cleared_round(&pose, size, work, cancel)?
         };
         if held {
             let wide: Vec<Piece> = profile

@@ -824,7 +824,7 @@ class MillTurnTest(unittest.TestCase):
         # emptied is known when C comes back (#739), so flutes of 10 make the moves that flutes of 30 do.
         radius = 45
 
-        def program(station, tool):
+        def program(station, tool, path="indexed"):
             top, y = (0, 0) if station == "axial" else (radius, -28)
             pocket = pocket_part()
             shift = top - max(z for t in pocket.triangles for _, _, z in t)
@@ -837,7 +837,7 @@ class MillTurnTest(unittest.TestCase):
             operations = []
             for finish in (False, True):
                 for angle in (0, 180) if station == "axial" else (0, 90):
-                    at = Face((angle,), "indexed") if station == "axial" else Radial((angle,))
+                    at = Face((angle,), path) if station == "axial" else Radial((angle,))
                     if finish:
                         op = camlib.Flat(
                             f"floor{angle}",
@@ -870,6 +870,11 @@ class MillTurnTest(unittest.TestCase):
             for slimmer in (0, 0.25):
                 with self.subTest(station, slimmer=slimmer):
                     self.assertEqual(len(program(station, deep_mill(slimmer))), moves)
+        # The face by C and X, the part turning under the cutter.
+        moves = len(program("axial", deep_mill(flutes=30), "joints"))
+        for slimmer in (0, 0.25):
+            with self.subTest("joints", slimmer=slimmer):
+                self.assertEqual(len(program("axial", deep_mill(slimmer), "joints")), moves)
 
     def test_the_job_is_plain_json(self):
         data = job(*turned(), shaft_flat()).to_dict()

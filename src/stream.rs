@@ -1311,6 +1311,13 @@ impl StreamProducer {
     pub(crate) fn solid_stock(&self) -> Option<&DexelStock> {
         self.state.stock.dexel().ok()
     }
+    /// The moves to come turn about a line of the solid stock
+    /// (`DexelStock::turns_about`).
+    pub(crate) fn turns_about(&mut self, axis: crate::rotary::RoundAxis, aside_mm: f64) {
+        if let RunStock::Dexel(stock) = &mut self.state.stock {
+            stock.turns_about(axis, aside_mm);
+        }
+    }
     /// Prepare the native evolving-stock hierarchy for an independent
     /// decoded-program machine check, without configuring a second tracker.
     pub fn enable_contact_queries(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {

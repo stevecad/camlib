@@ -39,8 +39,9 @@ use super::{
     sweep::{Axis, Piece, Profile, assembly_contact, placed_curve},
 };
 use crate::{
+    engagement::cover::Floor,
     kinematics::{PoseMove, PosePiece},
-    motion::{AxisLaw, Motion, MoveKind, Vec3, WorkFrame},
+    motion::{AxisLaw, Curve, Motion, MoveKind, Vec3, WorkFrame},
     stock::{CancelSignal, Signal, SweepOptions, cancelled},
     tool::{CutterShape, PreparedAssembly, ProfilePiece, rotational::ProfileRegion, valid_id},
 };
@@ -1518,9 +1519,9 @@ impl Shadow {
 }
 
 /// How many rays a sweep may still look at.
-struct Budget {
-    visits: u64,
-    most: u64,
+pub(super) struct Budget {
+    pub visits: u64,
+    pub most: u64,
 }
 
 /// The rows between the first and the last that any shadow reaches.
@@ -1995,6 +1996,17 @@ impl DexelStock {
                 {
                     self.record_clearance(&mut proven, tool, local, frame, options);
                 }
+                if fraction == 1. {
+                    self.record_round(
+                        &mut proven,
+                        tool,
+                        motion,
+                        pose,
+                        options,
+                        &mut budget,
+                        cancel,
+                    )?;
+                }
             }
             stats.visited_rays = budget.visits;
         }
@@ -2013,6 +2025,14 @@ impl DexelStock {
             options.tolerance_mm,
         );
         view.receipt = None;
+        if proven.round.is_some()
+            && let Some(full_from) = tool.cutter().full_radius_from()
+            && let Some((line, error)) = self.straightened(motion, pose)
+        {
+            // Nothing stood over it (`record_round`).
+            let radius = tool.cutter().definition().diameter_mm / 2. - error;
+            view.empties(&line, radius, full_from, options.tolerance_mm);
+        }
         cancelled(cancel)?;
         Ok(DexelDelta {
             base_generation: self.generation,
@@ -2239,7 +2259,121 @@ impl DexelStock {
                 return Ok(());
             }
         }
+        if !matches!(c.shape, CutterShape::Beam)
+            && (self.cleared_round(pose, [radius, c.cutting_length_mm], work, cancel)?
+                || self.cleared_beside(
+                    motion,
+                    pose,
+                    [radius, c.cutting_length_mm],
+                    work,
+                    cancel,
+                )?)
+        {
+            still.retain(|b| b.reach() > radius);
+            if self.bodies_clear(&still, pose, fraction, options, budget, cancel)? {
+                return Ok(());
+            }
+        }
         Err(assembly_contact(motion))
+    }
+
+    /// Add what a pass emptied to what is known round the line its tool turns
+    /// about (`dexel::round`), where nothing stands over its flutes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_round(
+        &self,
+        proven: &mut SetupDelta,
+        tool: &PreparedAssembly,
+        motion: &Motion,
+        pose: &PoseMove,
+        options: SweepOptions,
+        budget: &mut Budget,
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
+        let c = tool.cutter().definition();
+        let (radius, cutting) = (c.diameter_mm / 2., c.cutting_length_mm);
+        let Some(pass) = tool
+            .cutter()
+            .full_radius_from()
+            .and_then(|full| self.round_pass(pose, radius, full))
+        else {
+            return Ok(());
+        };
+        let work = budget.most.saturating_sub(budget.visits);
+        // No place of the stock is farther along the tool than from its tip.
+        let ends = [pose.pose(0.)?.tip, pose.pose(1.)?.tip];
+        let far = (0..8usize)
+            .flat_map(|corner| {
+                let p: Vec3 = std::array::from_fn(|k| {
+                    [self.spec.min_mm[k], self.spec.max_mm[k]][(corner >> k) & 1]
+                });
+                ends.map(|tip| along(p, tip, -1.))
+            })
+            .map(|d| dot(d, d).sqrt())
+            .fold(cutting, f64::max);
+        let above = [Body::turned(
+            Solid::cylinder([cutting, far + 1.], radius),
+            None,
+            [true; 2],
+        )];
+        if self.cleared_round(pose, [radius, cutting], work, cancel)?
+            || self.cleared_beside(motion, pose, [radius, cutting], work, cancel)?
+            || self.bodies_clear(&above, pose, 1., options, budget, cancel)?
+        {
+            proven.round = Some(pass);
+        }
+        Ok(())
+    }
+
+    /// A move of a tool that stays along the stock's +Z while the part turns
+    /// under it (a face by C and X), as the straight line between its ends,
+    /// and how far it may be from that. Its passes and sections are discs in
+    /// the plane like any other's there: a pass holds what is within its
+    /// radius less that distance of the line, and a section all that is
+    /// within its own and that distance more.
+    fn straightened(&self, motion: &Motion, pose: &PoseMove) -> Option<(Motion, f64)> {
+        self.round.as_ref()?;
+        if pose.fixed_axis() {
+            return None;
+        }
+        let whole = pose.piece(0., 1.).ok()?;
+        // Turning about its own axis' direction alone leaves it there.
+        let up = [0., 0., 1.];
+        let about = pose.turns_round([0.; 3], up).is_some();
+        if !about || whole.start.axis != up || whole.end.axis != up {
+            return None;
+        }
+        let line = Motion {
+            curve: Curve::Line {
+                start: whole.start.tip,
+                end: whole.end.tip,
+            },
+            axis: AxisLaw::Fixed,
+            ..motion.clone()
+        };
+        Some((line, whole.tip_error_mm))
+    }
+    /// Whether passes seen from above, whatever way they ran, hold a section
+    /// of such a move clear.
+    fn cleared_beside(
+        &self,
+        motion: &Motion,
+        pose: &PoseMove,
+        [radius, height]: [f64; 2],
+        mut work: u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let Some((line, error)) = self.straightened(motion, pose) else {
+            return Ok(false);
+        };
+        self.view.cut_clearance(
+            &line,
+            radius + error,
+            height,
+            Floor::FlutesEnd,
+            &mut work,
+            cancel,
+        )
     }
 
     /// Whether nothing stands above the cutting part in the footprint of a

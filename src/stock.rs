@@ -363,6 +363,28 @@ pub struct StockDelta {
     #[serde(skip)]
     pub(crate) shift: bool,
 }
+impl StockDelta {
+    /// This move emptied everything within `radius` of `line`, from
+    /// `full_from` over its tip up: told so by a kernel that knows it.
+    pub(crate) fn empties(
+        &mut self,
+        line: &Motion,
+        radius: f64,
+        full_from: f64,
+        tolerance_mm: f64,
+    ) {
+        if full_from == 0. && line.curve.start()[2] == line.curve.end()[2] {
+            self.cleared_column = ClearedSweep::from_motion(line, radius, tolerance_mm)
+                .ok()
+                .map(|sweep| CommittedColumn {
+                    sweep,
+                    tolerance_mm,
+                });
+        } else {
+            self.cleared_pass = ClearedPass::from_motion(line, radius, full_from, tolerance_mm);
+        }
+    }
+}
 /// A committed straight-down feed plunge of a tool without a neck (or of
 /// any tool whose plunge starts with its tip above the stock, so its cutting
 /// part swept the whole column down from outside the stock): every
@@ -3174,6 +3196,7 @@ impl Stock {
             // preserve the native prefix binding, even if their heights agree.
             self.committed_columns = CommittedColumns::default();
             self.passes = Default::default();
+            self.told.clear();
             self.axial_columns.clear();
             self.departure = None;
             self.bore = None;

@@ -15,6 +15,7 @@ use crate::{
     motion::{
         AxisLaw, Curve, Event, MIN_LINE_MM, Motion, MoveKind, PreparedCurve, Vec3, WorkFrame,
     },
+    rotary::RotaryAxis,
     stock::CancelSignal,
     surface::oblique::{ObliqueSurface, PoseClearance},
     tool::PreparedAssembly,
@@ -279,12 +280,20 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
     /// The stock milling works on, made from the turned body the first time.
     pub(super) fn milled_stock(&mut self) -> Result<(), String> {
         if self.milled.is_none() {
-            self.milled = Some(self.turned.to_dexel(
+            let mut stock = self.turned.to_dexel(
                 self.job.cell_size_mm,
                 self.job.max_rays,
                 self.job.max_intervals,
                 self.cancel,
-            )?);
+            )?;
+            // Every turn of the work is about the spindle.
+            let spindle = RotaryAxis {
+                point_mm: [0.; 3],
+                direction: [0., 0., 1.],
+                zero: [1., 0., 0.],
+            };
+            stock.turns_about(spindle.prepare()?, self.job.tolerance_mm);
+            self.milled = Some(stock);
         }
         Ok(())
     }

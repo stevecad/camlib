@@ -36,6 +36,8 @@ pub(crate) struct SetupDelta {
     frame: Option<WorkFrame>,
     passes: Option<Step>,
     heights: Option<Step>,
+    /// What the move emptied turning with the part (`dexel::round`).
+    pub(super) round: Option<super::round::RoundPass>,
 }
 
 /// The coordinates of a point of the stock in the frame's own.
@@ -69,15 +71,7 @@ impl DexelStock {
     /// `frame`: what was emptied before by tools that stood the same way,
     /// from whatever origin or turn about the tool, is known in it.
     pub(crate) fn begin_in(&mut self, frame: &WorkFrame) -> Result<(), String> {
-        // What the last one cut is kept beside the others.
-        if let Some(setup) = self.setup.take()
-            && let Some(passes) = setup.passes
-        {
-            let own = passes.emptied_own();
-            if !own.is_empty() {
-                self.know_emptied(&setup.frame, &own)?;
-            }
-        }
+        self.keep_setup()?;
         self.begun = None;
         // The view, which is along +Z and never begun anew, is told what is
         // new to it.
@@ -101,6 +95,29 @@ impl DexelStock {
             passes.know_emptied(&known);
             self.begun = Some((frame.clone(), Arc::new(passes)));
         }
+        Ok(())
+    }
+    /// What the setup that cut last emptied goes to what is known.
+    fn keep_setup(&mut self) -> Result<(), String> {
+        if let Some(setup) = self.setup.take()
+            && let Some(passes) = setup.passes
+        {
+            let own = passes.emptied_own();
+            if !own.is_empty() {
+                self.know_emptied(&setup.frame, &own)?;
+            }
+        }
+        Ok(())
+    }
+    /// Everything this run's moves emptied goes to what is known, before the
+    /// view's history is given up (`apply_changes`).
+    pub(super) fn keep_emptied(&mut self) -> Result<(), String> {
+        self.keep_setup()?;
+        let own = self.view.emptied_own();
+        if !own.is_empty() {
+            self.know_emptied(&WorkFrame::identity(), &own)?;
+        }
+        self.view_told.clear();
         Ok(())
     }
     /// All that any tool that stood along `frame`'s axis emptied so far, in
@@ -267,6 +284,7 @@ impl DexelStock {
             frame: Some(frame.clone()),
             passes: None,
             heights: Some((fresh, delta)),
+            round: None,
         })
     }
 
@@ -311,6 +329,9 @@ impl DexelStock {
     /// Commit a move's setup records beside its rays (`changed`: it changed
     /// any). The stock is at its new generation.
     pub(super) fn commit_setup(&mut self, delta: &SetupDelta, changed: bool) {
+        if let (Some(round), Some(pass)) = (&mut self.round, &delta.round) {
+            round.append(pass.clone());
+        }
         let now = self.generation;
         let Some(frame) = &delta.frame else {
             // Heights stay those of the stock only while nothing is cut.

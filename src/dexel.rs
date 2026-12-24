@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 mod blank;
 mod material;
 mod pose;
+mod round;
 mod setup;
 mod sweep;
 mod view;
@@ -392,6 +393,8 @@ pub struct DexelStock {
     /// All of that seen from the frame of the setup to come, where one of them
     /// looked the same way from another place or turned (`dexel::setup`).
     begun: Option<(crate::motion::WorkFrame, std::sync::Arc<Stock>)>,
+    /// What was emptied by a tool that turns with the part (`dexel::round`).
+    round: Option<round::Round>,
     /// The blank's volume, [certain, possible]: what removal is counted from.
     start_mm3: [f64; 2],
 }
@@ -446,6 +449,7 @@ impl DexelStock {
             known: Default::default(),
             view_told: vec![],
             begun: None,
+            round: None,
             start_mm3: [total; 2],
         })
     }
@@ -567,6 +571,7 @@ impl DexelStock {
             self.commit_setup(&delta.setup, !delta.changes.is_empty());
         } else {
             self.setup = None;
+            self.round = None;
         }
         Ok(())
     }
@@ -579,6 +584,9 @@ impl DexelStock {
         changes: &[RayChange],
     ) -> Result<(), String> {
         let (view, intervals) = self.validate(changes)?;
+        // Material only goes: what this run's own moves proved stays true,
+        // but the view starts its history anew.
+        self.keep_emptied()?;
         let delta = self.view.wire_delta(motion, fraction, view);
         self.view.apply_delta(&delta)?;
         self.setup = None;
@@ -661,6 +669,7 @@ impl DexelStock {
             known: Default::default(),
             view_told: vec![],
             begun: None,
+            round: None,
             start_mm3,
         })
     }
