@@ -2220,7 +2220,16 @@ impl FlatPlan {
             // The tool centres resting on this level, as a planar region, and
             // the level's face (for keeping entries off it).
             let level_region = if let Some(cad) = cad {
-                Some(cad_level_region(&target, &op, level, r, cad, cancel)?)
+                // The other trims of the level: floor to finish as well.
+                let others: Vec<_> = selected
+                    .iter()
+                    .filter(|(z, _)| (z - level).abs() <= op.level_tolerance_mm)
+                    .filter_map(|(_, other)| *other)
+                    .filter(|other| !std::ptr::eq(*other, cad))
+                    .collect();
+                Some(cad_level_region(
+                    &target, &op, level, r, cad, &others, cancel,
+                )?)
             } else {
                 level_region(
                     &target,
@@ -2282,6 +2291,7 @@ impl FlatPlan {
                 .map(|g| g.outers.len() + g.holes.len())
                 .sum::<usize>();
             groups.extend(along_walls);
+            let named_unreached = !beyond.is_empty();
             unreached.extend(beyond);
             if let Some(filled) = level_region
                 .standing
@@ -2416,39 +2426,6 @@ impl FlatPlan {
                     }
                 }
             }
-            if let Some(cad) = cad {
-                // The nominal outline is reachable at an open edge even at
-                // a sharp corner. Use an enlarged disk for this proof so
-                // an overhanging pass cannot take the declared wall stock.
-                let reserve = op.radial_stock_to_leave_mm + cad.boundary_error_mm + op.tolerance_mm;
-                for component in &cad.components {
-                    let outline = boundary_strokes(&component.outer, false, op.tolerance_mm)?;
-                    let mut omitted = 0.;
-                    let pieces = prove_ring(
-                        &outline,
-                        z,
-                        r + reserve,
-                        &index,
-                        &mut seen,
-                        &mut stamp,
-                        h,
-                        op.tolerance_mm,
-                        region_limits.as_ref(),
-                        &mut omitted,
-                        cancel,
-                    )?;
-                    for piece in pieces {
-                        let side = side_candidates(&piece);
-                        tool_xy = [piece.end()[0], piece.end()[1]];
-                        chains.push(Chain {
-                            pieces: vec![piece],
-                            side,
-                            face: face.clone(),
-                        });
-                        rows += 1;
-                    }
-                }
-            }
             for ring in walls {
                 // (The stretches along a ledge are open.)
                 let closed = ring.first().map(|s| s.a) == ring.last().map(|s| s.b);
@@ -2488,7 +2465,9 @@ impl FlatPlan {
                     rows += 1;
                 }
             }
-            if cad.is_some() && chains.len() == level_chains {
+            // A trim no centre reaches is named in the report, as a floor of
+            // the mesh is.
+            if cad.is_some() && chains.len() == level_chains && !named_unreached {
                 return Err(format!(
                     "flat-area CAD floor Z{level} has no proven pass for this cutter"
                 ));
@@ -3830,6 +3809,8 @@ pub(crate) fn segment_stock_top(
 
 struct LevelRegion {
     centres: crate::planar::PreparedRegion,
+    /// The floor to finish, where that is not the whole face.
+    selected: Option<crate::planar::PreparedRegion>,
     face: std::sync::Arc<crate::planar::PreparedRegion>,
     shadow_wall_reserve_mm: f64,
     /// What stands above the level, if anything does.
@@ -3914,6 +3895,7 @@ fn level_region(
         return Ok(
             (!resting.definition().components.is_empty()).then(|| LevelRegion {
                 centres: resting,
+                selected: None,
                 face: std::sync::Arc::new(face),
                 shadow_wall_reserve_mm: 0.,
                 standing: None,
@@ -4004,6 +3986,7 @@ fn level_region(
     }
     Ok(Some(LevelRegion {
         centres: region,
+        selected: None,
         face: std::sync::Arc::new(face),
         shadow_wall_reserve_mm,
         standing: Some(Standing {
@@ -4209,7 +4192,9 @@ fn wall_loops(
                 covered: Option<&PreparedRegion>,
                 along: &[Vec<crate::pocket::Stroke>]| {
         let a = a.definition().clone().prepare(options)?;
-        match subtract_covered(a, covered, along, r, tolerance, cancel)? {
+        // (Its long arcs within the strips' width: a hair beside a round
+        // wall is no ledge.)
+        match subtract_covered(a, covered, along, [r, guard], tolerance, cancel)? {
             // (With itself: only the strips go.)
             Some(left) => left
                 .boolean_without_strips(&left, Boolean::Intersection, guard)
@@ -4225,7 +4210,7 @@ fn wall_loops(
     // along its outline all within a radius of it.
     // (In one step: the face and the centres are large, what is left is not.)
     let Some(left) = past(
-        &level.face,
+        level.selected.as_ref().unwrap_or(&level.face),
         Some(&level.centres),
         &outlines(&level.centres)?,
     )?
@@ -4307,26 +4292,52 @@ fn wall_loops(
     Ok((groups, unreached))
 }
 
+/// The region of tool centres that finish the CAD trim `cad` of the flat
+/// level `z` (#734), and what stands round it.
+///
+/// Outside the trim, what is as high as the level or higher is kept: walls,
+/// and floor of the level that was not asked for (`others` were). Where
+/// nothing is, the trim's edge is open, and the centres hang out past it as
+/// they do from a mesh's own face (`level_region`). A loop of the trim that
+/// runs along something kept all the way is a wall from end to end: the
+/// centres stay a radius inside the loop itself, with its arcs. The rest of
+/// what is kept is taken with the trim's arcs as chords.
 fn cad_level_region(
     target: &crate::roughing::PreparedRoughingTarget,
     op: &FlatOperation,
     z: f64,
     r: f64,
     cad: &crate::planar::PlanarRegion,
+    others: &[&crate::planar::PlanarRegion],
     cancel: &impl CancelSignal,
 ) -> Result<LevelRegion, String> {
+    use crate::planar::{Boolean, Boundary, PreparedRegion};
+    let tolerance = op.tolerance_mm;
     let options = crate::planar::ConstructionOptions {
-        tolerance_mm: op.tolerance_mm,
+        tolerance_mm: tolerance,
     };
-    let cad = cad
-        .prepare(options)
-        .map_err(|e| format!("flat-area CAD floor at Z{z}: {e}"))?;
+    let named = |e: String| format!("flat-area CAD floor at Z{z}: {e}");
+    // Straight trims are cut against the mesh as they are.
+    let arcs = std::iter::once(&cad)
+        .chain(others)
+        .flat_map(|trim| &trim.components)
+        .flat_map(|c| std::iter::once(&c.outer).chain(&c.holes))
+        .any(|b| b.vertices.iter().any(|v| v[2] != 0.));
+    let chord = if arcs {
+        CAD_TRIM_CHORD_MM.max(tolerance)
+    } else {
+        0.
+    };
+    let cad = cad.prepare_parted(options, chord).map_err(named)?;
     let bounds = cad
         .bounds()
         .ok_or_else(|| format!("flat-area CAD floor at Z{z} is empty"))?;
     // Entries continue to use a conservative shadow of the actual mesh.
     // The caller's trim must never authorize a plunge onto the part.
     let shadow = target.shadow_for_cutter(z - op.level_tolerance_mm, 0., r, &mut 0, cancel)?;
+    let numerical = (z - op.level_tolerance_mm)
+        - shadow.report.protected_from_z_mm
+        - target.mesh().surface_error_mm;
     let face = shadow.region.prepare(options)?;
     let mesh = face
         .bounds()
@@ -4341,20 +4352,183 @@ fn cad_level_region(
             "flat-area CAD floor at Z{z} extends beyond the mesh shadow"
         ));
     }
-    let reach =
-        r + op.radial_stock_to_leave_mm + cad.definition().boundary_error_mm + op.tolerance_mm;
-    let region = cad
-        .offset_prepared(reach)
-        .map_err(|e| format!("flat-area CAD floor offset at Z{z}: {e}"))?
-        .into_parts()
-        .1;
+    let guard = 16. * tolerance;
+    let wall = op.radial_stock_to_leave_mm + cad.definition().boundary_error_mm + tolerance;
+    let hang = (r - op.stepover_mm).max(0.);
+    // What stands at a height or higher, with its holes: a screw hole in the
+    // floor is an open edge like any other. (Slivers between facets may have
+    // to be filled for it to be a region.)
+    let standing_at = |tip: f64| -> Result<Option<PreparedRegion>, String> {
+        let mut refusal = String::new();
+        for part in [0., 0.125, 0.25, 0.5, 1.] {
+            match target.shadow_for_cutter(tip, 0., part * r, &mut 0, cancel) {
+                Ok(shadow) if shadow.region.components.is_empty() => return Ok(None),
+                Ok(shadow) => return shadow.region.prepare(options).map(Some),
+                Err(why) => refusal = why,
+            }
+        }
+        Err(refusal)
+    };
+    // The trims as straight edges, and what is kept outside them.
+    let mut asked = vec![cad.chorded(chord).map_err(named)?];
+    for other in others {
+        let other = other.prepare_parted(options, chord).map_err(named)?;
+        asked.push(other.chorded(chord).map_err(named)?);
+    }
+    let outside = |from: PreparedRegion, half: f64| -> Result<Option<PreparedRegion>, String> {
+        asked.iter().try_fold(Some(from), |left, trim| match left {
+            Some(left) => left.boolean_without_strips(trim, Boolean::Difference, half),
+            None => Ok(None),
+        })
+    };
+    let union = |a: Option<PreparedRegion>, b: Option<PreparedRegion>| match (a, b) {
+        (Some(a), Some(b)) => a
+            .boolean_without_strips(&b, Boolean::Union, guard)
+            .map(|u| u.map(|u| u.joined_at_corners().unwrap_or(u))),
+        (a, b) => Ok(a.or(b)),
+    };
+    // Along an open edge the mesh and the trim differ by their errors.
+    let apart = error + chord + guard;
+    let level_tip = z - op.level_tolerance_mm;
+    let beside = match standing_at(level_tip).map_err(named)? {
+        Some(from) => outside(from, apart).map_err(named)?,
+        None => None,
+    };
+    let above_tip = z + op.level_tolerance_mm + target.mesh().surface_error_mm + numerical + guard;
+    // (Walls thinner than that are seen from above the level.)
+    let above = match standing_at(above_tip).map_err(named)? {
+        Some(from) => {
+            let thick = from
+                .boolean_without_strips(&from, Boolean::Intersection, apart)
+                .map_err(named)?;
+            let thin = match thick {
+                Some(thick) => {
+                    let round = thick
+                        .inflate_square(2. * apart, 0.)
+                        .map_err(named)?
+                        .0
+                        .region;
+                    from.boolean_without_strips(
+                        &round.prepare(options)?,
+                        Boolean::Difference,
+                        guard,
+                    )
+                    .map_err(named)?
+                }
+                None => Some(from),
+            };
+            match thin {
+                Some(thin) => outside(thin, guard).map_err(named)?,
+                None => None,
+            }
+        }
+        None => None,
+    };
+    let kept = union(beside, above).map_err(named)?;
+    let reaching = match &kept {
+        Some(kept) => Some(
+            kept.inflate_square(2. * (chord + guard), 0.)
+                .map_err(named)?
+                .0
+                .region
+                .prepare(options)?,
+        ),
+        None => None,
+    };
+    let walled = |along: &Boundary| match &reaching {
+        Some(reaching) => reaching.holds_curve(along, chord).map_err(named),
+        None => Ok(false),
+    };
+    let grown = |region: &PreparedRegion, by: f64| -> Result<PreparedRegion, String> {
+        if by == 0. {
+            return region.definition().clone().prepare(options);
+        }
+        Ok(region.offset_prepared(-by)?.into_parts().1)
+    };
+    // The centres, loop by loop, and what is kept besides what stands along
+    // the walled ones.
+    let mut centres: Option<PreparedRegion> = None;
+    let mut rest = kept
+        .as_ref()
+        .map(|k| k.definition().clone().prepare(options))
+        .transpose()?;
+    for c in &cad.definition().components {
+        let outer = cad.inside_loop(&c.outer).map_err(named)?;
+        let closed_in = walled(&c.outer)?;
+        let mut part = grown(&outer, if closed_in { -(r + wall) } else { hang }).map_err(named)?;
+        if closed_in && let Some(left) = rest.take() {
+            rest = left
+                .boolean_without_strips(&outer, Boolean::Intersection, 2. * (chord + guard))
+                .map_err(named)?;
+        }
+        for hole in &c.holes {
+            let hole_region = cad.inside_loop(hole).map_err(named)?;
+            let stands = walled(hole)?;
+            if stands && let Some(left) = rest.take() {
+                rest = left
+                    .boolean_without_strips(&hole_region, Boolean::Difference, 2. * (chord + guard))
+                    .map_err(named)?;
+            }
+            if part.definition().components.is_empty() {
+                continue;
+            }
+            let hole = grown(&hole_region, if stands { r + wall } else { -hang }).map_err(named)?;
+            if !hole.definition().components.is_empty() {
+                part = part
+                    .boolean_prepared(&hole, Boolean::Difference)
+                    .map_err(named)?
+                    .into_parts()
+                    .1;
+            }
+        }
+        centres = Some(match centres {
+            Some(all) => {
+                all.boolean_prepared(&part, Boolean::Union)
+                    .map_err(named)?
+                    .into_parts()
+                    .1
+            }
+            None => part,
+        });
+    }
+    let mut centres = centres.ok_or_else(|| format!("flat-area CAD floor at Z{z} is empty"))?;
+    if let Some(rest) = &rest
+        && !centres.definition().components.is_empty()
+    {
+        centres = first_built(guard, |more| {
+            let blocked = grown(rest, r + wall + chord + more)?;
+            Ok(centres
+                .boolean_prepared(&blocked, Boolean::Difference)?
+                .into_parts()
+                .1)
+        })
+        .map_err(named)?;
+    }
+    let standing = match &kept {
+        Some(kept) => Some(
+            first_built(guard, |more| {
+                Ok(Standing {
+                    // (Its chords and the trim's are each off their arcs.)
+                    kept: grown(kept, wall + 3. * chord + more)?,
+                    blocked: grown(kept, r + wall + chord + more)?,
+                    filled: None,
+                })
+            })
+            .map_err(named)?,
+        ),
+        None => None,
+    };
     Ok(LevelRegion {
-        centres: region,
+        centres,
+        selected: asked.into_iter().next(),
         face: std::sync::Arc::new(face),
         shadow_wall_reserve_mm: 0.,
-        standing: None,
+        standing,
     })
 }
+/// How far the chords of a CAD trim's arcs may be from them where the trim is
+/// cut against the mesh.
+const CAD_TRIM_CHORD_MM: f64 = 1e-3;
 
 /// The offset loops of one connected component of a level's region: the
 /// outer-boundary loops and the hole loops, each with its inward offset.
@@ -4929,15 +5103,23 @@ fn subtract_swept(
     tolerance: f64,
     cancel: &impl CancelSignal,
 ) -> Result<Option<crate::planar::PreparedRegion>, String> {
-    subtract_covered(need, None, runs, r, tolerance, cancel)
+    subtract_covered(
+        need,
+        None,
+        runs,
+        [r, SWEPT_ARC_SAGITTA_MM],
+        tolerance,
+        cancel,
+    )
 }
 
-/// `subtract_swept`, and `covered` with it.
+/// `subtract_swept`, and `covered` with it, the arcs swept on their own by
+/// chords of sagitta at most `sagitta`.
 fn subtract_covered(
     need: crate::planar::PreparedRegion,
     covered: Option<&crate::planar::PreparedRegion>,
     runs: &[Vec<crate::pocket::Stroke>],
-    r: f64,
+    [r, sagitta]: [f64; 2],
     tolerance: f64,
     cancel: &impl CancelSignal,
 ) -> Result<Option<crate::planar::PreparedRegion>, String> {
@@ -4963,7 +5145,7 @@ fn subtract_covered(
                 chains.push((points, r - sag));
             }
             if long {
-                let (mut points, sag) = arc_chords(seg, SWEPT_ARC_SAGITTA_MM);
+                let (mut points, sag) = arc_chords(seg, sagitta);
                 points.insert(0, seg.a);
                 chains.push((points, r - sag));
                 continue;
@@ -6185,14 +6367,14 @@ mod tests {
         )
         .unwrap();
         let circle = crate::planar::PlanarRegion::circle("floor", [5., 5.], 2.).unwrap();
-        let centres = cad_level_region(&target, &op, 4., 1., &circle, &cancel)
+        let centres = cad_level_region(&target, &op, 4., 1., &circle, &[], &cancel)
             .unwrap()
             .centres;
         let reach = 2. - 1. - op.radial_stock_to_leave_mm - op.tolerance_mm;
         assert!((centres.summary().area_mm2 - std::f64::consts::PI * reach.powi(2)).abs() < 1e-8);
         let outside = crate::planar::PlanarRegion::circle("outside", [25., 5.], 2.).unwrap();
         assert!(
-            cad_level_region(&target, &op, 4., 1., &outside, &cancel)
+            cad_level_region(&target, &op, 4., 1., &outside, &[], &cancel)
                 .err()
                 .unwrap()
                 .contains("beyond the mesh shadow")

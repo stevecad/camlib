@@ -8,6 +8,7 @@ import cadquery as cq
 
 import camlib
 from camlib.cadquery import export_stock_mesh, export_surface_mesh, flat_floors
+from camlib.planar import Boundary, Component, PlanarRegion
 from camlib.simulation import OperationUpdate, Simulation, SimulationError, Update, VerificationUpdate
 from camlib.tools import HolderSection, ToolAssembly
 from test_flat_offset import level_cuts, level_distance
@@ -155,7 +156,7 @@ def blocks(x, y, heights):
 class FlatBlocksTest(unittest.TestCase):
     """Flat over blocks of several heights (#729, #730)."""
 
-    def run_flat(self, x, y, heights, *, diameter, stepover, surface=None, moves=None):
+    def run_flat(self, x, y, heights, *, diameter, stepover, surface=None, moves=None, floors=()):
         tool = ToolAssembly(
             "mill",
             camlib.EndMill("em", diameter=diameter, flute_length=30, overall_length=90),
@@ -177,6 +178,7 @@ class FlatBlocksTest(unittest.TestCase):
             length_register=1,
             coolant="flood",
             entry=camlib.RampEntry(angle_deg=8, min_length_mm=1),
+            floors=floors,
         )
         top = max(max(column) for column in heights) + 0.4
         with Simulation(
@@ -298,3 +300,73 @@ class FlatBlocksTest(unittest.TestCase):
                 self.assertAlmostEqual(place["area_mm2"], area, delta=0.02 * area + 0.03)
         # Its corners keep their rounding; the cutter fits.
         self.assertEqual(places(*pocket(10, 10)), [])
+
+    def trims(self, x, y, heights, z):
+        """The CAD floors of the blocks at the height z."""
+        part = None
+        for i, column in enumerate(heights):
+            for j, high in enumerate(column):
+                block = cq.Workplane("XY").box(x[i + 1] - x[i], y[j + 1] - y[j], high, centered=False)
+                block = block.translate((x[i], y[j], 0))
+                part = block if part is None else part.union(block)
+        return tuple(f for f in flat_floors(part.clean()) if f.z_mm == z)
+
+    def nearest(self, moves, z, box):
+        """How near the ends of the moves at the height z come to the box
+        (x0, y0, x1, y1)."""
+        ends = [m["curve"][end] for m in moves if m["kind"] != "rapid" for end in ("start", "end")]
+        return min(
+            math.hypot(max(box[0] - x, 0, x - box[2]), max(box[1] - y, 0, y - box[3]))
+            for x, y, high in ends
+            if high == z
+        )
+
+    def test_cad_floors_are_finished_past_open_edges_and_up_to_walls(self):
+        # A step at Z4 between a wall and a drop, from a ledge the cutter only
+        # just covers from outside to one wider than it (#734).
+        for width in (2, 4, 9):
+            for stepover in (2, 4, 6):
+                with self.subTest(width=width, stepover=stepover):
+                    shape = (-30, -10, -10 + width, 30), (-20, 20), ((8,), (4,), (2,))
+                    moves = []
+                    report = self.run_flat(
+                        *shape, diameter=8, stepover=stepover, moves=moves, floors=self.trims(*shape, 4)
+                    )
+                    self.assertEqual(report["levels_z_mm"], [4])
+                    self.assertNotIn("unreached", report)
+                    cuts = [m["curve"] for m in moves if m["kind"] != "rapid"]
+                    cuts = [c for c in cuts if c["kind"] == "line" and c["start"][2] == c["end"][2] == 4]
+                    self.assertTrue(cuts)
+
+                    def off(p, curve):
+                        (ax, ay, _), (bx, by, _) = curve["start"], curve["end"]
+                        dx, dy = bx - ax, by - ay
+                        t = min(1, max(0, ((p[0] - ax) * dx + (p[1] - ay) * dy) / (dx * dx + dy * dy)))
+                        return math.hypot(p[0] - ax - t * dx, p[1] - ay - t * dy)
+
+                    # Every point of the step is under a pass, and no pass
+                    # comes nearer to the wall than the radius.
+                    for i in range(11):
+                        for j in range(81):
+                            p = (-10 + width * i / 10, -20 + j / 2)
+                            self.assertLess(min(off(p, c) for c in cuts), 4 + 2e-3, p)
+                    self.assertGreater(self.nearest(moves, 4, (-30, -20, -10, 20)), 4 - 1e-3)
+
+    def test_only_the_floor_a_trim_asks_for_is_cut_and_a_face_may_touch_itself(self):
+        # Half of a floor: the other half, as high, is not cut into.
+        corners = ((-30, -20), (0, -20), (0, 20), (-30, 20))
+        shape = (-30, 0, 30), (-20, 20), ((4,), (4,))
+        half = camlib.FlatFloor(4, PlanarRegion("half", (Component(Boundary.polygon(corners)),)))
+        moves = []
+        self.run_flat(*shape, diameter=6, stepover=2, moves=moves, floors=(half,))
+        self.assertAlmostEqual(self.nearest(moves, 4, (0, -20, 30, 20)), 3, delta=1e-3)
+        self.assertLess(min(m["curve"]["end"][0] for m in moves if m["curve"]["end"][2] == 4), -30)
+        # A floor round two blocks that stand corner to corner in it, and one
+        # no cutter fits in, which is named.
+        shape = (-30, -10, 0, 10, 30), (-20, -10, 0, 10, 20), ((4,) * 4, (4, 8, 4, 4), (4, 4, 8, 4), (4,) * 4)
+        report = self.run_flat(*shape, diameter=6, stepover=2, floors=self.trims(*shape, 4))
+        self.assertEqual(report["runs_completed"], report["runs"])
+        shape = (-30, -2, 2, 30), (-20, -2, 2, 20), ((8, 8, 8), (8, 4, 8), (8, 8, 8))
+        floors = self.trims(*shape, 4) + self.trims(*shape, 8)
+        (place,) = self.run_flat(*shape, diameter=6, stepover=2, floors=floors)["unreached"]
+        self.assertAlmostEqual(place["area_mm2"], 16, delta=0.1)
