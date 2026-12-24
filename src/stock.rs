@@ -1966,6 +1966,27 @@ impl Stock {
             ..self.clone()
         })
     }
+    /// What `state` says was emptied before, by passes of this stock's own
+    /// material in this stock's coordinates: known here too, since stock is
+    /// only ever lost. They are nobody's passes in what comes (the union rule
+    /// joins one operation's own).
+    pub(crate) fn know_emptied(&mut self, state: &ClearanceState) {
+        for (tolerance_mm, sweep) in &state.columns {
+            self.committed_columns.append(CommittedColumn {
+                sweep: sweep.clone(),
+                tolerance_mm: *tolerance_mm,
+            });
+        }
+        self.committed_columns.operation = None;
+        self.committed_columns.union_from = self.committed_columns.count;
+        for pass in &state.passes {
+            self.passes.append(pass.clone());
+        }
+    }
+    /// Whether any pass this stock knows of emptied anything.
+    pub(crate) fn emptied_any(&self) -> bool {
+        self.committed_columns.count > 0 || !self.passes.all().is_empty()
+    }
     /// See `holding`: for the view of a solid stock that starts as its box.
     pub(crate) fn as_view(mut self) -> Self {
         self.holds_all = true;

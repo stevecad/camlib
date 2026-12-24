@@ -385,6 +385,8 @@ pub struct DexelStock {
     generation: u64,
     view: Stock,
     setup: Option<setup::Setup>,
+    /// What earlier setups of a job emptied, each in its frame.
+    known: std::sync::Arc<Vec<(crate::motion::WorkFrame, std::sync::Arc<Stock>)>>,
     /// The blank's volume, [certain, possible]: what removal is counted from.
     start_mm3: [f64; 2],
 }
@@ -436,6 +438,7 @@ impl DexelStock {
             generation: 0,
             view,
             setup: None,
+            known: Default::default(),
             start_mm3: [total; 2],
         })
     }
@@ -648,6 +651,7 @@ impl DexelStock {
             generation,
             view,
             setup: None,
+            known: Default::default(),
             start_mm3,
         })
     }

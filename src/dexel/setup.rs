@@ -48,6 +48,41 @@ impl DexelStock {
     fn setup_in(&self, frame: &WorkFrame) -> Option<&Setup> {
         self.setup.as_ref().filter(|s| s.frame == *frame)
     }
+    /// The passes made in a frame: this run's, which began from those carried
+    /// here with the stock, or those alone.
+    fn passes_in(&self, frame: &WorkFrame) -> Option<&Stock> {
+        self.setup_in(frame)
+            .and_then(|s| s.passes.as_ref())
+            .or_else(|| self.known_in(frame).map(AsRef::as_ref))
+    }
+    /// What earlier setups of the job emptied in a frame (#736).
+    pub(crate) fn known_in(&self, frame: &WorkFrame) -> Option<&Arc<Stock>> {
+        self.known
+            .iter()
+            .find(|(f, _)| f == frame)
+            .map(|(_, passes)| passes)
+    }
+    pub(crate) fn know_emptied(
+        &mut self,
+        frame: &WorkFrame,
+        state: &crate::stock::ClearanceState,
+    ) -> Result<(), String> {
+        if self.known_in(frame).is_some() {
+            return Err("two records of what was emptied in one frame".into());
+        }
+        let mut passes = Stock::new(self.setup_box(frame, None))?;
+        passes.know_emptied(state);
+        if *frame == WorkFrame::identity() {
+            self.view.know_emptied(state);
+        }
+        Arc::make_mut(&mut self.known).push((frame.clone(), Arc::new(passes)));
+        Ok(())
+    }
+    /// The passes of the setup that cut last, and their frame.
+    pub(crate) fn setup_passes(&self) -> Option<(&WorkFrame, &Stock)> {
+        let setup = self.setup.as_ref()?;
+        Some((&setup.frame, setup.passes.as_ref()?))
+    }
 
     /// The upright box around the stock's box in a frame, in cells of
     /// `cell_mm`, or as one cell.
@@ -83,7 +118,7 @@ impl DexelStock {
         mut work: u64,
         cancel: &impl CancelSignal,
     ) -> Result<bool, String> {
-        match self.setup_in(frame).and_then(|s| s.passes.as_ref()) {
+        match self.passes_in(frame) {
             Some(passes) => {
                 passes.cut_clearance(local, size[0], size[1], Floor::FlutesEnd, &mut work, cancel)
             }
@@ -102,7 +137,7 @@ impl DexelStock {
         cancel: &impl CancelSignal,
     ) -> Result<bool, String> {
         let cutter = tool.cutter().definition();
-        match self.setup_in(frame).and_then(|s| s.passes.as_ref()) {
+        match self.passes_in(frame) {
             Some(passes) if matches!(cutter.shape, CutterShape::Flat) => {
                 let mut work = options.max_cell_visits;
                 passes.flat_history_clearance(local, cutter.diameter_mm / 2., &mut work, cancel)
@@ -188,7 +223,10 @@ impl DexelStock {
         let held = self.setup_in(frame).and_then(|s| s.passes.as_ref());
         let fresh = match held {
             Some(_) => None,
-            None => Stock::new(self.setup_box(frame, None)).ok().map(Arc::new),
+            None => self
+                .known_in(frame)
+                .cloned()
+                .or_else(|| Stock::new(self.setup_box(frame, None)).ok().map(Arc::new)),
         };
         let Some(passes) = held.or(fresh.as_deref()) else {
             return;

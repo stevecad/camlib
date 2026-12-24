@@ -407,6 +407,54 @@ class DeepLevelsInEverySetup(unittest.TestCase):
                     self.assertLess(v["removed_lower_mm3"], 4000 + ring)
                     self.assertGreater(v["removed_upper_mm3"], 4000 + ring)
 
+    def test_a_deep_floor_is_finished_after_another_side_was_cut(self):
+        # Rough from above, cut the side, come back: near the walls the cells alone would not let the shank by (#736).
+        frames = {"top": tilted(0), "side": camlib.WorkFrame((0, 0, 0), (1, 0, 0), (0, 0, 1), (0, -1, 0))}
+        x0, y0, x1, y1 = BLOCK
+
+        def job(tool, *setups):
+            made = tuple(
+                camlib.Setup(
+                    f"{k}-{name}",
+                    stock=None,
+                    frame=frames[name],
+                    tools=(tool,),
+                    operations=tuple(camlib.OperationNode(op, sources=()) for op in operations),
+                    initial_position_mm=(-60, -40, 50),
+                    verification=camlib.StreamChecks(stock_contact=camlib.StockContactOptions()),
+                )
+                for k, (name, *operations) in enumerate(setups)
+            )
+            stock = camlib.DexelStockSpec((*LOW, 0), (*HIGH, TOP), cell_size_mm=CELL)
+            with camlib.Job("j", "1", made, stock=stock).regenerate(None) as done:
+                for _ in done:
+                    pass
+            return rays(done.results[made[-1].id].state)
+
+        for slimmer in (0, 0.25):
+            for left in (0.35, 0.5):
+                with self.subTest(slimmer=slimmer, left=left):
+                    tool = mill(slimmer)
+                    inside = region((x0 + 0.3, y0 + 0.3, x1 - 0.3, y1 - 0.3))
+                    rough = camlib.Pocket("rough", tool, inside, TOP, 2.3, 8, 3, 36, **FED)
+                    side = camlib.Pocket("side", tool, region((-10, 5, 10, 20)), 25, 21, 4, 3, 36, **FED)
+                    floor = camlib.Flat(
+                        "floor",
+                        tool,
+                        pocket_part(),
+                        0,
+                        3,
+                        36,
+                        radial_stock_to_leave_mm=left,
+                        entry=camlib.RampEntry(3, min_length_mm=2),
+                        **FED,
+                    )
+                    back = job(tool, ("top", rough), ("side", side), ("top", floor))
+                    once = job(tool, ("top", rough, floor), ("side", side))
+                    self.assertEqual(len(back), len(once))
+                    for (p, c), (q, d) in zip(back, once):
+                        self.assertLess(max(outside(c, q), outside(d, p)), 1e-9)
+
     def test_a_roof_left_by_another_setup_is_not_passed_under(self):
         # A tunnel through from the side, 10 mm high; its roof stands 12 mm over a pass along its floor.
         digger = mill(stickout=60, flutes=52)
