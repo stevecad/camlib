@@ -140,3 +140,85 @@ class FlatCadTest(unittest.TestCase):
         self.assertEqual(result["findings"], ())
         self.assertEqual(result["machine"]["status"], "clear")
         self.assertGreater(result["motions"], 0)
+
+
+def blocks(x, y, heights):
+    """The tops of blocks between the lines `x` and `y`, `heights[i][j]` high."""
+    facets = []
+    for i, column in enumerate(heights):
+        for j, z in enumerate(column):
+            a, b, c, d = ((x[i + k], y[j + m], z) for k, m in ((0, 0), (1, 0), (1, 1), (0, 1)))
+            facets += [(a, b, c), (a, c, d)]
+    return camlib.SurfaceMesh(facets)
+
+
+class FlatBlocksTest(unittest.TestCase):
+    """Flat over blocks of several heights (#729, #730)."""
+
+    def run_flat(self, x, y, heights, *, diameter, stepover):
+        tool = ToolAssembly(
+            "mill",
+            camlib.EndMill("em", diameter=diameter, flute_length=30, overall_length=90),
+            34,
+            74,
+            (HolderSection(34, 74, 12, 12),),
+        )
+        op = camlib.Flat(
+            "flats",
+            tool,
+            blocks(x, y, heights),
+            0,
+            stepover,
+            20,
+            feed_mm_min=800,
+            plunge_mm_min=200,
+            spindle_rpm=3000,
+            tool_number=1,
+            length_register=1,
+            coolant="flood",
+            entry=camlib.RampEntry(angle_deg=8, min_length_mm=1),
+        )
+        top = max(max(column) for column in heights) + 0.4
+        with Simulation(
+            stock=camlib.StockSpec((x[0], y[0], 0), (x[-1], y[-1], top), 0.5),
+            tools=(tool,),
+            operations=(op,),
+            revision="1",
+            initial_position_mm=(x[0] - 20, y[0] - 10, 45),
+        ) as run:
+            for event in run.run_operations():
+                if isinstance(event, OperationUpdate) and event.stage == "end":
+                    report = event.report
+        return report
+
+    def test_a_pass_that_begins_where_the_last_one_left_needs_no_travel(self):
+        # Found among random plates: a chain's start is the point the one
+        # before it led out to, a rounding apart, and no line is that short.
+        report = self.run_flat(
+            (-40, -33, -7, 7, 14, 40),
+            (-30, -15, -8, -1, 9, 30),
+            ((2, 4, 2, 2, 4), (2, 8, 2, 4, 2), (8, 4, 8, 2, 2), (2, 4, 8, 8, 8), (2, 2, 8, 8, 8)),
+            diameter=4,
+            stepover=4 / 3,
+        )
+        self.assertEqual(report["runs_completed"], report["runs"])
+
+    def test_a_ledge_narrower_than_the_outermost_pass_is_finished_and_a_channel_is_reported(self):
+        # A step 1 mm wide round a block, under an 8 mm cutter.
+        ledge = self.run_flat(
+            (-20, -11, -10, 10, 11, 20),
+            (-20, -11, -10, 10, 11, 20),
+            tuple(
+                tuple(8 if i == j == 2 else 4 if max(abs(i - 2), abs(j - 2)) == 1 else 2 for j in range(5))
+                for i in range(5)
+            ),
+            diameter=8,
+            stepover=2,
+        )
+        self.assertGreaterEqual(ledge["ledge_loops"], 1)
+        self.assertNotIn("unreached", ledge)
+        # A 6 mm channel between two blocks takes no 8 mm cutter.
+        channel = self.run_flat((-20, -3, 3, 20), (-20, 20), ((8,), (4,), (8,)), diameter=8, stepover=2)
+        (place,) = [p for p in channel["unreached"] if p["z_mm"] == 4]
+        self.assertAlmostEqual(place["min_mm"][0], -3, places=1)
+        self.assertAlmostEqual(place["max_mm"][0], 3, places=1)

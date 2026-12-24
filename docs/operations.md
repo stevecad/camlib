@@ -985,6 +985,9 @@ seam wider than twice the declared error, and any seam of a mesh declaring an
 error of 0 (an exact mesh), still makes the layer's topology ambiguous and is
 refused with its location: export the mesh with shared edge vertices
 (`camlib.cadquery.export_surface_mesh` does), or declare its real error.
+Two parts that stand corner to corner touch in one point, at any error: they
+are joined there by a square of four `tolerance_mm`, reported as a
+`seam_closing` of two.
 `clearing` is one of:
 
 - `RasterClearing(stepover_mm, routing=None)`: parallel passes;

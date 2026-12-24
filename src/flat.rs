@@ -1992,6 +1992,8 @@ pub struct FlatPlan {
     after_turn: Phase,
     initial: Vec3,
     position: Vec3,
+    /// Where the running approach comes down (x, y).
+    over: [f64; 2],
     next_id: u64,
     expected_generation: Option<u64>,
     drained: bool,
@@ -2556,6 +2558,7 @@ impl FlatPlan {
             after_turn: Phase::Cut,
             initial,
             position: initial,
+            over: [initial[0], initial[1]],
             next_id: first_id,
             expected_generation: None,
             drained: false,
@@ -3585,6 +3588,7 @@ impl FlatPlan {
                         None => over,
                     };
                     self.entry = Some(entry);
+                    self.over = over;
                     (
                         [over[0], over[1], p[2]],
                         MoveKind::Rapid,
@@ -3593,23 +3597,24 @@ impl FlatPlan {
                     )
                 }
                 Phase::Descend => (
-                    [p[0], p[1], self.heights.feed],
+                    [self.over[0], self.over[1], self.heights.feed],
                     MoveKind::Rapid,
                     Phase::Enter,
                     None,
                 ),
                 Phase::Enter => {
+                    let q = self.over;
                     let a = self.chains[self.chain].pieces[self.piece].start();
                     let planned = match self.entry.take().expect("entry plan") {
                         Entry::Side { .. } => {
-                            ([p[0], p[1], a[2]], MoveKind::Plunge, Phase::Lead, None)
+                            ([q[0], q[1], a[2]], MoveKind::Plunge, Phase::Lead, None)
                         }
-                        Entry::Plunge => ([p[0], p[1], a[2]], MoveKind::Plunge, Phase::Cut, None),
+                        Entry::Plunge => ([q[0], q[1], a[2]], MoveKind::Plunge, Phase::Cut, None),
                         Entry::Arc { lead, helical } => {
                             // Straight down in air to the lead's start.
                             let f = lead.start();
                             self.lead = Some((lead, helical));
-                            ([p[0], p[1], f[2]], MoveKind::Plunge, Phase::ArcIn, None)
+                            ([q[0], q[1], f[2]], MoveKind::Plunge, Phase::ArcIn, None)
                         }
                         Entry::Ramp {
                             top,
@@ -3623,7 +3628,7 @@ impl FlatPlan {
                             // Down through air to the stock's top over the
                             // pass, where the ramp's first curve begins.
                             (
-                                [p[0], p[1], top.min(p[2]).max(a[2])],
+                                [q[0], q[1], top.min(p[2]).max(a[2])],
                                 MoveKind::Plunge,
                                 if self.ramp.is_empty() {
                                     Phase::Cut
@@ -3639,7 +3644,7 @@ impl FlatPlan {
                     match self.turn.front() {
                         Some(first) => {
                             let f = first.start();
-                            ([p[0], p[1], f[2]], MoveKind::Plunge, Phase::Turn, None)
+                            ([q[0], q[1], f[2]], MoveKind::Plunge, Phase::Turn, None)
                         }
                         None => planned,
                     }
@@ -3781,10 +3786,18 @@ impl FlatPlan {
                 }
             }
             self.phase = next;
-            if end == p {
-                continue;
-            }
-            let curve = carried.unwrap_or(Curve::Line { start: p, end });
+            // One point computed twice (a pass that begins where the last one
+            // left, a rounding apart) is no move; the next one, from where the
+            // tool is, ends where it should.
+            let same = |a: [f64; 3], b: [f64; 3]| {
+                (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2]) < crate::motion::MIN_LINE_MM
+            };
+            let curve = match carried {
+                None if same(p, end) => continue,
+                None => Curve::Line { start: p, end },
+                Some(Curve::Line { start, end }) if same(p, start) => Curve::Line { start: p, end },
+                Some(curve) => curve,
+            };
             curve.prepare(self.op.tolerance_mm)?;
             let motion = Motion {
                 id: self.next_id,
