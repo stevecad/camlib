@@ -204,7 +204,6 @@ class RoundTheBar(unittest.TestCase):
         self.assertNotEqual(check["residual"]["assessment"], "definite_excess")
 
 
-
 class DeeperThanTheFlutes(unittest.TestCase):
     """Wrapped work 24 mm deep in a 90 mm bar, in levels of 8 (#739)."""
 
