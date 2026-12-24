@@ -1471,7 +1471,7 @@ impl StreamProducer {
                 continue;
             }
             // (What it was told goes on as it was told.)
-            let own = passes.emptied_since(stock.known_in(frame).map(AsRef::as_ref));
+            let own = passes.emptied_own();
             if !own.is_empty() {
                 out.push(crate::indexed::Emptied {
                     frame: frame.clone(),

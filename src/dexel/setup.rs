@@ -11,7 +11,7 @@ use super::{DexelStock, sweep::level_flat};
 use crate::{
     engagement::{cover::Floor, moved::Moved},
     motion::{Motion, MoveKind, Vec3, WorkFrame},
-    stock::{CancelSignal, Stock, StockDelta, StockSpec, SweepOptions},
+    stock::{CancelSignal, ClearanceState, Stock, StockDelta, StockSpec, SweepOptions},
     tool::{CutterShape, PreparedAssembly},
 };
 use std::sync::Arc;
@@ -65,51 +65,78 @@ impl DexelStock {
             .find(|(f, _)| f == frame)
             .map(|(_, passes)| passes)
     }
-    /// Take what is known from setups that looked the same way as `frame`,
-    /// from another origin or turned about the tool axis, into its
-    /// coordinates. To be called once, before anything is cut in it.
+    /// A setup, or an operation of a mill-turn job, begins that looks along
+    /// `frame`: what was emptied before by tools that stood the same way,
+    /// from whatever origin or turn about the tool, is known in it.
     pub(crate) fn begin_in(&mut self, frame: &WorkFrame) -> Result<(), String> {
-        self.begun = None;
-        let mut moved = self
-            .known
-            .iter()
-            .filter(|(from, _)| from != frame)
-            .filter_map(|(from, passes)| {
-                let by = Moved::between(from, frame)?;
-                Some(passes.clearance_state().moved(&by))
-            })
-            .filter(|state| !state.is_empty())
-            .peekable();
-        if moved.peek().is_none() {
-            return Ok(());
-        }
-        let moved: Vec<_> = moved.collect();
-        let mut passes = match self.known_in(frame) {
-            Some(own) => own.as_ref().clone(),
-            None => Stock::new(self.setup_box(frame, None))?,
-        };
-        for state in &moved {
-            passes.know_emptied(state);
-            if *frame == WorkFrame::identity() {
-                self.view.know_emptied(state);
+        // What the last one cut is kept beside the others.
+        if let Some(setup) = self.setup.take()
+            && let Some(passes) = setup.passes
+        {
+            let own = passes.emptied_own();
+            if !own.is_empty() {
+                self.know_emptied(&setup.frame, &own)?;
             }
         }
-        self.begun = Some((frame.clone(), Arc::new(passes)));
+        self.begun = None;
+        // The view, which is along +Z and never begun anew, is told what is
+        // new to it.
+        let up = WorkFrame::identity();
+        self.view_told.resize(self.known.len(), [0; 2]);
+        for ((from, passes), told) in self.known.iter().zip(&mut self.view_told) {
+            if let Some(by) = Moved::between(from, &up) {
+                let all = passes.clearance_state();
+                let now = [all.columns.len(), all.passes.len()];
+                let fresh = all.beyond(*told);
+                let fresh = if *from == up { fresh } else { fresh.moved(&by) };
+                if !fresh.is_empty() {
+                    self.view.know_emptied(&fresh);
+                }
+                *told = now;
+            }
+        }
+        let known = self.emptied_along(frame);
+        if !known.is_empty() {
+            let mut passes = Stock::new(self.setup_box(frame, None))?;
+            passes.know_emptied(&known);
+            self.begun = Some((frame.clone(), Arc::new(passes)));
+        }
         Ok(())
     }
+    /// All that any tool that stood along `frame`'s axis emptied so far, in
+    /// its coordinates.
+    pub(crate) fn emptied_along(&self, frame: &WorkFrame) -> ClearanceState {
+        let up = WorkFrame::identity();
+        let own = self
+            .setup_passes()
+            .map(|(from, passes)| (from, passes.emptied_own()))
+            .into_iter()
+            .chain([(&up, self.view.emptied_own())]);
+        self.known
+            .iter()
+            .map(|(from, passes)| (from, passes.clearance_state()))
+            .chain(own)
+            .filter_map(|(from, state)| {
+                if from == frame {
+                    return Some(state);
+                }
+                Some(state.moved(&Moved::between(from, frame)?))
+            })
+            .fold(ClearanceState::default(), ClearanceState::and)
+    }
+    /// Keep what passes made in `frame` emptied, for what begins later.
     pub(crate) fn know_emptied(
         &mut self,
         frame: &WorkFrame,
-        state: &crate::stock::ClearanceState,
+        state: &ClearanceState,
     ) -> Result<(), String> {
-        if self.known_in(frame).is_some() {
-            return Err("two records of what was emptied in one frame".into());
+        let known = Arc::make_mut(&mut self.known);
+        if let Some((_, passes)) = known.iter_mut().find(|(f, _)| f == frame) {
+            Arc::make_mut(passes).know_emptied(state);
+            return Ok(());
         }
         let mut passes = Stock::new(self.setup_box(frame, None))?;
         passes.know_emptied(state);
-        if *frame == WorkFrame::identity() {
-            self.view.know_emptied(state);
-        }
         Arc::make_mut(&mut self.known).push((frame.clone(), Arc::new(passes)));
         Ok(())
     }

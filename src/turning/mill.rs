@@ -1618,7 +1618,11 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 }
             })
             .collect();
-        Stock::from_initial_cells(spec, cells)
+        let mut view = Stock::from_initial_cells(spec, cells)?;
+        // The cells do not tell a wall that stands partly in one: what the
+        // operations before emptied, looking the same way, does (#739).
+        view.know_emptied(&solid.emptied_along(&frame));
+        Ok(view)
     }
 
     /// Plans one of the engine's planar operations here and lowers its moves,
@@ -1633,6 +1637,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
     ) -> Result<Vec3, String> {
         let id = op.id().to_string();
         self.check.milled_stock()?;
+        self.check.look_along(seat.tool.station)?;
         let prepared = seat.tool.tool.prepare()?;
         let mut view = self.view(seat, place, &id)?;
         let start = self.plan_home(seat);
@@ -2219,6 +2224,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
             }
         }
         self.check.milled_stock()?;
+        self.check.look_along(seat.tool.station)?;
         self.side_event(
             id,
             Event::Spindle {

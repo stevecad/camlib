@@ -289,6 +289,16 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
         Ok(())
     }
 
+    /// An operation begins with its live tool at `station` and C where it is:
+    /// what earlier ones emptied that stood the same way is known to it (#739).
+    pub(super) fn look_along(&mut self, station: Station) -> Result<(), String> {
+        let frame = self.held_frame(station);
+        match &mut self.milled {
+            Some(stock) => stock.begin_in(&frame),
+            None => Ok(()),
+        }
+    }
+
     /// A run of turning begins, on the body it was given.
     pub(super) fn begin_run(&mut self, job: &TurningJob) -> Result<(), String> {
         self.turned = TurnStock::new(job.stock.clone())?;
