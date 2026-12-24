@@ -143,7 +143,7 @@ class DeepLevels(unittest.TestCase):
                     tool,
                     pocket_part(),
                     0,
-                    2.5,
+                    2.7,
                     36,
                     radial_stock_to_leave_mm=1.2,
                     entry=camlib.RampEntry(3, min_length_mm=5),
