@@ -63,7 +63,7 @@ def settings(*, surface_error_mm=0.04):
 
 
 class FlatCadTest(unittest.TestCase):
-    def test_cad_hole_drives_the_wall_and_the_opt_in_orders_it_last(self):
+    def test_cad_hole_drives_the_wall_which_is_cut_once_and_last(self):
         config = settings()
         op = config["operations"][0]
         self.assertEqual([f.z_mm for f in op.floors], [7, 4])
@@ -87,10 +87,46 @@ class FlatCadTest(unittest.TestCase):
                 distances = [level_distance(CENTER, m["curve"]) - RADIUS - 3 for m in cuts]
                 self.assertGreaterEqual(min(distances), 0.199)
                 self.assertLess(min(distances), 0.21)
-                if finish:
-                    self.assertLess(distances[-1], 0.21)
-                else:
-                    self.assertGreater(distances[-1], 0.21)
+                # Outside in ends at the boss whether or not it is asked for
+                # (a pocket's wall is another matter: see the next test), and
+                # the wall is cut in one go.
+                self.assertLess(distances[-1], 0.21)
+                first = next(i for i, d in enumerate(distances) if d < 0.21)
+                self.assertLess(max(distances[first:]), 0.21)
+
+    def test_the_opt_in_moves_a_pocket_wall_from_first_to_last(self):
+        block = cq.Workplane("XY").box(40, 30, 10, centered=False)
+
+        def cutout(z, inset):
+            plane = cq.Workplane("XY").center(20, 15).workplane(offset=z)
+            return plane.rect(28 - 2 * inset, 18 - 2 * inset).extrude(20)
+
+        part = block.cut(cutout(4, 0).edges("|Z").fillet(4))
+        config = settings()
+        op = replace(config["operations"][0], surface=export_surface_mesh(part, max_error_mm=0.04))
+        op = replace(op, floors=tuple(f for f in flat_floors(part) if f.z_mm < 5))
+        # A square-cornered blank, its corners inside the part's rounded ones.
+        config["stock"] = camlib.StockSpec.from_mesh(export_stock_mesh(block.cut(cutout(4.1, 1.2))), 0.4)
+        # The pocket less the cutter's radius and the stock to leave.
+        half = (14 - 3.2, 9 - 3.2)
+
+        def at_wall(motion):
+            ends = (motion["curve"][k] for k in ("start", "end"))
+            return all(max(abs(x - 20) - half[0], abs(y - 15) - half[1]) > -0.01 for x, y, _ in ends)
+
+        for finish in (False, True):
+            with self.subTest(finish=finish):
+                motions = []
+                with Simulation(**dict(config, operations=(replace(op, finish_walls=finish),))) as run:
+                    for event in run.run_operations():
+                        if isinstance(event, Update):
+                            motions.append(event.motion)
+                        elif isinstance(event, VerificationUpdate):
+                            self.assertEqual(event.status, "clear")
+                walls = [at_wall(m) for m in level_cuts(motions, 4) if m["kind"] == "cut"]
+                self.assertIn(True, walls)
+                self.assertIn(False, walls)
+                self.assertEqual(walls[-1], finish)
 
     def test_unmatched_trim_height_refuses_before_emitting_motion(self):
         config = settings()
