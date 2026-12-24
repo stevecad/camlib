@@ -423,6 +423,37 @@ struct ExactStep {
     scene: crate::engagement::EngagementScene,
     cursor: crate::stock::ClearanceCursor,
     work_left: u64,
+    /// In a slot deeper than the flutes: how the scene is kept for all passes.
+    deep: Option<DeepScene>,
+}
+
+/// The scene of a slot deeper than the flutes (#732), whose passes must all
+/// have their orbits in the same places: the orbits of a pass leave cusps on
+/// the walls between them (up to `boundary_tolerance_mm`), and those of the
+/// pass above stand beside the shank unless this one's are where that one's
+/// were. An advance is therefore measured once, for all the passes that will
+/// take it: at the slot's floor. There only what other operations cut as deep
+/// as the floor counts, which is clear at every pass over it too, and this
+/// pass's own orbits, which every pass repeats, as if they were at the floor.
+/// So no pass engages more than was measured. (Measured at its own height the
+/// first pass could take longer steps where a shallow cut ends above the
+/// second, and the second would bury itself in them.)
+struct DeepScene {
+    /// How many sweeps were there before the slot's own first motion.
+    before: usize,
+    /// The scene of those alone, to go back to for the next pass.
+    base: crate::engagement::SceneMark,
+    /// The pass whose orbits the scene holds besides.
+    pass: usize,
+}
+
+/// Where an orbit of the pass above is, along its piece of the centreline.
+#[derive(Clone, Copy)]
+struct Station {
+    along: f64,
+    /// The angle measured for the advance to it, and by how much (mm) that is
+    /// longer than the closed-form step, if it is.
+    measured: Option<(f64, f64)>,
 }
 
 /// Stores only a scalar path cursor, not a list of generated orbits/motions.
@@ -444,6 +475,10 @@ pub struct SlotPlan {
     exact: Option<ExactStep>,
     /// Whether the first call has looked for earlier cuts yet.
     exact_checked: bool,
+    /// Per piece, the orbits of the passes so far, in a slot deeper than the
+    /// flutes: each pass has its own exactly there (`DeepScene`), and adds
+    /// those it needs where the ones above found the stock clear.
+    stations: Vec<Vec<Station>>,
     /// +1: links run on the left of the centreline (clockwise orbits), -1 right.
     side: f64,
     piece: usize,
@@ -768,6 +803,7 @@ impl SlotPlan {
             spec.max_mm[2],
             guard,
         )?;
+        let station_lists = pieces.len();
         Ok(Self {
             heights,
             op,
@@ -778,13 +814,8 @@ impl SlotPlan {
             steps,
             ceilings,
             exact: None,
-            // The orbits of a pass leave cusps on the walls between them (up
-            // to boundary_tolerance_mm). In a slot deeper than the flutes
-            // those of the pass above stand beside the shank: only a pass
-            // whose orbits are where that one's were clears them. An advance
-            // measured against the stock could differ from pass to pass, so
-            // every pass keeps the closed-form step (#727).
-            exact_checked: move_depth.is_some(),
+            exact_checked: false,
+            stations: vec![vec![]; station_lists],
             side,
             piece: 0,
             radius,
@@ -1124,9 +1155,36 @@ impl SlotPlan {
             // The cursor moves only with the scene: a rebuild that fails or is
             // cancelled keeps both as they were, so a retry rebuilds again.
             let mut cursor = exact.cursor.clone();
-            let (rebuild, sweeps) =
+            let (rebuild, mut sweeps) =
                 stock.committed_clearance_since(&mut cursor, self.op.tolerance_mm, cancel)?;
-            if rebuild {
+            // (A slot deeper than the flutes is measured at its floor, for all
+            // its passes: `DeepScene`.)
+            let level = if exact.deep.is_some() {
+                self.op.floor_z_mm
+            } else {
+                z
+            };
+            if let Some(deep) = &mut exact.deep {
+                let own = if rebuild {
+                    let own = sweeps.split_off(deep.before.min(sweeps.len()));
+                    exact.scene = crate::engagement::EngagementScene::new_with_cancel(
+                        stock.spec().clone(),
+                        sweeps,
+                        cancel,
+                    )?;
+                    deep.base = exact.scene.mark();
+                    own
+                } else {
+                    if deep.pass != self.pass {
+                        exact.scene.restore(deep.base.clone());
+                    }
+                    sweeps
+                };
+                deep.pass = self.pass;
+                for sweep in own.iter().filter(|s| s.floor() == z) {
+                    exact.scene.append(sweep.lowered(level))?;
+                }
+            } else if rebuild {
                 exact.scene = crate::engagement::EngagementScene::new_with_cancel(
                     stock.spec().clone(),
                     sweeps,
@@ -1156,7 +1214,8 @@ impl SlotPlan {
                 };
                 let mut worst = 0f64;
                 let mut bounded = true;
-                for (curve, kind) in [(link, MoveKind::Link), (orbit, MoveKind::Cut)] {
+                for (mut curve, kind) in [(link, MoveKind::Link), (orbit, MoveKind::Cut)] {
+                    curve.set_level(level);
                     if exact.work_left == 0 {
                         bounded = false;
                         break;
@@ -1282,12 +1341,19 @@ impl SlotPlan {
                 let (_, sweeps) =
                     stock.committed_clearance_since(&mut cursor, self.op.tolerance_mm, cancel)?;
                 if !sweeps.is_empty() {
+                    let before = sweeps.len();
+                    let scene = crate::engagement::EngagementScene::new_with_cancel(
+                        stock.spec().clone(),
+                        sweeps,
+                        cancel,
+                    )?;
                     self.exact = Some(ExactStep {
-                        scene: crate::engagement::EngagementScene::new_with_cancel(
-                            stock.spec().clone(),
-                            sweeps,
-                            cancel,
-                        )?,
+                        deep: self.move_depth.is_some().then(|| DeepScene {
+                            before,
+                            base: scene.mark(),
+                            pass: self.pass,
+                        }),
+                        scene,
                         cursor,
                         work_left: STEP_PROOF_WORK,
                     });
@@ -1656,30 +1722,41 @@ impl SlotPlan {
                     // Over stock earlier operations cut: a longer advance
                     // where the measured engagement stays within the limit.
                     let floor = advance;
+                    // Deeper than the flutes, the orbits of the pass above,
+                    // where it has them.
+                    let repeated = self.stations[self.piece]
+                        .iter()
+                        .find(|s| s.along > self.distance && !known_clear)
+                        .copied();
                     let mut measured = None;
-                    if !known_clear && remaining > advance {
-                        measured =
-                            self.measured_advance(stock, piece, z, advance, remaining, cancel)?;
-                        if let Some((longer, _)) = measured {
-                            advance = longer;
-                        }
+                    if let Some(station) = repeated {
+                        advance = station.along - self.distance;
+                        measured = station.measured;
+                    } else if !known_clear && remaining > advance {
+                        measured = self
+                            .measured_advance(stock, piece, z, advance, remaining, cancel)?
+                            .map(|(longer, angle)| {
+                                advance = longer;
+                                let extra = match piece {
+                                    Piece::Line { .. } => longer - floor,
+                                    Piece::Arc { radius, .. } => (longer - floor) * radius,
+                                };
+                                (angle, extra)
+                            });
                     }
                     // Choose exact endpoint when consuming the remainder; no cumulative overshoot.
-                    let next = if advance == remaining {
-                        extent
-                    } else {
-                        self.distance + advance
+                    let next = match repeated {
+                        Some(station) => station.along,
+                        None if advance == remaining => extent,
+                        None => self.distance + advance,
                     };
                     let (link, chord) = self.advance_link(piece, next, z);
                     let motion = self.emit(link, MoveKind::Link, false)?;
                     if known_clear {
                         self.report.stock_clear_advances += 1;
-                    } else if let Some((longer, angle)) = measured {
+                    } else if let Some((angle, extra)) = measured {
                         self.report.measured_steps += 1;
-                        self.report.measured_extra_mm += match piece {
-                            Piece::Line { .. } => longer - floor,
-                            Piece::Arc { radius, .. } => (longer - floor) * radius,
-                        };
+                        self.report.measured_extra_mm += extra;
                         self.report.max_bounded_engagement_deg =
                             self.report.max_bounded_engagement_deg.max(angle);
                     } else {
@@ -1693,6 +1770,14 @@ impl SlotPlan {
                                 .to_degrees();
                         self.report.max_bounded_engagement_deg =
                             self.report.max_bounded_engagement_deg.max(phi);
+                    }
+                    if self.move_depth.is_some() && !known_clear && repeated.is_none() {
+                        let stations = &mut self.stations[self.piece];
+                        stations.push(Station {
+                            along: next,
+                            measured,
+                        });
+                        stations.sort_by(|a, b| a.along.total_cmp(&b.along));
                     }
                     self.distance = next;
                     self.phase = 5;

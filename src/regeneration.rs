@@ -142,6 +142,11 @@ fn clearance_dependency(stock: &crate::stock::Stock, operation: &Operation) -> O
     let sensitive = match operation {
         Operation::AdaptivePocket(_) => true,
         Operation::Roughing(op) => matches!(op.clearing, RoughingClearing::Adaptive { .. }),
+        // Deeper than their flutes these two choose by the passes themselves:
+        // a flat its entries (`Stock::cut_clearance`), a slot its advances.
+        Operation::Flat(_) | Operation::TrochoidalSlot(_) => {
+            return Some(stock.cut_clearance_fingerprint());
+        }
         _ => false,
     };
     sensitive.then(|| stock.committed_clearance_fingerprint())

@@ -9,6 +9,7 @@
 //! stays true whatever cuts come after it.
 use super::DexelStock;
 use crate::{
+    engagement::cover::Floor,
     motion::{Motion, MoveKind, Vec3, WorkFrame},
     stock::{CancelSignal, Stock, StockDelta, StockSpec, SweepOptions},
     tool::{CutterShape, PreparedAssembly},
@@ -82,7 +83,9 @@ impl DexelStock {
         cancel: &impl CancelSignal,
     ) -> Result<bool, String> {
         match self.setup_in(frame).and_then(|s| s.passes.as_ref()) {
-            Some(passes) => passes.flutes_end_clearance(local, size[0], size[1], &mut work, cancel),
+            Some(passes) => {
+                passes.cut_clearance(local, size[0], size[1], Floor::FlutesEnd, &mut work, cancel)
+            }
             None => Ok(false),
         }
     }
