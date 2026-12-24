@@ -1184,17 +1184,29 @@ impl PreparedRegion {
             Ok(built) => built,
             // Two pieces left corner to corner are joined there.
             Err(refusal) => {
-                let half = 2. * tolerance;
-                if join_corner_contacts(&mut opened, grid, half).is_none() {
+                let Some(joined) = join_corner_contacts(&mut opened, grid, tolerance) else {
                     return Err(refusal);
-                }
-                let error = error + 2. * half;
+                };
+                let error = error + 2. * joined.distance_mm;
                 self.integer_result(opened, backend, error, chord, grid)?
             }
         }
         .into_parts()
         .1;
         Ok((!region.definition.components.is_empty()).then_some(region))
+    }
+    /// The region with parts that touch corner to corner joined there
+    /// (`join_corner_contacts`), a little larger and never smaller; `None`
+    /// where there are none, or it cannot be built.
+    pub(crate) fn joined_at_corners(&self) -> Option<Self> {
+        let tolerance = self.options.tolerance_mm;
+        let (grid, chord) = ((tolerance / 128.).max(1e-8), tolerance / 8.);
+        let mut paths = integer_paths(self, self.origin, grid, chord).ok()?;
+        let joined = join_corner_contacts(&mut paths, grid, tolerance)?;
+        let error = self.definition.boundary_error_mm + tolerance + 2. * joined.distance_mm;
+        self.integer_result(paths, "clipper2_rust_1.2.0_chorded", error, chord, grid)
+            .ok()
+            .map(|built| built.into_parts().1)
     }
     fn integer_boolean_prepared(
         &self,
@@ -1415,8 +1427,9 @@ impl PreparedRegion {
                 Err(refusal) => {
                     // Parts that stand corner to corner touch in a point,
                     // which is no region's boundary (#729): joined there.
-                    let half = 2. * options.tolerance_mm;
-                    let Some(closing) = join_corner_contacts(&mut closed, grid, half) else {
+                    let Some(closing) =
+                        join_corner_contacts(&mut closed, grid, options.tolerance_mm)
+                    else {
                         return Err(refusal);
                     };
                     let filled = fill_small_holes(&mut closed, grid, fill_holes_below_mm2);
@@ -1603,51 +1616,67 @@ fn close_protectively(paths: &mut Paths64, grid: f64, close_mm: f64, short_mm: f
     }
 }
 
-/// The least angle between two boundary edges at a corner contact
-/// (`join_corner_contacts`).
+/// Two boundary edges that leave a point closer together than this part
+/// from each other only if they are as far apart as `CONTACT_OPENING_MM` at
+/// the end of the shorter one (`join_corner_contacts`).
 const CONTACT_ANGLE: f64 = std::f64::consts::FRAC_PI_6;
+const CONTACT_OPENING_MM: f64 = 0.01;
 
 /// Where the boundary of a protective union (or of a region that may be as
 /// much larger, `boolean_without_strips`) passes one vertex more than once
-/// (two parts corner to corner), a square of half width `half_mm` is added
-/// there, which makes them one part. Nothing else changes. `None`, and
+/// (two parts corner to corner), a square is added there, which makes them
+/// one part. Nothing else changes. Its half width is two tolerances, or more
+/// beside a sharp notch, up to where that is a tolerance wide. `None`, and
 /// `paths` as they were, when there is no such vertex, or when at one of them
-/// two edges leave closer together than `CONTACT_ANGLE`: that is not two
-/// corners meeting but two boundaries running along each other, the seams of
-/// a mesh whose faces do not share their edge vertices. Whether those are
-/// real is for the mesh's declared error to say (issue #241).
-fn join_corner_contacts(paths: &mut Paths64, grid: f64, half_mm: f64) -> Option<SeamClosing> {
+/// two edges do not part (`CONTACT_ANGLE`): that is not two corners meeting
+/// but two boundaries running along each other, the seams of a mesh whose
+/// faces do not share their edge vertices. Whether those are real is for the
+/// mesh's declared error to say (issue #241).
+fn join_corner_contacts(paths: &mut Paths64, grid: f64, tolerance: f64) -> Option<SeamClosing> {
     use std::f64::consts::{FRAC_PI_2, TAU};
-    let mut edges: std::collections::BTreeMap<(i64, i64), Vec<f64>> = Default::default();
+    // At each vertex, the direction and length of the edges that leave it.
+    let mut edges: std::collections::BTreeMap<(i64, i64), Vec<[f64; 2]>> = Default::default();
     for path in paths.iter() {
         let n = path.len();
         for (i, p) in path.iter().enumerate() {
             let at = edges.entry((p.x, p.y)).or_default();
             for q in [path[(i + n - 1) % n], path[(i + 1) % n]] {
-                at.push(((q.y - p.y) as f64).atan2((q.x - p.x) as f64));
+                let (dx, dy) = ((q.x - p.x) as f64, (q.y - p.y) as f64);
+                at.push([dy.atan2(dx), dx.hypot(dy) * grid]);
             }
         }
     }
-    edges.retain(|_, angles| angles.len() > 2);
+    edges.retain(|_, edges| edges.len() > 2);
     if edges.is_empty() {
         return None;
     }
     let before = twice_area(paths);
-    let half = half_mm / grid;
+    let mut widest = 0f64;
     let mut squares = Paths64::new();
-    for (&(x, y), angles) in &mut edges {
-        angles.sort_by(f64::total_cmp);
-        let n = angles.len();
-        let apart = |i: usize| (angles[(i + 1) % n] - angles[i]).rem_euclid(TAU);
-        if (0..n).any(|i| apart(i) < CONTACT_ANGLE) {
+    for (&(x, y), edges) in &mut edges {
+        edges.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let mut half_mm = 2. * tolerance;
+        for (i, a) in edges.iter().enumerate() {
+            let b = edges[(i + 1) % edges.len()];
+            let angle = (b[0] - a[0]).rem_euclid(TAU);
+            if angle >= CONTACT_ANGLE {
+                continue;
+            }
+            if angle * a[1].min(b[1]) < CONTACT_OPENING_MM {
+                return None;
+            }
+            half_mm = half_mm.max(tolerance / (2. * (angle / 2.).tan()));
+        }
+        if half_mm > CONTACT_OPENING_MM {
             return None;
         }
+        widest = widest.max(half_mm);
         // Turned so that its corners are as far as can be from the edges it
         // crosses: no short edge is left between the two.
         let clear = |turn: f64| {
-            angles
+            edges
                 .iter()
-                .map(|a| (a - turn).rem_euclid(FRAC_PI_2))
+                .map(|a| (a[0] - turn).rem_euclid(FRAC_PI_2))
                 .map(|off| off.min(FRAC_PI_2 - off))
                 .fold(f64::INFINITY, f64::min)
         };
@@ -1655,7 +1684,7 @@ fn join_corner_contacts(paths: &mut Paths64, grid: f64, half_mm: f64) -> Option<
             .map(|k| f64::from(k) / 32. * FRAC_PI_2)
             .max_by(|&a, &b| clear(a).total_cmp(&clear(b)))
             .unwrap_or(0.);
-        let reach = half * std::f64::consts::SQRT_2;
+        let reach = half_mm / grid * std::f64::consts::SQRT_2;
         squares.push(
             (0..4)
                 .map(|k| (turn + f64::from(k) * FRAC_PI_2).sin_cos())
@@ -1679,7 +1708,7 @@ fn join_corner_contacts(paths: &mut Paths64, grid: f64, half_mm: f64) -> Option<
     let added_area_mm2 = (twice_area(&joined) - before).max(0) as f64 * 0.5 * grid * grid;
     *paths = joined;
     Some(SeamClosing {
-        distance_mm: half_mm,
+        distance_mm: widest,
         added_area_mm2,
     })
 }
@@ -2078,11 +2107,18 @@ mod corner_contact_tests {
     #[test]
     fn boundaries_that_run_along_each_other_are_not_corners() {
         // A hole that touches the outline in a vertex, one of its sides
-        // `angle` degrees off the outline's. Two degrees is a seam, which only
-        // a declared error closes; 35 is a corner.
-        for (angle, corner) in [(2f64, false), (35., true)] {
-            let at = |x: f64, y: f64| Point64::new((x * 1e5) as i64, (y * 1e5) as i64);
-            let y = 4. * angle.to_radians().tan();
+        // leaving `length` along the outline and `apart` from it at its end.
+        // Three micrometres is a seam, which only a declared error closes; a
+        // sharp notch is a corner, joined as far as a tolerance wide.
+        for (length, apart, half) in [
+            (0.1, 0.003, None),
+            (4., 0.003, None),
+            (4., 3., Some(2e-5)),
+            (4., 0.14, Some(1e-5 * 4. / 0.14)),
+            (4., 0.02, Some(1e-5 * 4. / 0.02)),
+        ] {
+            let grid = 1e-6;
+            let at = |x: f64, y: f64| Point64::new((x / grid) as i64, (y / grid) as i64);
             let mut paths: Paths64 = vec![
                 vec![
                     at(0., 0.),
@@ -2091,12 +2127,16 @@ mod corner_contact_tests {
                     at(10., 10.),
                     at(0., 10.),
                 ],
-                vec![at(5., 0.), at(5., 4.), at(9., y)],
+                vec![at(5., 0.), at(5., 4.), at(5. + length, apart)],
             ];
             let before = paths.clone();
-            let closing = join_corner_contacts(&mut paths, 1e-5, 2e-3);
-            assert_eq!(closing.is_some(), corner, "{angle}");
-            assert_eq!(paths == before, !corner, "{angle}");
+            let closing = join_corner_contacts(&mut paths, grid, 1e-5);
+            assert_eq!(paths == before, half.is_none(), "{length} {apart}");
+            assert_eq!(closing.is_some(), half.is_some(), "{length} {apart}");
+            if let (Some(closing), Some(half)) = (closing, half) {
+                let ratio = closing.distance_mm / half;
+                assert!((0.99..1.01).contains(&ratio), "{length} {apart}: {ratio}");
+            }
         }
     }
 }
