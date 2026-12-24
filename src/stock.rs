@@ -1967,7 +1967,7 @@ impl Stock {
         })
     }
     /// See `holding`: for the view of a solid stock that starts as its box.
-    pub(crate) fn as_view(mut self) -> Self {
+    pub(crate) fn into_view(mut self) -> Self {
         self.holds_all = true;
         self
     }

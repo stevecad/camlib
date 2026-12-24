@@ -706,7 +706,7 @@ pub(crate) enum ReachArea<'a> {
 
 /// A `ReachArea` that answers how far inside it a point is.
 enum Footprint {
-    Region(PreparedRegion),
+    Region(Box<PreparedRegion>),
     Path {
         strokes: Vec<Stroke>,
         half_width: f64,
@@ -715,9 +715,11 @@ enum Footprint {
 impl Footprint {
     fn of(area: &ReachArea, tolerance: f64) -> Result<Self, String> {
         Ok(match area {
-            ReachArea::Region(region) => Self::Region(region.prepare(ConstructionOptions {
-                tolerance_mm: tolerance,
-            })?),
+            ReachArea::Region(region) => {
+                Self::Region(Box::new(region.prepare(ConstructionOptions {
+                    tolerance_mm: tolerance,
+                })?))
+            }
             ReachArea::Path {
                 strokes,
                 half_width,
