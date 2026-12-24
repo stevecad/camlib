@@ -64,6 +64,16 @@ pub enum Boolean {
     Difference,
     Xor,
 }
+impl From<Boolean> for ClipType {
+    fn from(operation: Boolean) -> Self {
+        match operation {
+            Boolean::Union => Self::Union,
+            Boolean::Intersection => Self::Intersection,
+            Boolean::Difference => Self::Difference,
+            Boolean::Xor => Self::Xor,
+        }
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub struct RegionSummary {
@@ -1039,6 +1049,7 @@ impl PreparedRegion {
     /// by the chords' sagitta.
     pub(crate) fn subtract_chain_sweeps(
         &self,
+        covered: Option<&PreparedRegion>,
         chains: &[(Vec<Point>, f64)],
         cancel: &impl crate::stock::CancelSignal,
     ) -> Result<PreparedConstruction, String> {
@@ -1047,6 +1058,9 @@ impl PreparedRegion {
         let grid = (tolerance / 128.).max(1e-8);
         let mut clipper = Clipper64::new();
         clipper.add_subject(&integer_paths(self, self.origin, grid, chord)?);
+        if let Some(covered) = covered {
+            clipper.add_clip(&integer_paths(covered, self.origin, grid, chord)?);
+        }
         for (points, radius) in chains {
             if cancel.is_cancelled() {
                 return Err("sweep subtraction cancelled".into());
@@ -1102,13 +1116,74 @@ impl PreparedRegion {
         if !clipper.execute(ClipType::Difference, FillRule::NonZero, &mut closed, None) {
             return Err("integer sweep difference failed".into());
         }
-        self.integer_result(
-            closed,
-            "clipper2_rust_1.2.0_chorded",
-            self.definition.boundary_error_mm + tolerance,
-            chord,
-            grid,
-        )
+        let error = self.definition.boundary_error_mm + tolerance;
+        let backend = "clipper2_rust_1.2.0_chorded";
+        let refusal = match self.integer_result(closed.clone(), backend, error, chord, grid) {
+            Ok(left) => return Ok(left),
+            Err(refusal) => refusal,
+        };
+        // Two sweeps that meet exactly (a channel as wide as a whole number of
+        // passes, #729) leave the slivers between their outlines' chords:
+        // triangles too small to be a region's boundary. Each sweep's outline
+        // is inside its circle by `SWEEP_SAGITTA` of its radius and the grid
+        // units above, so what is thinner than two of that is not known to be
+        // left standing. Only a result that cannot be built with them is
+        // taken without them (`open_slivers`), its error that much more.
+        let widest = chains.iter().map(|c| c.1).fold(0., f64::max);
+        let half = SWEEP_SAGITTA * widest + 4. * grid;
+        for times in [1., 1.5, 2.] {
+            if cancel.is_cancelled() {
+                return Err("sweep subtraction cancelled".into());
+            }
+            let width = times * half;
+            let opened = open_slivers(&closed, width / grid);
+            if let Ok(mut left) = self.integer_result(opened, backend, error + width, chord, grid) {
+                left.report.diagnostics.push(format!(
+                    "slivers thinner than {} mm between the sweeps' outlines left out",
+                    2. * width
+                ));
+                return Ok(left);
+            }
+        }
+        Err(refusal)
+    }
+    /// `boolean_prepared` of chorded operands, without what is thinner than
+    /// twice `half_mm` (`open_slivers`), which never has to be a region's
+    /// boundary: `None` when nothing is left. The stated error is that much
+    /// more.
+    pub(crate) fn boolean_without_strips(
+        &self,
+        other: &Self,
+        operation: Boolean,
+        half_mm: f64,
+    ) -> Result<Option<Self>, String> {
+        let tolerance = self.options.tolerance_mm;
+        if tolerance != other.options.tolerance_mm {
+            return Err("boolean operands must use the same construction tolerance".into());
+        }
+        let (grid, chord) = ((tolerance / 128.).max(1e-8), tolerance / 8.);
+        let mut clipper = Clipper64::new();
+        clipper.add_subject(&integer_paths(self, self.origin, grid, chord)?);
+        clipper.add_clip(&integer_paths(other, self.origin, grid, chord)?);
+        let mut closed = Vec::new();
+        if !clipper.execute(operation.into(), FillRule::NonZero, &mut closed, None) {
+            return Err("integer boolean backend failed".into());
+        }
+        let opened = open_slivers(&closed, half_mm / grid);
+        if opened.is_empty() {
+            return Ok(None);
+        }
+        let error = self
+            .definition
+            .boundary_error_mm
+            .max(other.definition.boundary_error_mm)
+            + tolerance
+            + half_mm;
+        let region = self
+            .integer_result(opened, "clipper2_rust_1.2.0_chorded", error, chord, grid)?
+            .into_parts()
+            .1;
+        Ok((!region.definition.components.is_empty()).then_some(region))
     }
     fn integer_boolean_prepared(
         &self,
@@ -1126,14 +1201,8 @@ impl PreparedRegion {
         let mut clipper = Clipper64::new();
         clipper.add_subject(&integer_paths(self, self.origin, grid, chord_error)?);
         clipper.add_clip(&integer_paths(other, self.origin, grid, chord_error)?);
-        let op = match operation {
-            Boolean::Union => ClipType::Union,
-            Boolean::Intersection => ClipType::Intersection,
-            Boolean::Difference => ClipType::Difference,
-            Boolean::Xor => ClipType::Xor,
-        };
         let mut closed = Vec::new();
-        if !clipper.execute(op, FillRule::NonZero, &mut closed, None) {
+        if !clipper.execute(operation.into(), FillRule::NonZero, &mut closed, None) {
             return Err("integer boolean backend failed".into());
         }
         let mut output = self.integer_result(
@@ -1329,9 +1398,14 @@ impl PreparedRegion {
                 .integer_result(exact, "clipper2_rust_1.2.0_linear_batch", error, 0., grid)
                 .map(|r| (r.report, filled, None))
         };
-        if close_mm == 0. {
-            return exact;
-        }
+        // Parts that stand corner to corner touch in a point, which is no
+        // region's boundary (#729). The union is protection: it is then closed
+        // by two tolerances, which joins them there, and says so.
+        let close_mm = match &exact {
+            Err(_) if close_mm == 0. => 2. * options.tolerance_mm,
+            _ if close_mm == 0. => return exact,
+            _ => close_mm,
+        };
         // Edges within 32 times the kernel's shortest (a quarter of the
         // tolerance, `boundary_to_polyline`) are absorbed.
         let closing = close_protectively(&mut closed, grid, close_mm, 8. * options.tolerance_mm);
@@ -1618,6 +1692,23 @@ fn absorb_short_edges(paths: &mut Paths64, limit: f64, reach: f64) {
     }
 }
 
+/// `paths` without what is thinner than two of `units`: shrunk by them and
+/// grown back (the morphological opening), corners mitred, so that a corner
+/// that stays comes back where it was.
+fn open_slivers(paths: &Paths64, units: f64) -> Paths64 {
+    let by = |paths: &Paths64, delta: f64| {
+        clipper2_rust::inflate_paths_64(
+            paths,
+            delta,
+            clipper2_rust::JoinType::Miter,
+            clipper2_rust::EndType::Polygon,
+            2.,
+            0.,
+        )
+    };
+    by(&by(paths, -units), units)
+}
+
 /// Drop the holes (negative paths) smaller than `below_mm2`.
 fn fill_small_holes(closed: &mut Paths64, grid: f64, below_mm2: f64) -> FilledHoles {
     let mut filled = FilledHoles::default();
@@ -1777,7 +1868,7 @@ mod chain_sweep_tests {
         let chains = vec![(ring, 3.), (zigzag, 1.5), (back, 0.5), (fine, 0.4)];
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let result = region
-            .subtract_chain_sweeps(&chains, &cancel)
+            .subtract_chain_sweeps(None, &chains, &cancel)
             .unwrap()
             .into_parts()
             .1;
