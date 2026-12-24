@@ -184,7 +184,7 @@ impl Stock {
             Floor::FlutesEnd => self.flutes_end_clearance(motion, radius, height, work, cancel)?,
             _ => self.history_clearance(motion, radius, height, work, cancel)?,
         };
-        if level || self.heightfield_unproven {
+        if level || self.passes_unproven() {
             return Ok(level);
         }
         let mut left = *work;
@@ -342,6 +342,51 @@ mod tests {
         stock
             .cut_clearance(m, 2., height, Floor::FlutesEnd, work, &NEVER)
             .unwrap()
+    }
+
+    /// A setup's view of a solid stock: the passes made on it count, through
+    /// rapids and when its cells become known better, though what lies under
+    /// its cells' tops is not known to be solid. What was cut before is not
+    /// claimed, and a pass under standing material is neither cut nor known.
+    #[test]
+    fn a_view_that_holds_all_material_keeps_the_passes_made_on_it() {
+        let (stock, tool) = fixture(CutterShape::Flat, 2.);
+        let seen = StockSnapshot {
+            spec: stock.spec().clone(),
+            generation: 7,
+            cells: stock.cells().to_vec(),
+        };
+        let mut view = Stock::holding(seen.clone()).unwrap();
+        let mut plain = Stock::from_snapshot(seen).unwrap();
+        let first = cut(&tool, 1, line([8., 8.], [18., 8.]));
+        let below = cut(&tool, 3, line([18., 6.], [8., 6.]));
+        assert!(!clear(&view, &below, 2.));
+        // Two deep under flutes of two: what stands over them is not cut.
+        assert!(swept(&view, &tool, &below).is_err());
+        for stock in [&mut view, &mut plain] {
+            let delta = swept(stock, &tool, &first).unwrap();
+            stock.apply_delta(&delta).unwrap();
+            let rapid = Motion {
+                kind: MoveKind::Rapid,
+                feed_mm_min: None,
+                ..cut(&tool, 2, line([18., 8.], [18., 14.]))
+            };
+            let followed = stock.followed_delta(&tool.prepare().unwrap(), &rapid);
+            stock.apply_delta(&followed).unwrap();
+        }
+        assert!(clear(&view, &below, 2.) && !clear(&plain, &below, 2.));
+        assert!(swept(&view, &tool, &below).is_ok());
+        let better = view.known_better(view.cells().to_vec()).unwrap();
+        assert!(clear(&better, &below, 2.));
+        assert_eq!(better.generation(), view.generation());
+        assert!(view.known_better(vec![]).is_err());
+        // Nothing says the tool may be lifted straight up from where it is.
+        assert!(!view.departs_clear(&tool.id, [18., 13., 8.]));
+        // One cut elsewhere, by a foreign change: the passes are let go.
+        let mut foreign = view.clone();
+        let wire = foreign.wire_delta(&below, 1., vec![]);
+        foreign.apply_delta(&wire).unwrap();
+        assert!(!clear(&foreign, &below, 2.));
     }
 
     #[test]

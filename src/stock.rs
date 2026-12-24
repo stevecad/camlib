@@ -956,6 +956,11 @@ pub struct Stock {
     /// An undercut or a foreign transaction may have left material above
     /// empty space: no axial certificate applies any more.
     heightfield_unproven: bool,
+    /// Every cell's upper bound holds all the material of its column, what
+    /// hangs over an empty place too (`holding`): a pass this stock committed
+    /// found nothing over the cutter, whatever the cells began from, and
+    /// proves what it emptied.
+    holds_all: bool,
     /// Where the last committed motion left its tool (that pose is empty).
     departure: Option<(String, Vec3)>,
     /// During oriented-spindle shifts: the tool and the bottom pose of the
@@ -1051,6 +1056,7 @@ impl Stock {
             passes: Default::default(),
             axial_columns: Default::default(),
             heightfield_unproven: false,
+            holds_all: false,
             departure: None,
             bore: None,
         })
@@ -1279,7 +1285,7 @@ impl Stock {
         on: Floor,
     ) -> Result<bool, String> {
         cancelled(cancel)?;
-        if self.heightfield_unproven || self.committed_columns.count == 0 {
+        if self.passes_unproven() || self.committed_columns.count == 0 {
             return Ok(false);
         }
         let (a, b) = (curve.start(), curve.end());
@@ -1392,10 +1398,12 @@ impl Stock {
     /// motion left it: that pose is empty space (the swept cutter removed what
     /// it occupied), and in a height field everything above empty space is
     /// empty, so a vertical move up keeps the cutting part clear.
-    /// Whether the stock may no longer be a height field (an undercut, a
-    /// restored snapshot or a foreign transaction): no history-based proof.
-    pub(crate) fn heightfield_unproven(&self) -> bool {
-        self.heightfield_unproven
+    /// Whether the passes this stock committed prove nothing about what is
+    /// over them: it may no longer be a height field (an undercut, a restored
+    /// snapshot or a foreign transaction), and its cells are not said to hold
+    /// all there is (`holding`).
+    pub(crate) fn passes_unproven(&self) -> bool {
+        self.heightfield_unproven && !self.holds_all
     }
     pub fn departs_clear(&self, tool: &str, start: Vec3) -> bool {
         !self.heightfield_unproven
@@ -1925,9 +1933,43 @@ impl Stock {
             axial_columns: Default::default(),
             // A snapshot does not carry its history: no height-field proof.
             heightfield_unproven: true,
+            holds_all: false,
             departure: None,
             bore: None,
         })
+    }
+    /// The height view of a solid stock (tri-dexel): `cells` whose upper
+    /// bounds hold all the material of their columns, what hangs over an empty
+    /// place too. Nothing says what is empty under them, so no lift or plunge
+    /// is proven from where the tool stands; but the passes made on this stock
+    /// are recorded only where nothing stood over the cutter by these bounds,
+    /// and material is only ever lost, so they prove what they emptied.
+    pub(crate) fn holding(snapshot: StockSnapshot) -> Result<Self, String> {
+        Ok(Self {
+            holds_all: true,
+            ..Self::from_snapshot(snapshot)?
+        })
+    }
+    /// This view with cells known better (each bound of `cells` is as true of
+    /// the same material): the passes it holds stay.
+    pub(crate) fn known_better(&self, cells: Vec<HeightBounds>) -> Result<Self, String> {
+        if cells.len() != self.cells.len() || cells.iter().any(|&h| !height_valid(h, &self.spec)) {
+            return Err("the view's cells do not match its grid".into());
+        }
+        Ok(Self {
+            cells,
+            contact_index: None,
+            initial_full_stock: false,
+            identity: new_identity(),
+            receipt_requested: Arc::new(AtomicBool::new(false)),
+            last_receipt: None,
+            ..self.clone()
+        })
+    }
+    /// See `holding`: for the view of a solid stock that starts as its box.
+    pub(crate) fn as_view(mut self) -> Self {
+        self.holds_all = true;
+        self
     }
     pub fn volume(&self) -> StockVolume {
         let area = self.step[0] * self.step[1];
@@ -2783,7 +2825,7 @@ impl Stock {
         tolerance_mm: f64,
     ) -> bool {
         let first = self.committed_columns.own_from(operation);
-        if self.heightfield_unproven || first == self.committed_columns.count {
+        if self.passes_unproven() || first == self.committed_columns.count {
             return false;
         }
         let Some(c) = self.cell_center(index) else {
@@ -2961,9 +3003,9 @@ impl Stock {
     }
 
     /// For a setup's view of a shared stock: `motion` was made whole on the
-    /// stock itself and lowers nothing here. It claims no more than any wire
-    /// change does, and says to the planner that asked (`SweepReceipt`) which
-    /// move that was.
+    /// stock itself and lowers nothing here. It records nothing, takes nothing
+    /// from what the setup's own passes emptied (stock is only ever lost), and
+    /// says to the planner that asked (`SweepReceipt`) which move that was.
     pub(crate) fn followed_delta(&self, tool: &PreparedAssembly, motion: &Motion) -> StockDelta {
         let receipt = self.receipt_requested.load(Ordering::Relaxed).then(|| {
             Arc::new(SweepReceipt {
@@ -2975,6 +3017,7 @@ impl Stock {
         });
         StockDelta {
             receipt,
+            native_identity: Some(self.identity),
             ..self.wire_delta(motion, 1., vec![])
         }
     }

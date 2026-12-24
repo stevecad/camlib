@@ -256,7 +256,7 @@ impl Store {
         }
         // Without a height-field premise an operation lowers no cell from its
         // own passes together (`Stock::union_covered`): its deltas differ.
-        if producer.stock()?.heightfield_unproven() {
+        if producer.stock()?.passes_unproven() {
             inputs["heightfield_unproven"] = true.into();
         }
         Ok(inputs)

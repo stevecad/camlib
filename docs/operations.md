@@ -494,10 +494,11 @@ layers, `AdaptivePocket`, `Parallel` and `Waterline` have their own words on it.
   deep as the flutes less that height: 6 mm for an 8 mm ball with flutes of 10. A
   deeper one meets that corner with the shank or neck, or leaves it hanging, and
   is refused; the message says how deep a level may be.
-- The proof reads the passes made in this run, along the tool's axis. Of what
-  was cut before the run began, and in a setup tilted off tri-dexel stock's +Z,
-  only whole stock cells tell: a wall in a cell that is partly cut counts at its
-  full height. Of sloped passes and those of rounded cutters it reads only the
+- The proof reads the passes made in this run, along the tool's axis; in a job
+  on one solid stock those of the setup, whichever way it is tilted (#735). Of
+  what was cut before that only whole stock cells tell: a wall in a cell that is
+  partly cut counts at its full height, and so does what another setup left
+  hanging over an empty place. Of sloped passes and those of rounded cutters it reads only the
   path itself: a move that crosses from one to another beside them is judged by
   the whole cells there.
 - Indexable cutters keep the limits their maker declares
@@ -1969,7 +1970,11 @@ inside a hole (by diameter / (diameter − tool diameter)).
 
 Required: `start_mm` and `end_mm` (straight), or `path_mm` (along a
 centreline; pass `None` for both points), and `width_mm`, `top_z_mm`,
-`floor_z_mm`, `stepdown_mm`, `clearance_z_mm`. Slots whose width is more than
+`floor_z_mm`, `stepdown_mm`, `clearance_z_mm`. `top_z_mm` may lie below the
+stock's top where earlier cuts took what stood over the slot, or where a tilted
+setup's stock is highest elsewhere: as for `Pocket`, that and the tool's way
+past what stands beside the slot are proven before any motion, and the report's
+`stock_top` says what was found (#735). Slots whose width is more than
 the tool diameter and at most twice it, cut with looping low-engagement passes:
 orbits at stations along the centreline, joined by links on the centreline's
 offset. The first orbit at each depth is a full circle; each later orbit is

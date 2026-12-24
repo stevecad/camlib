@@ -896,7 +896,7 @@ impl DexelStock {
         );
         if let Some((local, frame)) = &setup
             && fraction == 1.
-            && level_flat(tool, local)
+            && tool.cutter().full_radius_from().is_some()
             && (undercut == 0
                 || self.cleared_above(
                     local,

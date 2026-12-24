@@ -185,6 +185,9 @@ pub struct SlotReport {
     /// the flutes reach its whole depth.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reach_proof: Option<&'static str>,
+    /// How a top below the stock's was proven; absent at the stock's top.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stock_top: Option<crate::pocket::StockTopReport>,
 }
 
 fn helix(op: &TrochoidalSlotOperation) -> Option<&crate::entry::HelicalEntry> {
@@ -223,6 +226,22 @@ fn distance(a: Vec3, b: Vec3) -> f64 {
 }
 
 impl Piece {
+    fn stroke(&self) -> crate::pocket::Stroke {
+        match *self {
+            Piece::Line { a, b, .. } => crate::pocket::Stroke::line(a, b),
+            Piece::Arc {
+                a,
+                b,
+                center,
+                sweep,
+                ..
+            } => crate::pocket::Stroke {
+                a,
+                b,
+                arc: Some((center, sweep)),
+            },
+        }
+    }
     /// Cursor range: mm along a line, radians along an arc.
     fn extent(&self) -> f64 {
         match self {
@@ -516,6 +535,8 @@ pub struct SlotPlan {
     /// A slot deeper than the flutes (#727): what each feed move really cuts
     /// is checked against the committed stock, before it is handed out.
     move_depth: Option<crate::reach::DepthGate>,
+    /// A top below the stock's: proven against the committed stock.
+    stock_top: Option<crate::pocket::StockTop>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -526,6 +547,49 @@ struct HelixDescent {
 }
 
 impl SlotPlan {
+    /// `prepare` against the committed stock: `top_z_mm` may lie below the
+    /// stock's top where earlier cuts took what stood over the slot, or where
+    /// a tilted setup's stock is highest elsewhere. It is proven as for
+    /// `Pocket` (#129), and the levels are planned from what stands there.
+    pub fn prepare_with_stock(
+        op: TrochoidalSlotOperation,
+        assembly: &ToolAssembly,
+        stock: &Stock,
+        initial: Vec3,
+        first_motion_id: u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        let finite = op.top_z_mm.is_finite() && op.width_mm.is_finite();
+        if !finite || op.top_z_mm >= stock.spec().max_mm[2] {
+            return Self::prepare(op, assembly, stock.spec(), initial, first_motion_id, cancel);
+        }
+        let strokes = pieces(&op, 16. * op.tolerance_mm)?
+            .iter()
+            .map(Piece::stroke)
+            .collect();
+        let scope = crate::pocket::ReachScope {
+            operation: &op.id,
+            tool: assembly,
+            area: crate::pocket::ReachArea::Path {
+                strokes,
+                half_width: op.width_mm / 2.,
+            },
+            lowest_tip_z: op.floor_z_mm,
+            clearance_z: op.clearance_z_mm,
+            boundary_slack_mm: 0.,
+        };
+        let (envelope, bound) =
+            crate::pocket::StockTop::prepare(stock, op.top_z_mm, op.tolerance_mm, &scope, cancel)?;
+        let mut op = op;
+        if let Some(bound) = &bound {
+            op.top_z_mm = bound.planned_top();
+        }
+        let mut plan = Self::prepare(op, assembly, &envelope, initial, first_motion_id, cancel)?;
+        plan.spec = stock.spec().clone();
+        plan.report.stock_top = bound.as_ref().map(|b| b.report.clone());
+        plan.stock_top = bound;
+        Ok(plan)
+    }
     pub fn prepare(
         op: TrochoidalSlotOperation,
         assembly: &ToolAssembly,
@@ -795,6 +859,7 @@ impl SlotPlan {
             helix_turns: 0,
             max_air_plunge_mm: 0.,
             reach_proof: move_depth.as_ref().map(|_| crate::reach::REACH_PROOF),
+            stock_top: None,
         };
         let heights = crate::heights::Heights::resolve(
             op.clearance_z_mm,
@@ -835,6 +900,7 @@ impl SlotPlan {
             helix: None,
             report,
             move_depth,
+            stock_top: None,
         })
     }
     pub fn report(&self) -> &SlotReport {
@@ -1301,11 +1367,19 @@ impl SlotPlan {
         stock: &Stock,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Motion>, String> {
+        if let Some(bound) = &mut self.stock_top {
+            bound.validate(stock, cancel)?;
+        }
         let motion = match crate::reach::DepthGate::held(&mut self.move_depth, stock)? {
             Some(motion) => Some(motion),
             None => self.next_planned(stock, cancel)?,
         };
-        crate::reach::DepthGate::admit(&mut self.move_depth, motion, stock, cancel)
+        let motion = crate::reach::DepthGate::admit(&mut self.move_depth, motion, stock, cancel)?;
+        if let (Some(bound), Some(motion)) = (&mut self.stock_top, &motion) {
+            bound.admit(motion)?;
+            bound.expect_commit(motion);
+        }
+        Ok(motion)
     }
     fn next_planned(
         &mut self,
@@ -1336,7 +1410,7 @@ impl SlotPlan {
                     let extent = piece.extent();
                     ceiling.min(extent) > step.min(extent) * (1. + 1e-6)
                 });
-            if room && !stock.heightfield_unproven() {
+            if room && !stock.passes_unproven() {
                 let mut cursor = crate::stock::ClearanceCursor::default();
                 let (_, sweeps) =
                     stock.committed_clearance_since(&mut cursor, self.op.tolerance_mm, cancel)?;
