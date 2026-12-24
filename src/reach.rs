@@ -491,18 +491,20 @@ impl MoveDepth {
         };
         // What stands beside a pass of a rounded or pointed cutter, over its
         // floor, is stock the level below it finds beside the whole tool.
-        let deepest = self.cutting_length - self.end;
+        // (As a number to read: a cone's length is worked out from its angle.)
+        let shown = |v: f64| (v * 1e6).round() / 1e6;
+        let deepest = shown(self.cutting_length - self.end);
         let within = if self.end == 0. {
             "no deeper than the flutes".to_string()
         } else if deepest > 0. {
             format!(
                 "no deeper than {deepest} mm (the flutes less the {} mm over the tip where this cutter first has its full width: a pass leaves its corner standing that high beside the next)",
-                self.end
+                shown(self.end)
             )
         } else {
             format!(
                 "within the flutes with a cutter that has its full width lower than {} mm over the tip (a pass leaves its corner standing that high beside the next)",
-                self.end
+                shown(self.end)
             )
         };
         let help = match (self.levels, s.limit) {
