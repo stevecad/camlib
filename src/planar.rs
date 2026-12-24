@@ -1169,7 +1169,7 @@ impl PreparedRegion {
         if !clipper.execute(operation.into(), FillRule::NonZero, &mut closed, None) {
             return Err("integer boolean backend failed".into());
         }
-        let opened = open_slivers(&closed, half_mm / grid);
+        let mut opened = open_slivers(&closed, half_mm / grid);
         if opened.is_empty() {
             return Ok(None);
         }
@@ -1179,10 +1179,21 @@ impl PreparedRegion {
             .max(other.definition.boundary_error_mm)
             + tolerance
             + half_mm;
-        let region = self
-            .integer_result(opened, "clipper2_rust_1.2.0_chorded", error, chord, grid)?
-            .into_parts()
-            .1;
+        let backend = "clipper2_rust_1.2.0_chorded";
+        let region = match self.integer_result(opened.clone(), backend, error, chord, grid) {
+            Ok(built) => built,
+            // Two pieces left corner to corner are joined there.
+            Err(refusal) => {
+                let half = 2. * tolerance;
+                if join_corner_contacts(&mut opened, grid, half).is_none() {
+                    return Err(refusal);
+                }
+                let error = error + 2. * half;
+                self.integer_result(opened, backend, error, chord, grid)?
+            }
+        }
+        .into_parts()
+        .1;
         Ok((!region.definition.components.is_empty()).then_some(region))
     }
     fn integer_boolean_prepared(
@@ -1596,7 +1607,8 @@ fn close_protectively(paths: &mut Paths64, grid: f64, close_mm: f64, short_mm: f
 /// (`join_corner_contacts`).
 const CONTACT_ANGLE: f64 = std::f64::consts::FRAC_PI_6;
 
-/// Where the boundary of a protective union passes one vertex more than once
+/// Where the boundary of a protective union (or of a region that may be as
+/// much larger, `boolean_without_strips`) passes one vertex more than once
 /// (two parts corner to corner), a square of half width `half_mm` is added
 /// there, which makes them one part. Nothing else changes. `None`, and
 /// `paths` as they were, when there is no such vertex, or when at one of them
