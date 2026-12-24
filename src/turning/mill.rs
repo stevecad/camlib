@@ -1930,7 +1930,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                     }
                 ),
                 Station::Axial => format!(
-                    "{}: with C held this cut needs a Y axis, which the lathe does not have; run the face by C and X (the joints or polar path)",
+                    "{}: with C held this cut needs a Y axis, which the lathe does not have; run the face by C and X (the joints path, or the polar path for work that keeps off the spindle's centre)",
                     seat.operation
                 ),
             });
@@ -2285,8 +2285,16 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
         for (a, b) in &lines {
             let near = nearest_to_axis(*a, *b);
             if near <= centre::NEAR * self.job.tolerance_mm {
+                let (what, why) = if seat.holes {
+                    ("a hole lies on", "")
+                } else {
+                    (
+                        "a cut passes",
+                        ", and nothing says that the tool may go round it here, as a row of a pocket does with room to its walls",
+                    )
+                };
                 return Err(format!(
-                    "{}: this cut passes the spindle's centre line (within {near:.4} mm), which a polar mode must not cross (Haas lathe manual 96-8910 rev. T, p. 223: \"Tool paths should never cross the spindle centerline\"), and nothing says that the tool may go round it here, as a row of a pocket does with room to its walls; run the operation with C held (path=\"indexed\": straight through the centre needs no Y axis), or by C and X (path=\"joints\")",
+                    "{}: {what} the spindle's centre line (within {near:.4} mm), which a polar mode must not cross (Haas lathe manual 96-8910 rev. T, p. 223: \"Tool paths should never cross the spindle centerline\"){why}; run the operation by C and X (path=\"joints\"), or with C held (path=\"indexed\") on a lathe with a Y axis",
                     seat.operation
                 ));
             }

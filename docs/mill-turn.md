@@ -130,9 +130,13 @@ at most a quarter of the cutter's diameter (#746):
   allowances and the operation's limits leave room for it.
 
 Any other cut over the centre is refused: a trace, a contour, an adaptive pass,
-or a row in a pocket no wider than its cutter. Run it with C held
-(`path="indexed"`; a straight cut through the centre needs no Y axis), or by C
-and X.
+a row in a pocket no wider than its cutter, or a hole on the centre itself. Run
+it by C and X (`path="joints"`), which takes every one of them, or with C held
+(`path="indexed"`) on a lathe with a Y axis.
+
+A control without inverse time (Haas) writes by C and X only what turns C by
+itself: holes, and straight cuts to, from or through the centre. Give those an
+operation of their own there, and leave the rest to the polar mode.
 
 ## One stock
 

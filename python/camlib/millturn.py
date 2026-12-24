@@ -938,9 +938,13 @@ class MillTurnPost:
     def turning_block(self, block):
         """X, Y, Z and C together, or C alone, in the time the block has: inverse time says exactly that."""
         if self.inverse_time is None:
+            if _only_c(block):
+                return ["G0 " + " ".join(self.axis_words(block["curve"]["end"], block["c_rad"][1]))]
             raise ValueError(
                 f"{block['operation']}: C and another axis move together at a feed, and this control has no word for "
-                "the time of such a block: run the operation in the control's polar or cylindrical mode, or indexed"
+                "the time of such a block: run the operation in the control's polar or cylindrical mode, or indexed. "
+                "(Holes, and straight cuts to, from or through the spindle's centre, move C by itself and run with "
+                "the joints path: give them an operation of their own.)"
             )
         blocks = self.set_feed_mode(self.inverse_time)
         words = self.axis_words(block["curve"]["end"], block["c_rad"][1])
@@ -963,6 +967,12 @@ class MillTurnPost:
 
     def tap_pitch(self, block):
         return block["feed_mm_min"] / self.live["rpm"]
+
+
+def _only_c(block):
+    """Whether C turns by itself at its full speed: the work under a tool that stands on the spindle's axis (#746)."""
+    curve = block["curve"]
+    return block["feed_mm_min"] is None and tuple(curve["start"]) == tuple(curve["end"])
 
 
 def _degrees_apart(a, b):
@@ -1491,6 +1501,9 @@ class _Match:
                         f"{what}: C ends at {math.degrees(c[1]):.4f}°, not {math.degrees(block['c_rad'][1]):.4f}°"
                     )
             role = "rapid" if block["feed_mm_min"] is None and block["kind"] in ("rapid", "shift") else "feed"
+            if move["role"] == "rapid" and len(actions) == 1 and _only_c(block):
+                # C alone at its full speed is a rapid too, whatever the plan calls it.
+                role = "rapid"
             if block["kind"] == "tap":
                 role = "tap"
             if move["role"] != role:

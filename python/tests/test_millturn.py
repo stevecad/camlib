@@ -5,6 +5,7 @@ of the test's own."""
 
 import importlib.util
 import json
+import itertools
 import math
 from pathlib import Path
 import tempfile
@@ -704,8 +705,38 @@ class MillTurnTest(unittest.TestCase):
         self.assertTrue(all(b["kind"] == "rapid" for b in round_it))
         plan.post(haas())
 
+    def test_what_the_polar_mode_refuses_on_the_centre_runs_by_c_and_x(self):
+        # The refusal's advice, followed on a lathe without a Y axis: where C held is refused, it names this path too.
+        works = {
+            "across": lambda at: trace("p", "face", [[(-9, -9), (9, 9)]], 0, -1, 3, at),
+            "bent": lambda at: trace("p", "face", [[(-9, 0), (0, 0), (0, 9)]], 0, -1, 3, at),
+            "holes": lambda at: hole("p", "face", [(0, 0), (9, 0), (0, 9)], -1, at, clearance=5),
+        }
+        # X passes the centre far enough, or hardly: there the tool stops on the axis and C turns the work under it.
+        for (name, work), x in itertools.product(works.items(), (-30, -1)):
+            with self.subTest(name, x=x):
+                on = axes(**HAAS_AXES, x_travel_mm=(x, 60))
+                says = "a hole lies on" if name == "holes" else "a cut passes"
+                with self.assertRaisesRegex(ValueError, f'{says} the spindle.*path="joints"'):
+                    job(*turned(), work(Face(path="polar")), on=on).plan()
+                with self.assertRaisesRegex(
+                    ValueError, "needs a Y axis.*the joints path" if x < -9 else "outside its travel|needs a Y axis"
+                ):
+                    job(*turned(), work(Face(path="indexed")), on=on).plan()
+                plan = job(*turned(), work(Face(path="joints")), on=on).plan()
+                self.assertAlmostEqual(plan.ray("z", (0.25, 0.25))[0][-1][1], -1, delta=1e-4)
+                text = plan.post(haas(on)).text
+                # The work turned under the tool on the axis, on a control without inverse time: C alone, by rapid.
+                turned_there = [
+                    e["block"] for e in plan.events if e["kind"] == "block" and e["block"]["kind"] == "link"
+                ]
+                self.assertEqual(len(turned_there), int(name == "bent" or name == "across" and x == -1))
+                for block in turned_there:
+                    self.assertEqual((block["curve"]["start"], block["feed_mm_min"]), (block["curve"]["end"], None))
+                    self.assertRegex(text, r"(?m)^G0 C-?\d+\.\d*$")
+
     def test_a_cut_through_the_centre_runs_with_c_held(self):
-        # What the polar mode's refusal says to do: straight through, on a lathe without a Y axis.
+        # Straight through along X, on a lathe without a Y axis.
         line = [[(-9, 0), (9, 0)]]
         for on, machine in ((axes(**HAAS_AXES), haas), (axes(), linuxcnc)):
             plan = job(*turned(), trace("line", "face", line, 0, -1, 3, Face(path="indexed")), on=on).plan()
