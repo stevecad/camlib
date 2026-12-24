@@ -165,11 +165,10 @@ class HaasMillTurnPost(MillTurnPost):
         if block["feed_mm_min"] is None:
             words = self.axis_words(curve["end"])
             return ["G0 " + " ".join(words)] if words else []
-        feed = self.feed_word(block["feed_mm_min"])
         if curve["kind"] != "line":
-            return self.arc(curve, feed, self.machine.tolerance_mm)
+            return self.arc(curve, self.feed_word(block["feed_mm_min"]), self.machine.tolerance_mm)
         words = self.axis_words(curve["end"])
-        return [" ".join(["G1", *words, *feed])] if words else []
+        return [" ".join(["G1", *words, *self.feed_word(block["feed_mm_min"])])] if words else []
 
     def cylindrical_block(self, block):
         radius, zero = self.cylinder
