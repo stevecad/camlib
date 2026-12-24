@@ -1398,14 +1398,24 @@ impl PreparedRegion {
                 .integer_result(exact, "clipper2_rust_1.2.0_linear_batch", error, 0., grid)
                 .map(|r| (r.report, filled, None))
         };
-        // Parts that stand corner to corner touch in a point, which is no
-        // region's boundary (#729). The union is protection: it is then closed
-        // by two tolerances, which joins them there, and says so.
-        let close_mm = match &exact {
-            Err(_) if close_mm == 0. => 2. * options.tolerance_mm,
-            _ if close_mm == 0. => return exact,
-            _ => close_mm,
-        };
+        if close_mm == 0. {
+            return match exact {
+                Ok(exact) => Ok(exact),
+                Err(refusal) => {
+                    // Parts that stand corner to corner touch in a point,
+                    // which is no region's boundary (#729): joined there.
+                    let half = 2. * options.tolerance_mm;
+                    let Some(closing) = join_corner_contacts(&mut closed, grid, half) else {
+                        return Err(refusal);
+                    };
+                    let filled = fill_small_holes(&mut closed, grid, fill_holes_below_mm2);
+                    first
+                        .integer_result(closed, "clipper2_rust_1.2.0_linear_batch", error, 0., grid)
+                        .map(|r| (r.report, filled, Some(closing)))
+                        .map_err(|_| refusal)
+                }
+            };
+        }
         // Edges within 32 times the kernel's shortest (a quarter of the
         // tolerance, `boundary_to_polyline`) are absorbed.
         let closing = close_protectively(&mut closed, grid, close_mm, 8. * options.tolerance_mm);
@@ -1580,6 +1590,86 @@ fn close_protectively(paths: &mut Paths64, grid: f64, close_mm: f64, short_mm: f
         distance_mm: close_mm,
         added_area_mm2: (twice_area(paths) - before) as f64 * 0.5 * grid * grid,
     }
+}
+
+/// The least angle between two boundary edges at a corner contact
+/// (`join_corner_contacts`).
+const CONTACT_ANGLE: f64 = std::f64::consts::FRAC_PI_6;
+
+/// Where the boundary of a protective union passes one vertex more than once
+/// (two parts corner to corner), a square of half width `half_mm` is added
+/// there, which makes them one part. Nothing else changes. `None`, and
+/// `paths` as they were, when there is no such vertex, or when at one of them
+/// two edges leave closer together than `CONTACT_ANGLE`: that is not two
+/// corners meeting but two boundaries running along each other, the seams of
+/// a mesh whose faces do not share their edge vertices. Whether those are
+/// real is for the mesh's declared error to say (issue #241).
+fn join_corner_contacts(paths: &mut Paths64, grid: f64, half_mm: f64) -> Option<SeamClosing> {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    let mut edges: std::collections::BTreeMap<(i64, i64), Vec<f64>> = Default::default();
+    for path in paths.iter() {
+        let n = path.len();
+        for (i, p) in path.iter().enumerate() {
+            let at = edges.entry((p.x, p.y)).or_default();
+            for q in [path[(i + n - 1) % n], path[(i + 1) % n]] {
+                at.push(((q.y - p.y) as f64).atan2((q.x - p.x) as f64));
+            }
+        }
+    }
+    edges.retain(|_, angles| angles.len() > 2);
+    if edges.is_empty() {
+        return None;
+    }
+    let before = twice_area(paths);
+    let half = half_mm / grid;
+    let mut squares = Paths64::new();
+    for (&(x, y), angles) in &mut edges {
+        angles.sort_by(f64::total_cmp);
+        let n = angles.len();
+        let apart = |i: usize| (angles[(i + 1) % n] - angles[i]).rem_euclid(TAU);
+        if (0..n).any(|i| apart(i) < CONTACT_ANGLE) {
+            return None;
+        }
+        // Turned so that its corners are as far as can be from the edges it
+        // crosses: no short edge is left between the two.
+        let clear = |turn: f64| {
+            angles
+                .iter()
+                .map(|a| (a - turn).rem_euclid(FRAC_PI_2))
+                .map(|off| off.min(FRAC_PI_2 - off))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let turn = (0..32)
+            .map(|k| f64::from(k) / 32. * FRAC_PI_2)
+            .max_by(|&a, &b| clear(a).total_cmp(&clear(b)))
+            .unwrap_or(0.);
+        let reach = half * std::f64::consts::SQRT_2;
+        squares.push(
+            (0..4)
+                .map(|k| (turn + f64::from(k) * FRAC_PI_2).sin_cos())
+                .map(|(sin, cos)| {
+                    Point64::new(
+                        x + (reach * cos).round() as i64,
+                        y + (reach * sin).round() as i64,
+                    )
+                })
+                .collect(),
+        );
+    }
+    let mut clipper = Clipper64::new();
+    clipper.add_subject(paths);
+    clipper.add_subject(&squares);
+    let mut joined = Paths64::new();
+    if !clipper.execute(ClipType::Union, FillRule::NonZero, &mut joined, None) {
+        return None;
+    }
+    // Where the squares cross long edges, those turn by half a grid unit.
+    let added_area_mm2 = (twice_area(&joined) - before).max(0) as f64 * 0.5 * grid * grid;
+    *paths = joined;
+    Some(SeamClosing {
+        distance_mm: half_mm,
+        added_area_mm2,
+    })
 }
 
 /// Simplify the boundary of the region of `paths` at the scale `limit`
@@ -1893,5 +1983,108 @@ mod chain_sweep_tests {
             }
         }
         assert!(kept > 5000 && removed > 5000, "{kept} {removed}");
+    }
+}
+
+#[cfg(test)]
+mod corner_contact_tests {
+    use super::*;
+
+    /// The union of polygons, no closing declared.
+    fn union(
+        parts: &[&[Point]],
+    ) -> Result<(Construction, FilledHoles, Option<SeamClosing>), String> {
+        let regions: Vec<_> = parts
+            .iter()
+            .map(|p| {
+                PlanarRegion {
+                    version: 1,
+                    units: "mm".into(),
+                    name: "part".into(),
+                    boundary_error_mm: 0.,
+                    components: vec![Component {
+                        outer: Boundary {
+                            vertices: p.iter().map(|v| [v[0], v[1], 0.]).collect(),
+                        },
+                        holes: vec![],
+                    }],
+                    source: serde_json::Value::Null,
+                }
+                .prepare(ConstructionOptions { tolerance_mm: 1e-5 })
+                .unwrap()
+            })
+            .collect();
+        PreparedRegion::union_linear_filling(&regions, 0., 0.)
+    }
+
+    #[test]
+    fn parts_corner_to_corner_are_joined_there_and_nowhere_else() {
+        // Three by three blocks without the middle one and a corner one: the
+        // hole touches the notch in a point. At every turn, square and skew:
+        // one part with one hole, its area the same but for the square of 4
+        // tolerances and the edges' rounding.
+        for k in 0..45 {
+            let (sin, cos) = (f64::from(k) * 2f64.to_radians()).sin_cos();
+            for lean in [0., 0.3] {
+                let turned = |p: Point| {
+                    let p = [p[0] + lean * p[1], p[1]];
+                    [p[0] * cos - p[1] * sin, p[0] * sin + p[1] * cos]
+                };
+                let blocks: Vec<[Point; 4]> =
+                    [(0, 0), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2)]
+                        .iter()
+                        .map(|&(i, j)| {
+                            let (x, y) = (10. * f64::from(i), 10. * f64::from(j));
+                            [[x, y], [x + 10., y], [x + 10., y + 10.], [x, y + 10.]].map(turned)
+                        })
+                        .collect();
+                let parts: Vec<&[Point]> = blocks.iter().map(|b| b.as_slice()).collect();
+                let (union, _, closing) = union(&parts).unwrap();
+                assert_eq!(union.region.components.len(), 1, "{k} {lean}");
+                assert_eq!(union.region.components[0].holes.len(), 1, "{k} {lean}");
+                let added = closing.unwrap().added_area_mm2;
+                assert!((0. ..1e-6).contains(&added), "{k} {lean}: {added}");
+                let region = union
+                    .region
+                    .prepare(ConstructionOptions::default())
+                    .unwrap();
+                assert!(
+                    (region.summary().area_mm2 - 700.).abs() < 1e-4,
+                    "{k} {lean}"
+                );
+            }
+        }
+        // Parts that share an edge, and parts apart, are left as they are.
+        let square = |x: f64| [[x, 0.], [x + 5., 0.], [x + 5., 5.], [x, 5.]];
+        for (x, parts) in [(5., 1), (6., 2)] {
+            let (union, _, closing) = union(&[&square(0.), &square(x)]).unwrap();
+            assert_eq!(union.region.components.len(), parts);
+            assert_eq!(closing, None);
+        }
+    }
+
+    #[test]
+    fn boundaries_that_run_along_each_other_are_not_corners() {
+        // A hole that touches the outline in a vertex, one of its sides
+        // `angle` degrees off the outline's. Two degrees is a seam, which only
+        // a declared error closes; 35 is a corner.
+        for (angle, corner) in [(2f64, false), (35., true)] {
+            let at = |x: f64, y: f64| Point64::new((x * 1e5) as i64, (y * 1e5) as i64);
+            let y = 4. * angle.to_radians().tan();
+            let mut paths: Paths64 = vec![
+                vec![
+                    at(0., 0.),
+                    at(5., 0.),
+                    at(10., 0.),
+                    at(10., 10.),
+                    at(0., 10.),
+                ],
+                vec![at(5., 0.), at(5., 4.), at(9., y)],
+            ];
+            let before = paths.clone();
+            let closing = join_corner_contacts(&mut paths, 1e-5, 2e-3);
+            assert_eq!(closing.is_some(), corner, "{angle}");
+            assert_eq!(paths == before, !corner, "{angle}");
+        }
     }
 }
