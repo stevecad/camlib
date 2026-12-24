@@ -1612,6 +1612,15 @@ mod clearance_key_tests {
         };
         let raster = Operation::Pocket(adaptive.pocket.clone());
         assert_eq!(clearance_dependency(&a, &raster), None);
+        // A slot measures its advances by the sweeps (#732: at every depth).
+        let slot: StreamManifest =
+            serde_json::from_str(include_str!("../fixtures/operations/trochoidal-slot.json"))
+                .unwrap();
+        assert!(matches!(slot.operations[0], Operation::TrochoidalSlot(_)));
+        assert_ne!(
+            clearance_dependency(&a, &slot.operations[0]),
+            clearance_dependency(&b, &slot.operations[0])
+        );
         let rough: StreamManifest = serde_json::from_str(include_str!(
             "../fixtures/operations/roughing-open-block.json"
         ))
