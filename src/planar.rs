@@ -142,6 +142,58 @@ pub struct PreparedRegion {
 }
 
 impl PlanarRegion {
+    /// `prepare`, where the region may touch itself corner to corner (a face
+    /// between two parts that stand so): it is parted there by a square of
+    /// `corner_contacts`, its arcs taken as chords within `chord_mm`.
+    pub(crate) fn prepare_parted(
+        &self,
+        options: ConstructionOptions,
+        chord_mm: f64,
+    ) -> Result<PreparedRegion, String> {
+        let refusal = match self.prepare(options) {
+            Ok(region) => return Ok(region),
+            Err(refusal) => refusal,
+        };
+        let tolerance = options.tolerance_mm;
+        let grid = (tolerance / 128.).max(1e-8);
+        let parted = || -> Result<PreparedRegion, String> {
+            let mut paths = Paths64::new();
+            let mut frame: Option<PreparedRegion> = None;
+            for c in &self.components {
+                for (k, b) in std::iter::once(&c.outer).chain(&c.holes).enumerate() {
+                    let alone = PlanarRegion {
+                        components: vec![Component {
+                            outer: b.clone(),
+                            holes: vec![],
+                        }],
+                        ..self.clone()
+                    }
+                    .prepare(options)?;
+                    let frame = frame.get_or_insert(alone.definition.clone().prepare(options)?);
+                    for mut path in integer_paths(&alone, frame.origin, grid, chord_mm)? {
+                        if (twice_area(&vec![path.clone()]) > 0) != (k == 0) {
+                            path.reverse();
+                        }
+                        paths.push(path);
+                    }
+                }
+            }
+            let frame = frame.ok_or("region has no loops")?;
+            let (squares, widest) =
+                corner_contacts(&paths, grid, tolerance).ok_or("no corner contacts")?;
+            let mut clipper = Clipper64::new();
+            clipper.add_subject(&paths);
+            clipper.add_clip(&squares);
+            let mut closed = Paths64::new();
+            if !clipper.execute(ClipType::Difference, FillRule::NonZero, &mut closed, None) {
+                return Err("integer boolean backend failed".into());
+            }
+            let error = self.boundary_error_mm + tolerance + chord_mm + 2. * widest;
+            let built = frame.integer_result(closed, "parted", error, chord_mm, grid)?;
+            Ok(built.into_parts().1)
+        };
+        parted().map_err(|_| refusal)
+    }
     /// Internal generated geometry only: preserve the cleanup displacement as
     /// source uncertainty before validating. Caller input still uses `prepare`.
     pub(crate) fn prepare_generated(
@@ -1195,6 +1247,57 @@ impl PreparedRegion {
         .1;
         Ok((!region.definition.components.is_empty()).then_some(region))
     }
+    /// The region with its arcs as chords within `chord_mm` of them, which
+    /// its stated error takes in.
+    pub(crate) fn chorded(&self, chord_mm: f64) -> Result<Self, String> {
+        let tolerance = self.options.tolerance_mm;
+        let grid = (tolerance / 128.).max(1e-8);
+        let paths = integer_paths(self, self.origin, grid, chord_mm)?;
+        let error = self.definition.boundary_error_mm + tolerance + chord_mm;
+        self.integer_result(paths, "chorded", error, chord_mm, grid)
+            .map(|built| built.into_parts().1)
+    }
+    /// All that is inside one of this region's loops, holes and arcs included.
+    pub(crate) fn inside_loop(&self, along: &Boundary) -> Result<Self, String> {
+        let mut outer = boundary_to_polyline(along, self.origin, self.epsilon)?;
+        if outer.area() < 0. {
+            outer.invert_direction_mut();
+        }
+        PlanarRegion {
+            components: group_loops(vec![outer], vec![], self.origin)?,
+            ..self.definition.clone()
+        }
+        .prepare(self.options)
+    }
+    /// Whether this region holds the whole of the closed curve `along`, whose
+    /// arcs are taken as chords within `chord_mm`.
+    pub(crate) fn holds_curve(&self, along: &Boundary, chord_mm: f64) -> Result<bool, String> {
+        let grid = (self.options.tolerance_mm / 128.).max(1e-8);
+        let curve = flatten(
+            &boundary_to_polyline(along, self.origin, self.epsilon)?,
+            chord_mm,
+        )?;
+        let mut path: Vec<Point64> = curve
+            .into_iter()
+            .map(|p| Point64::new((p[0] / grid).round() as i64, (p[1] / grid).round() as i64))
+            .collect();
+        if path.first() != path.last() {
+            path.push(path[0]);
+        }
+        let mut clipper = Clipper64::new();
+        clipper.add_open_subject(&vec![path]);
+        clipper.add_clip(&integer_paths(self, self.origin, grid, chord_mm)?);
+        let (mut closed, mut outside) = (Vec::new(), Vec::new());
+        if !clipper.execute(
+            ClipType::Difference,
+            FillRule::NonZero,
+            &mut closed,
+            Some(&mut outside),
+        ) {
+            return Err("integer curve clipping failed".into());
+        }
+        Ok(outside.is_empty())
+    }
     /// The region with parts that touch corner to corner joined there
     /// (`join_corner_contacts`), a little larger and never smaller; `None`
     /// where there are none, or it cannot be built.
@@ -1633,6 +1736,26 @@ const CONTACT_OPENING_MM: f64 = 0.01;
 /// faces do not share their edge vertices. Whether those are real is for the
 /// mesh's declared error to say (issue #241).
 fn join_corner_contacts(paths: &mut Paths64, grid: f64, tolerance: f64) -> Option<SeamClosing> {
+    let (squares, widest) = corner_contacts(paths, grid, tolerance)?;
+    let before = twice_area(paths);
+    let mut clipper = Clipper64::new();
+    clipper.add_subject(paths);
+    clipper.add_subject(&squares);
+    let mut joined = Paths64::new();
+    if !clipper.execute(ClipType::Union, FillRule::NonZero, &mut joined, None) {
+        return None;
+    }
+    // Where the squares cross long edges, those turn by half a grid unit.
+    let added_area_mm2 = (twice_area(&joined) - before).max(0) as f64 * 0.5 * grid * grid;
+    *paths = joined;
+    Some(SeamClosing {
+        distance_mm: widest,
+        added_area_mm2,
+    })
+}
+
+/// The squares of `join_corner_contacts`, and the largest half width (mm).
+fn corner_contacts(paths: &Paths64, grid: f64, tolerance: f64) -> Option<(Paths64, f64)> {
     use std::f64::consts::{FRAC_PI_2, TAU};
     // At each vertex, the direction and length of the edges that leave it.
     let mut edges: std::collections::BTreeMap<(i64, i64), Vec<[f64; 2]>> = Default::default();
@@ -1650,7 +1773,6 @@ fn join_corner_contacts(paths: &mut Paths64, grid: f64, tolerance: f64) -> Optio
     if edges.is_empty() {
         return None;
     }
-    let before = twice_area(paths);
     let mut widest = 0f64;
     let mut squares = Paths64::new();
     for (&(x, y), edges) in &mut edges {
@@ -1697,20 +1819,7 @@ fn join_corner_contacts(paths: &mut Paths64, grid: f64, tolerance: f64) -> Optio
                 .collect(),
         );
     }
-    let mut clipper = Clipper64::new();
-    clipper.add_subject(paths);
-    clipper.add_subject(&squares);
-    let mut joined = Paths64::new();
-    if !clipper.execute(ClipType::Union, FillRule::NonZero, &mut joined, None) {
-        return None;
-    }
-    // Where the squares cross long edges, those turn by half a grid unit.
-    let added_area_mm2 = (twice_area(&joined) - before).max(0) as f64 * 0.5 * grid * grid;
-    *paths = joined;
-    Some(SeamClosing {
-        distance_mm: widest,
-        added_area_mm2,
-    })
+    Some((squares, widest))
 }
 
 /// Simplify the boundary of the region of `paths` at the scale `limit`

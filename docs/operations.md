@@ -3110,7 +3110,11 @@ Optional `floors` selects horizontal CAD trims in work coordinates as
 holes and boundary error. `camlib.cadquery.flat_floors(shape)` exports
 upward horizontal faces using the analytic CAD floor exporter. Each
 selected height must match a horizontal level on the supplied mesh.
-The trims shape the insets and the engine proves overhang at open outlines.
+Only the trims are finished: outside them whatever stands as high as the level,
+a wall or floor that was not asked for, is kept. Past an open edge the passes
+hang out as they do without trims. A loop of a trim that runs along a wall all
+the way is followed with its own arcs. Ledges and floor no centre reaches are
+treated and reported as without trims.
 The mesh remains the clearance authority and supplies a conservative
 entry shadow. Omitting `floors` uses the mesh-derived levels.
 
@@ -3118,9 +3122,7 @@ entry shadow. Omitting `floors` uses the mesh-derived levels.
 after the floor passes at each level. They keep `radial_stock_to_leave_mm`
 and the floor's axial allowance. Every contour uses the ordinary tool,
 part, limit and live-stock checks. An explicit request with no reachable
-wall or with an unproven wall contour refuses. See Autodesk's
-[2D Offset Roughing reference](https://help.autodesk.com/view/fusion360/ENU/?contextId=MFG-REF-2D-POCKET-CMD)
-for floor selection, wall passes and radial stock to leave.
+wall or with an unproven wall contour refuses.
 
 A flat deeper below the stock's top than the flutes is finished where roughing
 left the tool room (see [Deeper than the flutes](#deeper-than-the-flutes)): keep
