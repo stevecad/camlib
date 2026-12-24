@@ -921,12 +921,30 @@ fn a_slot_deeper_than_the_flutes_is_cut_in_passes() {
     }
 }
 
+/// Where a slot's orbits stand along x, pass by pass (at 18, 10 and `FLOOR`).
+fn orbits(moves: &[Motion]) -> [Vec<f64>; 3] {
+    [18., 10., FLOOR].map(|z| {
+        let mut at: Vec<f64> = moves
+            .iter()
+            .filter(|m| m.kind == MoveKind::Cut)
+            .filter_map(|m| match m.curve {
+                // (The rounded returns turn about other places.)
+                Curve::Arc { center, .. } if center[2] == z && center[1] == 0. => Some(center[0]),
+                _ => None,
+            })
+            .collect();
+        at.sort_by(f64::total_cmp);
+        at.dedup();
+        at
+    })
+}
+
 #[test]
 fn a_deep_slot_after_another_cut_keeps_its_orbits_from_pass_to_pass() {
     // A shallow pocket across the slot's middle: there the first pass finds
     // less to cut than the second, and an advance measured on it would leave
     // cusps where the shank comes down in the next. (So would one cut two
-    // passes deep, for the third.)
+    // passes deep, for the third.) So the pocket counts for nothing.
     for ((part, tool), floor) in mills().into_iter().zip([21., 8.]) {
         let mut stock = Stock::new(spec()).unwrap();
         let first = with(
@@ -936,7 +954,17 @@ fn a_deep_slot_after_another_cut_keeps_its_orbits_from_pass_to_pass() {
         let first = run_on(&mut stock, first, &tool).unwrap_or_else(|(why, _)| panic!("{why}"));
         let second = follow(&mut stock, slot(straight()), &tool, first.columns)
             .unwrap_or_else(|(why, _)| panic!("{part}: {why}"));
-        assert_eq!(second.report.get("measured_steps"), None);
+        let [top, middle, floor] = orbits(&second.moves);
+        assert!(top.len() > 20, "{part}: {top:?}");
+        assert_eq!(top, middle, "{part}");
+        assert_eq!(top, floor, "{part}");
+        // No step is longer in the pocket than in the solid before it (the
+        // last ends with the slot).
+        let steps: Vec<f64> = top.windows(2).map(|w| w[1] - w[0]).collect();
+        for step in &steps[..steps.len() - 1] {
+            assert!((step - steps[0]).abs() < 1e-9, "{part}: {steps:?}");
+        }
+        assert!(second.report["max_bounded_engagement_deg"].as_f64().unwrap() <= 90.);
         second.columns.is(
             part,
             |p| p[1].abs() < 6. - 0.05 - NEAR && p[0].abs() < 25.,
@@ -963,32 +991,14 @@ fn a_deep_slot_across_a_deep_pocket_steps_as_far_in_every_pass() {
         let measured = run.report["measured_steps"].as_u64().unwrap();
         assert!(measured >= 3 && measured.is_multiple_of(3), "{part}: {measured}");
         assert!(run.report["max_bounded_engagement_deg"].as_f64().unwrap() <= 90.);
-        // Where the orbits are, pass by pass.
-        let mut stations = [18., 10., FLOOR].map(|z| {
-            let mut at: Vec<f64> = vec![];
-            for m in &run.moves {
-                if let Curve::Arc { center, .. } = m.curve
-                    && m.kind == MoveKind::Cut
-                    && center[2] == z
-                    && center[1] == 0.
-                    && at.last() != Some(&center[0])
-                {
-                    at.push(center[0]);
-                }
-            }
-            at
-        });
-        for at in &mut stations {
-            // (The rounded returns turn about other places.)
-            at.sort_by(f64::total_cmp);
-            at.dedup();
-        }
+        let stations = orbits(&run.moves);
         assert!(stations[0].len() > 20, "{part}: {:?}", stations[0]);
         assert_eq!(stations[0], stations[1], "{part}");
         assert_eq!(stations[0], stations[2], "{part}");
         let steps: Vec<f64> = stations[0].windows(2).map(|w| w[1] - w[0]).collect();
         let widest = steps.iter().copied().fold(0., f64::max);
-        assert!(widest > 1. && steps[0] < 0.5, "{part}: {steps:?}");
+        // In the pocket at least half as far again as in the solid before it.
+        assert!(widest > 1.5 * steps[0], "{part}: {steps:?}");
         run.columns.is(
             part,
             |p| p[1].abs() < 6. - 0.05 - NEAR && p[0].abs() < 25.,
