@@ -155,7 +155,7 @@ def blocks(x, y, heights):
 class FlatBlocksTest(unittest.TestCase):
     """Flat over blocks of several heights (#729, #730)."""
 
-    def run_flat(self, x, y, heights, *, diameter, stepover):
+    def run_flat(self, x, y, heights, *, diameter, stepover, surface=None, moves=None):
         tool = ToolAssembly(
             "mill",
             camlib.EndMill("em", diameter=diameter, flute_length=30, overall_length=90),
@@ -166,7 +166,7 @@ class FlatBlocksTest(unittest.TestCase):
         op = camlib.Flat(
             "flats",
             tool,
-            blocks(x, y, heights),
+            surface or blocks(x, y, heights),
             0,
             stepover,
             20,
@@ -189,6 +189,8 @@ class FlatBlocksTest(unittest.TestCase):
             for event in run.run_operations():
                 if isinstance(event, OperationUpdate) and event.stage == "end":
                     report = event.report
+                elif moves is not None and isinstance(event, Update):
+                    moves.append(event.motion)
         return report
 
     def test_a_pass_that_begins_where_the_last_one_left_needs_no_travel(self):
@@ -222,3 +224,77 @@ class FlatBlocksTest(unittest.TestCase):
         (place,) = [p for p in channel["unreached"] if p["z_mm"] == 4]
         self.assertAlmostEqual(place["min_mm"][0], -3, places=1)
         self.assertAlmostEqual(place["max_mm"][0], 3, places=1)
+
+    def test_sharp_parts_tip_to_tip_are_planned_round_and_not_cut(self):
+        # Two wedges 8 mm high that meet in a point over a floor at 4 mm, in
+        # the open and joined by a wall round them: from thin parts to a thin
+        # way between two parts that no cutter enters.
+        def wedges(angle, wall):
+            cuts = sorted({0, angle, math.pi, math.pi + angle, *(math.pi * (k / 2 + 0.25) for k in range(4))})
+            reach = 20 if wall else 30
+
+            def out(a, reach):
+                c, s = math.cos(a), math.sin(a)
+                m = reach / max(abs(c), abs(s))
+                return m * c, m * s
+
+            facets = []
+            for a, b in zip(cuts, [*cuts[1:], cuts[0] + math.tau], strict=True):
+                z = 8 if (a + b) / 2 % math.pi < angle else 4
+                facets.append(((0, 0, z), (*out(a, reach), z), (*out(b, reach), z)))
+                if wall:
+                    p, q, u, v = ((*out(c, m), 8) for m in (20, 30) for c in (a, b))
+                    facets += [(p, u, v), (p, v, q)]
+            return camlib.SurfaceMesh(facets)
+
+        for degrees in (60, 29, 2, 0.5, 178):
+            angle = math.radians(degrees)
+            sides = (0, angle, math.pi, math.pi + angle)
+            for wall in (False, True):
+                with self.subTest(degrees=degrees, wall=wall):
+                    moves = []
+                    report = self.run_flat(
+                        (-30, 30), (-30, 30), ((8,),), diameter=6, stepover=2, surface=wedges(angle, wall), moves=moves
+                    )
+                    self.assertEqual(report["runs_completed"], report["runs"])
+                    if degrees == 178:
+                        # The way between them is at most 1 mm wide.
+                        self.assertIn(4, [place["z_mm"] for place in report["unreached"]])
+                        continue
+                    ends = [m["curve"]["end"] for m in moves if m["kind"] != "rapid"]
+                    ends = [p for p in ends if abs(p[2] - 4) < 1e-6]
+                    self.assertGreater(len(ends), 20)
+                    # From the wedges' sides, 20 mm long at least.
+                    nearest = min(
+                        math.dist(p[:2], (t * math.cos(a), t * math.sin(a)))
+                        for a in sides
+                        for p in ends
+                        for t in [min(20, max(0, p[0] * math.cos(a) + p[1] * math.sin(a)))]
+                    )
+                    self.assertAlmostEqual(nearest, 3, delta=2e-3)
+
+    def test_floor_no_centre_reaches_is_named_however_small_and_corners_are_not(self):
+        def places(x, y, heights):
+            report = self.run_flat(x, y, heights, diameter=6, stepover=2)
+            return [p for p in report.get("unreached", ()) if p["z_mm"] == 4]
+
+        def pocket(x, y):
+            return (-30, -x, x, 30), (-30, -y, y, 30), ((8, 8, 8), (8, 4, 8), (8, 8, 8))
+
+        def notch(width, deep):
+            return (-30, -width / 2, width / 2, 30), (-30, 0, deep, 30), ((4, 8, 8), (4, 4, 8), (4, 8, 8))
+
+        # A closed pocket, a channel and a notch in a wall, all narrower than
+        # the 6 mm cutter, the smallest under a square corner's rounding.
+        for shape, area in (
+            (pocket(0.5, 0.5), 1),
+            (pocket(2.5, 2.5), 25),
+            (pocket(20, 0.5), 40),
+            (notch(1, 1.5), 1.5),
+            (notch(0.5, 3), 1.5),
+        ):
+            with self.subTest(shape=shape[:2]):
+                (place,) = places(*shape)
+                self.assertAlmostEqual(place["area_mm2"], area, delta=0.02 * area + 0.03)
+        # Its corners keep their rounding; the cutter fits.
+        self.assertEqual(places(*pocket(10, 10)), [])
