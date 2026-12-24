@@ -430,7 +430,9 @@ class RampEntryTest(unittest.TestCase):
                     self.assertTrue(any(w[0] in 'XY' for w in words), line)
                     heights.append(z[0])
             self.assertEqual(heights, sorted(heights, reverse=True))
-            self.assertLess(heights[0], 10)
+            # The lead-in runs level at the stock's top.
+            self.assertEqual(heights[0], 10)
+            self.assertLess(heights[1], 10)
             self.assertEqual(heights[-1], level)
             if level < 8:
                 self.assertIn(level + 2, heights)
