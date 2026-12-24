@@ -192,7 +192,13 @@ mod tests {
         }
     }
     fn moved_curve(curve: &Curve, from: &WorkFrame, to: &WorkFrame) -> Curve {
-        let at = |p: Vec3| seen(to, from.to_design(p));
+        // (A level curve stays one to the last bit, as a planner writes it.)
+        let level = curve.start()[2] == curve.end()[2];
+        let z = seen(to, from.to_design(curve.start()))[2];
+        let at = |p: Vec3| {
+            let q = seen(to, from.to_design(p));
+            if level { [q[0], q[1], z] } else { q }
+        };
         match *curve {
             Curve::Line { start, end } => Curve::Line {
                 start: at(start),
