@@ -38,6 +38,7 @@ mod sweep;
 mod view;
 pub use blank::{BarAxis, DexelBlank};
 pub use material::{SolidAssessment, SolidExcess, SolidReport};
+pub(crate) use round::Extent;
 pub use sweep::{Axis, DexelSweepStats};
 
 /// Ray indices are u32 in every delta and checkpoint frame.

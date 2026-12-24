@@ -8,7 +8,7 @@ use super::{
     off_diameter, quarter_exact, straight, turned_curve,
 };
 use crate::{
-    dexel::{DexelStock, RayChange},
+    dexel::{DexelStock, Extent, RayChange},
     indexed::Bored,
     kinematics::{Joints, PoseMove, PreparedKinematics},
     machine::{Lathe, LathePath, LatheStock, LatheTool, WorkSpindle},
@@ -292,13 +292,18 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                 direction: [0., 0., 1.],
                 zero: [1., 0., 0.],
             };
-            let widest = self
-                .turned
-                .outer_top()
-                .iter()
-                .map(|p| p[2])
-                .fold(0., f64::max);
-            stock.turns_about(spindle.prepare()?, self.job.tolerance_mm, Some(widest));
+            let mut body = Extent {
+                outer_mm: 0.,
+                along_mm: [f64::INFINITY, f64::NEG_INFINITY],
+            };
+            for [z0, z1, r] in self.turned.outer_top() {
+                if r > 0. {
+                    body.outer_mm = body.outer_mm.max(r);
+                    let [low, high] = body.along_mm;
+                    body.along_mm = [low.min(z0), high.max(z1)];
+                }
+            }
+            stock.turns_about(spindle.prepare()?, self.job.tolerance_mm, Some(body));
             self.milled = Some(stock);
         }
         Ok(())

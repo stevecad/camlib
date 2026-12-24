@@ -92,6 +92,15 @@ fn norm(a: Vec3) -> f64 {
     dot(a, a).sqrt()
 }
 
+/// Where the material of a turned body is at most.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Extent {
+    /// Its greatest distance from the line the part turns about,
+    pub outer_mm: f64,
+    /// and its two ends along it.
+    pub along_mm: [f64; 2],
+}
+
 /// A move as its stations tell it.
 #[derive(Clone, Debug)]
 pub(super) struct Way {
@@ -139,8 +148,10 @@ pub(super) struct Round {
     apart_mm: f64,
     /// The stock's farthest place from the line.
     reach: f64,
-    /// No material is farther from it than this.
+    /// No material is farther from it than this,
     outer: f64,
+    /// nor, along it, outside of these.
+    along: Option<[f64; 2]>,
     roots: Vec<Arc<Node>>,
     count: usize,
     /// The longest any pass turned (as an arc length).
@@ -148,7 +159,7 @@ pub(super) struct Round {
 }
 
 impl Round {
-    fn new(axis: RoundAxis, apart_mm: f64, outer: Option<f64>, stock: &DexelStock) -> Self {
+    fn new(axis: RoundAxis, apart_mm: f64, known: Option<Extent>, stock: &DexelStock) -> Self {
         let ends = [stock.spec().min_mm, stock.spec().max_mm];
         let reach = (0..8usize)
             .map(|c| axis.locate(std::array::from_fn(|k| ends[(c >> k) & 1][k]))[2])
@@ -168,7 +179,11 @@ impl Round {
             _ => None,
         };
         Self {
-            outer: outer.or(bar).map_or(reach, |r| r.min(reach)),
+            outer: known
+                .map(|k| k.outer_mm)
+                .or(bar)
+                .map_or(reach, |r| r.min(reach)),
+            along: known.map(|k| k.along_mm),
             axis,
             apart_mm,
             reach,
@@ -388,12 +403,6 @@ fn over(pass: &RoundPass, ends: [Vec3; 2], bottom: [f64; 2], last: f64) -> Optio
     let length = pass.way.length();
     let unit = sub(b, a).map(|v| v / length);
     let at = ends.map(|p| dot(sub(p, a), unit));
-    for (p, k) in ends.iter().zip(at) {
-        let foot: Vec3 = std::array::from_fn(|i| a[i] + k * unit[i]);
-        if norm(sub(*p, foot)) > last {
-            return None;
-        }
-    }
     let run = at[1] - at[0];
     let t = if run.abs() <= last {
         // A move straight along the tool, over one place.
@@ -412,6 +421,18 @@ fn over(pass: &RoundPass, ends: [Vec3; 2], bottom: [f64; 2], last: f64) -> Optio
         }
         t
     };
+    // One way as far as they share it, to the last digits: a short pass drawn
+    // out to a long way's ends would tell of its rounding, not of its place.
+    let apart = t.iter().any(|t| {
+        let k = at[0] + t * run;
+        let off: Vec3 = std::array::from_fn(|i| {
+            ends[0][i] + t * (ends[1][i] - ends[0][i]) - (a[i] + k * unit[i])
+        });
+        norm(off) > last
+    });
+    if apart {
+        return None;
+    }
     let clear = t.map(|t| {
         let k = ((at[0] + t * run) / length).clamp(0., 1.);
         let emptied = pass.from[0] + k * (pass.from[1] - pass.from[0]);
@@ -436,14 +457,66 @@ fn positive(t: [f64; 2], v: [f64; 2]) -> Option<[f64; 2]> {
 impl DexelStock {
     /// The moves to come turn about `axis` (stock coordinates), within
     /// `apart_mm` of straight joint moves where they are told by their tips.
-    /// What was emptied about the same line before stays known. `outer_mm`:
-    /// the material's greatest distance from it, where the caller knows it
-    /// better than the stock's own blank tells.
-    pub(crate) fn turns_about(&mut self, axis: RoundAxis, apart_mm: f64, outer_mm: Option<f64>) {
+    /// What was emptied about the same line before stays known. `known`:
+    /// where the material is at most, where the caller knows it better than
+    /// the stock's own blank tells.
+    pub(crate) fn turns_about(&mut self, axis: RoundAxis, apart_mm: f64, known: Option<Extent>) {
         match &mut self.round {
             Some(round) if round.axis == axis => round.apart_mm = apart_mm,
-            _ => self.round = Some(Round::new(axis, apart_mm, outer_mm, self)),
+            _ => self.round = Some(Round::new(axis, apart_mm, known, self)),
         }
+    }
+    /// Whether everything of the tool from `height` over its tip up stays
+    /// beyond the stock's own limits along `pose`: the blank's box, a bar's
+    /// skin, a turned body's face. Exactly there, too: the shank of a cutter
+    /// taken in from the stock's top to the end of its flutes stands on it.
+    pub(super) fn beyond_stock(
+        &self,
+        pose: &PoseMove,
+        height: f64,
+        tolerance_mm: f64,
+    ) -> Result<bool, String> {
+        let (up, lowest) = if let Some((curve, frame)) = pose.upright() {
+            let bounds = curve.curve().prepare(tolerance_mm)?.bounds();
+            (frame.z, bounds.min[2] + dot(frame.origin_mm, frame.z))
+        } else {
+            let (from, to) = (pose.pose(0.)?, pose.pose(1.)?);
+            // A tool that keeps its direction, turning about it or not.
+            // (Along a curve the ends would not tell the lowest.)
+            let one = pose.turns_round(from.tip, from.axis).is_some();
+            let round = self.round.as_ref().is_some_and(|r| {
+                pose.turns_round(r.axis.point(), r.axis.direction())
+                    .is_some_and(|t| t.joints)
+                    && norm(sub(
+                        from.axis,
+                        r.axis
+                            .direction()
+                            .map(|v| dot(from.axis, r.axis.direction()) * v),
+                    )) <= SQUARE
+            });
+            if !(one || round) {
+                return Ok(false);
+            }
+            let up = from.axis;
+            (up, dot(from.tip, up).min(dot(to.tip, up)))
+        };
+        let ends = [self.spec().min_mm, self.spec().max_mm];
+        let mut top = (0..3)
+            .map(|k| (ends[0][k] * up[k]).max(ends[1][k] * up[k]))
+            .sum::<f64>();
+        if let Some(round) = &self.round {
+            let along = round.axis.direction();
+            let (lean, at) = (dot(up, along), dot(round.axis.point(), up));
+            if lean.abs() <= SQUARE {
+                top = top.min(at + round.outer);
+            } else if let Some([low, high]) = round.along
+                && norm(sub(up, along.map(|v| lean * v))) <= SQUARE
+            {
+                top = top.min(at + (low * lean).max(high * lean));
+            }
+        }
+        let scale = lowest.abs().max(top.abs()).max(height);
+        Ok(lowest + height >= top - last_digits(scale))
     }
     /// Whether what turned with the part before holds a section of the tool
     /// clear along `pose` (`Round::holds`).
@@ -697,6 +770,60 @@ mod tests {
                 assert!(dot(off, axis.direction()).abs() < 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn nothing_stands_beyond_the_stock_whichever_way_the_tool_does() {
+        let spec: DexelStockSpec = serde_json::from_value(serde_json::json!({
+            "version": 1, "units": "mm", "model": "tri_dexel", "min_mm": [-20., -20., 0.],
+            "max_mm": [20., 20., 30.], "cell_size_mm": 2., "max_rays": 1_000_000, "max_intervals": 4_000_000,
+        }))
+        .unwrap();
+        let mut stock = DexelStock::new(spec).unwrap();
+        let frame = |t: f64| WorkFrame {
+            origin_mm: [1., -2., 3.],
+            x: [1., 0., 0.],
+            y: [0., t.cos(), t.sin()],
+            z: [0., -t.sin(), t.cos()],
+        };
+        for t in [0f64, 0.3, 1.2] {
+            // The box's highest corner along the tool, in the frame.
+            let top = 22. * t.sin() + 27. * t.cos() - 4. * t.sin();
+            let arc = Curve::Arc {
+                start: [-5., 0., top - 8.],
+                end: [5., 0., top - 8.],
+                center: [0., 0., top - 8.],
+                plane: crate::motion::Plane::Xy,
+                sweep_rad: std::f64::consts::PI,
+            };
+            let line = Curve::Line {
+                start: [-5., 0., top],
+                end: [5., 0., top - 8.],
+            };
+            for curve in [arc, line] {
+                let m = motion(curve, AxisLaw::Fixed);
+                let pose = PoseMove::of(&m, &frame(t), 1e-5, None).unwrap();
+                assert!(stock.beyond_stock(&pose, 8., 1e-5).unwrap(), "{t}");
+                assert!(!stock.beyond_stock(&pose, 7.999, 1e-5).unwrap());
+            }
+        }
+        // A turned body in the box: its face and its skin are nearer.
+        let spindle = RotaryAxis {
+            point_mm: [0.; 3],
+            direction: [0., 0., 1.],
+            zero: [1., 0., 0.],
+        };
+        let body = Extent {
+            outer_mm: 18.,
+            along_mm: [0., 28.],
+        };
+        stock.turns_about(spindle.prepare().unwrap(), APART, Some(body));
+        let face = joints([0., 0., 1.], ([5., 0., 20.], 0.), ([9., 0., 20.], 0.4));
+        assert!(stock.beyond_stock(&face, 8., 1e-5).unwrap());
+        assert!(!stock.beyond_stock(&face, 7.999, 1e-5).unwrap());
+        let skin = joints([1., 0., 0.], ([10., 3., 5.], 0.4), ([10., 3., 9.], 0.4));
+        assert!(stock.beyond_stock(&skin, 8., 1e-5).unwrap());
+        assert!(!stock.beyond_stock(&skin, 7.999, 1e-5).unwrap());
     }
 
     /// A lathe's spindle, and joint moves of a tool along or across it.

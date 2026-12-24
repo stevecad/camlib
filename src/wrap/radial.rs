@@ -196,11 +196,23 @@ pub(super) fn deviation(op: &WrapOperation, cutter: &PreparedCutter) -> Result<f
             -along[1] * e[i] + along[0] * round[i]
         }));
     }
+    // Cut in levels, a wall is what a cutter as long as it is high makes.
+    let mut whole = cutter.definition().clone();
+    let more = w.r[1] - w.r[0] - whole.cutting_length_mm;
+    let whole = if more > 0. {
+        whole.cutting_length_mm += more;
+        whole.overall_length_mm += more;
+        &whole
+            .prepare()
+            .map_err(|e| format!("wrap {}: radial walls: {e}", op.id))?
+    } else {
+        cutter
+    };
     // The chords between the rulings are off the wall by the chord error.
     let placed = place_on_rulings(
         &rulings,
         &outward,
-        cutter,
+        whole,
         &SwarfOptions {
             fit: SwarfFit::Middle,
             tolerance_mm: 2. * tolerance_mm + 2. * w.chord,

@@ -2249,6 +2249,11 @@ impl DexelStock {
     ) -> Result<(), String> {
         let c = tool.cutter().definition();
         let radius = c.diameter_mm / 2.;
+        if !matches!(c.shape, CutterShape::Beam)
+            && self.beyond_stock(pose, c.cutting_length_mm, options.tolerance_mm)?
+        {
+            return Ok(());
+        }
         let work = budget.most.saturating_sub(budget.visits);
         if let Some((local, frame)) = setup
             && !matches!(c.shape, CutterShape::Beam)
@@ -2316,7 +2321,8 @@ impl DexelStock {
             None,
             [true; 2],
         )];
-        if self.cleared_round(pose, [radius, cutting], work, cancel)?
+        if self.beyond_stock(pose, cutting, options.tolerance_mm)?
+            || self.cleared_round(pose, [radius, cutting], work, cancel)?
             || self.cleared_beside(motion, pose, [radius, cutting], work, cancel)?
             || self.bodies_clear(&above, pose, 1., options, budget, cancel)?
         {
@@ -2397,7 +2403,7 @@ impl DexelStock {
         let (radius, cutting) = (c.diameter_mm / 2., c.cutting_length_mm);
         let lowest = local.curve.prepare(options.tolerance_mm)?.bounds().min[2];
         let top = self.setup_box(frame, None).max_mm[2] - lowest;
-        if top <= cutting {
+        if top <= cutting || self.beyond_stock(pose, cutting, options.tolerance_mm)? {
             return Ok(true);
         }
         let work = budget.most.saturating_sub(budget.visits);

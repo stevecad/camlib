@@ -1005,6 +1005,10 @@ impl DexelStock {
         if clear {
             return Ok(());
         }
+        let pose = self.pose_along(motion, setup, options)?;
+        if self.beyond_stock(&pose, profile.cutting, options.tolerance_mm)? {
+            return Ok(());
+        }
         // The cleared passes hold what is no wider than the cutter; a wider
         // part (a holder) still needs the rays, along +Z as off it.
         let mut work = kernel.max_visits.saturating_sub(kernel.visits);
@@ -1021,7 +1025,6 @@ impl DexelStock {
             )?,
         };
         let held = held || {
-            let pose = self.pose_along(motion, setup, options)?;
             let work = kernel.max_visits.saturating_sub(kernel.visits);
             self.cleared_round(&pose, size, work, cancel)?
         };
