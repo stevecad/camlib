@@ -613,11 +613,11 @@ mod tests {
         (0..n).map(|k| tip(at(k), at(k + 1))).collect()
     }
     fn holds(round: &Round, pose: &PoseMove, radius: f64, height: f64) -> bool {
-        round.way(pose).is_some_and(|w| {
-            round
-                .holds(&w, radius, height, &mut 1_000_000, &NEVER)
-                .unwrap()
-        })
+        // (A move that is no way would be "not proven" whatever was cut.)
+        let way = round.way(pose).unwrap();
+        round
+            .holds(&way, radius, height, &mut 1_000_000, &NEVER)
+            .unwrap()
     }
     fn cut(round: &mut Round, pose: &PoseMove, radius: f64, full: f64) {
         let way = round.way(pose).unwrap();
@@ -629,12 +629,12 @@ mod tests {
     fn a_level_follows_the_one_above_however_either_is_cut_in_pieces() {
         let mut round = round();
         let (a, b) = (at(10., -0.4, 32., 0.), at(35., 0.9, 32., 0.));
-        for p in chain(a, b, 41) {
+        for p in chain(a, b, 97) {
             cut(&mut round, &p, 4., 0.);
         }
         let below = |deeper: f64, x: f64, turns: f64| {
             let on = |s: Station| at(s.x + x, s.turn + turns * TAU, s.r - deeper, s.side);
-            chain(on(a), on(b), 29)
+            chain(on(a), on(b), 71)
         };
         let all = |poses: &[PoseMove], radius, height| {
             poses.iter().all(|p| holds(&round, p, radius, height))
@@ -671,7 +671,7 @@ mod tests {
         ));
         assert!(!holds(&round, &down(10. + 25. * 0.5, 0.4), 4., 10.));
         // Past its end.
-        let past = tip(at(10., -0.4, 24., 0.), at(9.5, -0.426, 24., 0.));
+        let past = tip(at(10., -0.4, 24., 0.), at(9.75, -0.413, 24., 0.));
         assert!(!holds(&round, &past, 4., 10.));
     }
 
@@ -679,12 +679,12 @@ mod tests {
     fn outside_the_bar_there_is_nothing() {
         let mut round = round();
         round.outer = 40.;
-        let at_depth = |r: f64| tip(at(10., 0., r, 2.), at(20., 0.02, r, 2.));
+        let at_depth = |r: f64| tip(at(10., 0., r, 2.), at(20., 0.001, r, 2.));
         // To the end of the flutes in the bar, and a hair deeper.
         assert!(holds(&round, &at_depth(30.), 9., 10.));
         assert!(!holds(&round, &at_depth(30. - 1e-6), 9., 10.));
         // Down a ramp: over the bar first, then where a level was cut.
-        let ramp = tip(at(10., 0., 32., 2.), at(20., 0.02, 28., 2.));
+        let ramp = tip(at(10., 0., 32., 2.), at(20., 0.001, 28., 2.));
         assert!(!holds(&round, &ramp, 4., 10.));
         cut(&mut round, &at_depth(33.), 4., 0.);
         assert!(holds(&round, &ramp, 4., 10.));
@@ -713,18 +713,18 @@ mod tests {
     fn a_gap_in_the_level_above_is_no_proof() {
         let mut round = round();
         let (a, b) = (at(10., 0., 32., 3.), at(10., 1., 32., 3.));
-        for (k, p) in chain(a, b, 40).iter().enumerate() {
-            if k != 20 {
+        for (k, p) in chain(a, b, 80).iter().enumerate() {
+            if k != 40 {
                 cut(&mut round, p, 4., 0.);
             }
         }
         let low = |s: Station| Station { r: s.r - 7., ..s };
-        let clear: Vec<bool> = chain(low(a), low(b), 20)
+        let clear: Vec<bool> = chain(low(a), low(b), 60)
             .iter()
             .map(|p| holds(&round, p, 4., 10.))
             .collect();
         assert_eq!(clear.iter().filter(|c| !**c).count(), 1);
-        assert!(!clear[10]);
+        assert!(!clear[30]);
     }
 
     #[test]
