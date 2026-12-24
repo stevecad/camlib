@@ -1464,14 +1464,18 @@ impl StreamProducer {
         let view = self.setup_view.as_deref().unwrap_or_else(|| stock.view());
         let mut out = vec![];
         for (frame, passes) in std::iter::once((&setup.frame, view)).chain(stock.setup_passes()) {
-            if passes.emptied_any()
-                && !out
-                    .iter()
-                    .any(|e: &crate::indexed::Emptied| e.frame == *frame)
+            if out
+                .iter()
+                .any(|e: &crate::indexed::Emptied| e.frame == *frame)
             {
+                continue;
+            }
+            // (What it was told goes on as it was told.)
+            let own = passes.emptied_since(stock.known_in(frame).map(AsRef::as_ref));
+            if !own.is_empty() {
                 out.push(crate::indexed::Emptied {
                     frame: frame.clone(),
-                    passes: clearance_record(passes).into(),
+                    passes: clearance_record(&own).into(),
                 });
             }
         }
@@ -2475,7 +2479,11 @@ impl StreamReceiver {
                 RunStock::Height(Box::new(Stock::from_initial(spec.clone(), initial)?))
             }
             (RunStockSpec::Dexel(spec), _, Some(before)) => {
-                RunStock::Dexel(Box::new(before.restore(spec)?))
+                let mut stock = before.restore(spec)?;
+                if let Some(setup) = &manifest.indexed {
+                    stock.begin_in(&setup.frame)?;
+                }
+                RunStock::Dexel(Box::new(stock))
             }
             _ => match manifest.mill_turn() {
                 Some(job) => RunStock::Dexel(Box::new(job.starting_stock(&crate::stock::NEVER)?)),
@@ -2679,11 +2687,15 @@ impl StreamReceiver {
             .as_ref()
             .and_then(|s| s.stock_before.as_ref())
             .map_or(&[][..], |s| &s.emptied);
-        let mut emptied = self.emptied.clone();
-        for e in before {
-            // (One made in the same coordinates began from what was known.)
-            if !emptied.iter().any(|own| own.frame == e.frame) {
-                emptied.push(e.clone());
+        let mut emptied = before.to_vec();
+        for own in &self.emptied {
+            match emptied.iter_mut().find(|e| e.frame == own.frame) {
+                Some(e) => {
+                    let all =
+                        read_clearance_record(&e.passes)?.and(read_clearance_record(&own.passes)?);
+                    e.passes = clearance_record(&all).into();
+                }
+                None => emptied.push(own.clone()),
             }
         }
         crate::indexed::CarriedStock::with_emptied(self.stock.dexel()?, emptied)
@@ -4185,7 +4197,9 @@ const MAX_COLUMN_SECTION: usize = PASS_SECTION.len()
     + 4
     + crate::stock::MAX_COMMITTED_COLUMNS * COLUMN_BYTES;
 fn column_section(stock: &Stock, cells: &[u8; 32]) -> Vec<u8> {
-    let state = stock.clearance_state();
+    column_words(&stock.clearance_state(), cells)
+}
+fn column_words(state: &crate::stock::ClearanceState, cells: &[u8; 32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(320 + state.columns.len() * COLUMN_BYTES);
     out.extend_from_slice(COLUMN_SECTION);
     out.extend_from_slice(cells);
@@ -4263,9 +4277,9 @@ fn read_trailing_sections(
     }
     Ok((proofs, Some(read_column_section(rest)?)))
 }
-/// What a stock's passes emptied, on its own: a column section of no cells.
-fn clearance_record(stock: &Stock) -> Vec<u8> {
-    column_section(stock, &[0; 32])
+/// What passes emptied, on its own: a column section of no cells.
+fn clearance_record(state: &crate::stock::ClearanceState) -> Vec<u8> {
+    column_words(state, &[0; 32])
 }
 pub(crate) fn read_clearance_record(bytes: &[u8]) -> Result<crate::stock::ClearanceState, String> {
     match read_column_section(bytes)? {

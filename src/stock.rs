@@ -635,6 +635,44 @@ pub(crate) struct ClearanceState {
     /// What else was emptied (`stock::passes`), oldest first.
     pub passes: Vec<ClearedPass>,
 }
+impl ClearanceState {
+    /// What is said here of passes made in one frame, in another's
+    /// coordinates; a pass that cannot be told there is left out.
+    pub(crate) fn moved(&self, by: &crate::engagement::moved::Moved) -> Self {
+        Self {
+            unproven: self.unproven,
+            operation: None,
+            union_from: 0,
+            columns: self
+                .columns
+                .iter()
+                .filter_map(|(tolerance, c)| Some((*tolerance, c.moved(by, *tolerance)?)))
+                .collect(),
+            passes: self.passes.iter().filter_map(|p| p.moved(by)).collect(),
+        }
+    }
+    /// What is said here beyond the first `before` columns and passes.
+    fn since(mut self, before: [usize; 2]) -> Self {
+        self.columns.drain(..before[0].min(self.columns.len()));
+        self.passes.drain(..before[1].min(self.passes.len()));
+        self.operation = None;
+        self.union_from = self.columns.len();
+        self
+    }
+    /// This and what `later` says, no more than a stock keeps.
+    pub(crate) fn and(mut self, later: Self) -> Self {
+        self.columns.extend(later.columns);
+        self.passes.extend(later.passes);
+        self.columns.truncate(MAX_COMMITTED_COLUMNS);
+        self.passes.truncate(MAX_COMMITTED_COLUMNS);
+        self.operation = None;
+        self.union_from = self.columns.len();
+        self
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.columns.is_empty() && self.passes.is_empty()
+    }
+}
 /// Quadtree depth for a partly covered cell (`Stock::union_covered`):
 /// 0.5 mm cells split down to 1/32, about 0.016 mm sub-squares.
 const UNION_DEPTH: u32 = 5;
@@ -1983,9 +2021,11 @@ impl Stock {
             self.passes.append(pass.clone());
         }
     }
-    /// Whether any pass this stock knows of emptied anything.
-    pub(crate) fn emptied_any(&self) -> bool {
-        self.committed_columns.count > 0 || !self.passes.all().is_empty()
+    /// What this stock's passes emptied besides what `known` says, which it
+    /// was told first (`know_emptied`).
+    pub(crate) fn emptied_since(&self, known: Option<&Stock>) -> ClearanceState {
+        self.clearance_state()
+            .since(known.map_or([0; 2], |k| [k.committed_columns.count, k.passes.len()]))
     }
     /// See `holding`: for the view of a solid stock that starts as its box.
     pub(crate) fn into_view(mut self) -> Self {

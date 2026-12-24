@@ -383,8 +383,8 @@ class DeepLevelsInEverySetup(unittest.TestCase):
                         turned_job(deg, tool, make(tool)) for tool in (mill(flutes=f, **end) for f in (10, 30))
                     )
                     if deg != 30 and not end:
-                        # (Compared outside the message: it is a megabyte.)
-                        self.assertTrue(short.carried() == long.carried())
+                        # (Compared outside the message: it is a megabyte. What the passes were may differ.)
+                        self.assertTrue(short.carried()["rays"] == long.carried()["rays"])
                         continue
                     # Across the rays each level is bounded on its own: what is certain agrees, the margin may not.
                     one, other = rays(short), rays(long)
@@ -410,6 +410,9 @@ class DeepLevelsInEverySetup(unittest.TestCase):
     def test_a_deep_floor_is_finished_after_another_side_was_cut(self):
         # Rough from above, cut the side, come back: near the walls the cells alone would not let the shank by (#736).
         frames = {"top": tilted(0), "side": camlib.WorkFrame((0, 0, 0), (1, 0, 0), (0, 0, 1), (0, -1, 0))}
+        # From above again, on an origin of its own and turned half round: the pocket is the same seen so.
+        frames["turned"] = camlib.WorkFrame((0, 0, 0), (-1, 0, 0), (0, -1, 0), (0, 0, 1))
+        frames["moved"] = camlib.WorkFrame((3, -2, -5), (1, 0, 0), (0, 1, 0), (0, 0, 1))
         x0, y0, x1, y1 = BLOCK
 
         def job(tool, *setups):
@@ -449,11 +452,20 @@ class DeepLevelsInEverySetup(unittest.TestCase):
                         entry=camlib.RampEntry(3, min_length_mm=2),
                         **FED,
                     )
-                    back = job(tool, ("top", rough), ("side", side), ("top", floor))
                     once = job(tool, ("top", rough, floor), ("side", side))
-                    self.assertEqual(len(back), len(once))
-                    for (p, c), (q, d) in zip(back, once):
-                        self.assertLess(max(outside(c, q), outside(d, p)), 1e-9)
+                    moved = replace(
+                        floor,
+                        surface=camlib.SurfaceMesh(
+                            [[(x - 3, y + 2, z + 5) for x, y, z in t] for t in pocket_part().triangles],
+                            pocket_part().surface_error_mm,
+                        ),
+                        clearance_z_mm=41,
+                    )
+                    for again, finish in (("top", floor), ("turned", floor), ("moved", moved)):
+                        back = job(tool, ("top", rough), ("side", side), (again, finish))
+                        self.assertEqual(len(back), len(once))
+                        for (p, c), (q, d) in zip(back, once):
+                            self.assertLess(max(outside(c, q), outside(d, p)), 1e-9, again)
 
     def test_a_roof_left_by_another_setup_is_not_passed_under(self):
         # A tunnel through from the side, 10 mm high; its roof stands 12 mm over a pass along its floor.

@@ -9,7 +9,7 @@
 //! stays true whatever cuts come after it.
 use super::{DexelStock, sweep::level_flat};
 use crate::{
-    engagement::cover::Floor,
+    engagement::{cover::Floor, moved::Moved},
     motion::{Motion, MoveKind, Vec3, WorkFrame},
     stock::{CancelSignal, Stock, StockDelta, StockSpec, SweepOptions},
     tool::{CutterShape, PreparedAssembly},
@@ -55,12 +55,47 @@ impl DexelStock {
             .and_then(|s| s.passes.as_ref())
             .or_else(|| self.known_in(frame).map(AsRef::as_ref))
     }
-    /// What earlier setups of the job emptied in a frame (#736).
+    /// What earlier setups of the job emptied, in a frame's coordinates (#736):
+    /// for one that a setup was begun in (`begin_in`), all that looked the
+    /// same way, otherwise those in the very same frame.
     pub(crate) fn known_in(&self, frame: &WorkFrame) -> Option<&Arc<Stock>> {
-        self.known
+        self.begun
             .iter()
+            .chain(self.known.iter())
             .find(|(f, _)| f == frame)
             .map(|(_, passes)| passes)
+    }
+    /// Take what is known from setups that looked the same way as `frame`,
+    /// from another origin or turned about the tool axis, into its
+    /// coordinates. To be called once, before anything is cut in it.
+    pub(crate) fn begin_in(&mut self, frame: &WorkFrame) -> Result<(), String> {
+        self.begun = None;
+        let mut moved = self
+            .known
+            .iter()
+            .filter(|(from, _)| from != frame)
+            .filter_map(|(from, passes)| {
+                let by = Moved::between(from, frame)?;
+                Some(passes.clearance_state().moved(&by))
+            })
+            .filter(|state| !state.is_empty())
+            .peekable();
+        if moved.peek().is_none() {
+            return Ok(());
+        }
+        let moved: Vec<_> = moved.collect();
+        let mut passes = match self.known_in(frame) {
+            Some(own) => own.as_ref().clone(),
+            None => Stock::new(self.setup_box(frame, None))?,
+        };
+        for state in &moved {
+            passes.know_emptied(state);
+            if *frame == WorkFrame::identity() {
+                self.view.know_emptied(state);
+            }
+        }
+        self.begun = Some((frame.clone(), Arc::new(passes)));
+        Ok(())
     }
     pub(crate) fn know_emptied(
         &mut self,
