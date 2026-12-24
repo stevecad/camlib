@@ -883,12 +883,13 @@ class MillTurnTest(unittest.TestCase):
 
         def program(station, path, flutes):
             tool = deep_mill(flutes=flutes)
-            top, y = (0, 3) if station == "axial" else (radius, -28)
+            # On the face beside the spindle's centre, which the polar mode must not cross.
+            top, y = (0, 15) if station == "axial" else (radius, -28)
             cut = dict(feed_mm_min=800, plunge_mm_min=200, spindle_rpm=3000, coolant="flood")
             cut.update(tool_number=20, length_register=20)
 
             def region(more):
-                x0, x1, y0, y1 = -21.5 - more, 21.5 + more, y - 8.5 - more, y + 8.5 + more
+                x0, x1, y0, y1 = -22 - more, 22 + more, y - 8.5 - more, y + 8.5 + more
                 return PlanarRegion("r", (Component(Boundary.polygon([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])),))
 
             first = camlib.Pocket("pocket", tool, region(0), top, top - 14, 10, 3, top + 10, **cut)
@@ -933,7 +934,7 @@ class MillTurnTest(unittest.TestCase):
                 far = max(abs(p[k]) for b in blocks if b["kind"] == "cut" for p in b["tip_mm"] for k in range(3))
                 self.assertGreater(len(blocks), 0)
                 if station == "axial":
-                    self.assertAlmostEqual(far, 17.8, delta=0.01)
+                    self.assertAlmostEqual(far, 19.8, delta=0.01)
                 for flutes in (10, 10.5):
                     self.assertEqual(len(program(station, path, flutes)), len(blocks), flutes)
 
