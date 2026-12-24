@@ -71,12 +71,12 @@ use std::{f64::consts::TAU, sync::Arc};
 
 /// Numeric safety: a tool this near to square to the line, or along it
 /// (sine), is.
-const SQUARE: f64 = 1e-14;
+pub(super) const SQUARE: f64 = 1e-14;
 /// As many passes are kept as of any setup.
 const MOST: usize = crate::stock::MAX_COMMITTED_COLUMNS;
 
 /// The last digits of coordinates up to `scale` (`engagement::cover`).
-fn last_digits(scale: f64) -> f64 {
+pub(super) fn last_digits(scale: f64) -> f64 {
     64. * f64::EPSILON * (1. + scale)
 }
 fn dot(a: Vec3, b: Vec3) -> f64 {

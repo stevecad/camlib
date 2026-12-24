@@ -2339,15 +2339,19 @@ impl DexelStock {
         let whole = pose.piece(0., 1.).ok()?;
         // Turning about its own axis' direction alone leaves it there.
         let up = [0., 0., 1.];
-        let about = pose.turns_round([0.; 3], up).is_some();
-        if !about || whole.start.axis != up || whole.end.axis != up {
+        let upright = |k: Vec3| k[2] > 0. && metallic::hypot(k[0], k[1]) <= super::round::SQUARE;
+        pose.turns_round([0.; 3], up)?;
+        if !upright(whole.start.axis) || !upright(whole.end.axis) {
             return None;
         }
+        // Turned back to the part, a level move's ends differ in their last
+        // digits: one height, as everywhere where heights are compared.
+        let (start, mut end) = (whole.start.tip, whole.end.tip);
+        if (end[2] - start[2]).abs() <= super::round::last_digits(start[2].abs()) {
+            end[2] = start[2];
+        }
         let line = Motion {
-            curve: Curve::Line {
-                start: whole.start.tip,
-                end: whole.end.tip,
-            },
+            curve: Curve::Line { start, end },
             axis: AxisLaw::Fixed,
             ..motion.clone()
         };
