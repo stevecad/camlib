@@ -3020,7 +3020,22 @@ planar kernel's chord error, longer arcs on their own by chords of at most
 the disk covers; along a finely faceted wall a stretch has thousands of
 strokes.
 Floor remaining between those cutter sweeps stays eligible for
-subsequent passes, even where the remaining strip is narrow. A gap between two kept stretches is cut through when that
+subsequent passes, even where the remaining strip is narrow. Where the loops of two sides meet exactly, as in
+a channel as wide as a whole number of passes, their offset is a line, which is
+no region: the loop is taken up to 48 `tolerance_mm` deeper, where the line is
+gone, and strips thinner than the construction can vouch for are left out.
+
+Beside what stands above the level the loops do not always reach the whole
+flat: a ledge narrower than the outermost pass hangs out past its open edge has
+no centre in the region at all. The floor they leave there is finished by a
+pass along the wall (a radius plus the radial stock from it), cut only over
+that floor; `ledge_loops` counts them. Any point of the flat that some allowed
+centre reaches is thus under a pass. Floor that none reaches, a channel
+narrower than the cutter, is listed in the report as `unreached`: each place's
+`z_mm`, `min_mm`, `max_mm` and `area_mm2`. (The rounding a cutter leaves in a
+square corner is not.) Use a smaller cutter there.
+
+A gap between two kept stretches is cut through when that
 takes no longer than a new entry's descent from the feed height at the plunge
 feed, or is at most two stepovers. Offset loops are cut as arcs (the offsets'
 cavalier bulges), an arc proven by its chords, each chord held to the same
