@@ -459,6 +459,7 @@ class DeepLevelsInEverySetup(unittest.TestCase):
                             [[(x - 3, y + 2, z + 5) for x, y, z in t] for t in pocket_part().triangles],
                             pocket_part().surface_error_mm,
                         ),
+                        floor_z_mm=5,
                         clearance_z_mm=41,
                     )
                     for again, finish in (("top", floor), ("turned", floor), ("moved", moved)):
