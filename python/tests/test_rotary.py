@@ -8,7 +8,7 @@ import camlib
 from camlib.planar import Boundary, Component, PlanarRegion
 from camlib.simulation import Simulation, SimulationError, Update
 from camlib.surface import SurfaceMesh
-from test_deep_levels import mill as deep_mill
+from test_deep_levels import mill as deep_mill, outside, rays
 
 CUT = dict(feed_mm_min=500, plunge_mm_min=100, spindle_rpm=6000, tool_number=1, length_register=1, coolant="flood")
 AXIS = camlib.RotaryAxis((0, 0, 0), (1, 0, 0), (0, 0, 1))
@@ -229,29 +229,36 @@ class DeeperThanTheFlutes(unittest.TestCase):
             for update in sim.run_operations():
                 if isinstance(update, Update):
                     kinds.append(update.motion["kind"])
-            return kinds, sim.state.volume()
+            return kinds, rays(sim.state), sim.state.volume()["removed_lower_mm3"]
+
+    def same_stock(self, one, other):
+        # What is certain on a ray is possible on the other's; the margin between them is each tool's own.
+        self.assertEqual(len(one), len(other))
+        for (possible, certain), (else_possible, else_certain) in zip(one, other):
+            self.assertLess(max(outside(certain, else_possible), outside(else_certain, possible)), 1e-9)
 
     def test_short_flutes_take_what_long_ones_do(self):
         for name in ("pocket", "ramp", "trace"):
-            kinds, stock = self.cut(deep_mill(flutes=30), name)
+            kinds, stock, removed = self.cut(deep_mill(flutes=30), name)
             for slimmer in (0, 0.25):
                 with self.subTest(name, slimmer=slimmer):
-                    moves, left = self.cut(deep_mill(slimmer), name)
+                    moves, left, surely = self.cut(deep_mill(slimmer), name)
                     self.assertEqual(moves, kinds)
-                    self.assertEqual(left, stock)
+                    self.same_stock(left, stock)
+                    self.assertAlmostEqual(surely, removed, delta=1)
 
     def test_a_radial_wall_higher_than_the_flutes_is_cut_in_levels(self):
-        kinds, stock = self.cut(deep_mill(flutes=30), "radial walls")
+        kinds, stock, removed = self.cut(deep_mill(flutes=30), "radial walls")
         for slimmer in (0, 0.25):
             with self.subTest(slimmer=slimmer):
-                moves, left = self.cut(deep_mill(slimmer), "radial walls")
+                moves, left, surely = self.cut(deep_mill(slimmer), "radial walls")
                 # Three passes round the wall for one, and the stock of one.
                 self.assertEqual(moves.count("lead") - kinds.count("lead"), 4)
-                self.assertLess(abs(left["removed_lower_mm3"] - stock["removed_lower_mm3"]), 40)
-                self.assertLess(abs(left["removed_upper_mm3"] / stock["removed_upper_mm3"] - 1), 0.002)
+                self.same_stock(left, stock)
+                self.assertAlmostEqual(surely, removed, delta=1)
 
     def test_a_holder_that_would_meet_the_bar_is_still_refused(self):
-        with self.assertRaisesRegex(SimulationError, "shank or holder"):
+        with self.assertRaisesRegex(SimulationError, "holder section 0"):
             self.cut(deep_mill(stickout=20), "trace")
 
 
