@@ -1923,6 +1923,7 @@ impl DexelStock {
         let mut proven = SetupDelta::default();
         let indexable = tool.cutter().definition().shape.indexable();
         let mut changes = vec![];
+        let mut emptied = false;
         if fraction > 0. && motion.kind == MoveKind::Mark {
             return Err(format!(
                 "marking move {} of operation {}: a mark is made on whole sheet, which only height-field stock checks; mark in a flat-sheet setup before the cuts on tri-dexel stock",
@@ -1997,7 +1998,7 @@ impl DexelStock {
                     self.record_clearance(&mut proven, tool, local, frame, options);
                 }
                 if fraction == 1. {
-                    self.record_round(
+                    emptied = self.record_round(
                         &mut proven,
                         tool,
                         motion,
@@ -2025,11 +2026,13 @@ impl DexelStock {
             options.tolerance_mm,
         );
         view.receipt = None;
-        if proven.round.is_some()
+        if emptied
             && let Some(full_from) = tool.cutter().full_radius_from()
             && let Some((line, error)) = self.straightened(motion, pose)
         {
-            // Nothing stood over it (`record_round`).
+            // Nothing stood over it (`record_round`): a section of the
+            // cutter's radius less twice the error, on the true way, holds
+            // what is within the radius less the error of the line.
             let radius = tool.cutter().definition().diameter_mm / 2. - error;
             view.empties(&line, radius, full_from, options.tolerance_mm);
         }
@@ -2240,7 +2243,7 @@ impl DexelStock {
         tool: &PreparedAssembly,
         motion: &Motion,
         setup: Option<&(Motion, WorkFrame)>,
-        mut still: Vec<Body>,
+        still: Vec<Body>,
         pose: &PoseMove,
         fraction: f64,
         options: SweepOptions,
@@ -2248,42 +2251,35 @@ impl DexelStock {
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
         let c = tool.cutter().definition();
-        let radius = c.diameter_mm / 2.;
-        if !matches!(c.shape, CutterShape::Beam)
-            && self.beyond_stock(pose, c.cutting_length_mm, options.tolerance_mm)?
-        {
-            return Ok(());
+        if matches!(c.shape, CutterShape::Beam) {
+            return Err(assembly_contact(motion));
         }
-        let work = budget.most.saturating_sub(budget.visits);
-        if let Some((local, frame)) = setup
-            && !matches!(c.shape, CutterShape::Beam)
-            && self.cleared_above(local, frame, [radius, c.cutting_length_mm], work, cancel)?
-        {
-            still.retain(|b| b.reach() > radius);
-            if self.bodies_clear(&still, pose, fraction, options, budget, cancel)? {
-                return Ok(());
+        // Each part by itself, as wide as it is and from where it starts: one
+        // over all the stock, one no wider than the cutter in what passes
+        // emptied, any other by the rays.
+        for part in still {
+            let size = [part.reach(), part.heights[0]];
+            if self.beyond_stock(pose, size[1], options.tolerance_mm)? {
+                continue;
+            }
+            let work = budget.most.saturating_sub(budget.visits);
+            let emptied = size[0] <= c.diameter_mm / 2.
+                && size[1] >= c.cutting_length_mm
+                && (match setup {
+                    Some((local, frame)) => self.cleared_above(local, frame, size, work, cancel)?,
+                    None => false,
+                } || self.cleared_round(pose, size, work, cancel)?
+                    || self.cleared_beside(motion, pose, size, work, cancel)?);
+            if !emptied && !self.bodies_clear(&[part], pose, fraction, options, budget, cancel)? {
+                return Err(assembly_contact(motion));
             }
         }
-        if !matches!(c.shape, CutterShape::Beam)
-            && (self.cleared_round(pose, [radius, c.cutting_length_mm], work, cancel)?
-                || self.cleared_beside(
-                    motion,
-                    pose,
-                    [radius, c.cutting_length_mm],
-                    work,
-                    cancel,
-                )?)
-        {
-            still.retain(|b| b.reach() > radius);
-            if self.bodies_clear(&still, pose, fraction, options, budget, cancel)? {
-                return Ok(());
-            }
-        }
-        Err(assembly_contact(motion))
+        Ok(())
     }
 
     /// Add what a pass emptied to what is known round the line its tool turns
-    /// about (`dexel::round`), where nothing stands over its flutes.
+    /// about (`dexel::round`), as wide as nothing stands over its flutes. Told
+    /// whether there is anything to tell.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_round(
         &self,
@@ -2294,16 +2290,17 @@ impl DexelStock {
         options: SweepOptions,
         budget: &mut Budget,
         cancel: &impl CancelSignal,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let c = tool.cutter().definition();
         let (radius, cutting) = (c.diameter_mm / 2., c.cutting_length_mm);
-        let Some(pass) = tool
-            .cutter()
-            .full_radius_from()
-            .and_then(|full| self.round_pass(pose, radius, full))
-        else {
-            return Ok(());
+        let Some(full_from) = tool.cutter().full_radius_from() else {
+            return Ok(false);
         };
+        let straight = self.straightened(motion, pose);
+        let pass = |radius: f64| self.round_pass(pose, radius, full_from);
+        if self.round.is_none() || pass(radius).is_none() && straight.is_none() {
+            return Ok(false);
+        }
         let work = budget.most.saturating_sub(budget.visits);
         // No place of the stock is farther along the tool than from its tip.
         let ends = [pose.pose(0.)?.tip, pose.pose(1.)?.tip];
@@ -2321,14 +2318,23 @@ impl DexelStock {
             None,
             [true; 2],
         )];
+        let mut wide = None;
         if self.beyond_stock(pose, cutting, options.tolerance_mm)?
             || self.cleared_round(pose, [radius, cutting], work, cancel)?
             || self.cleared_beside(motion, pose, [radius, cutting], work, cancel)?
             || self.bodies_clear(&above, pose, 1., options, budget, cancel)?
         {
-            proven.round = Some(pass);
+            wide = Some(radius);
+        } else if let Some((_, error)) = straight {
+            // Between passes that were told by straight lines the way is as
+            // much narrower as they are off them (`straightened`).
+            let less = radius - 2. * error;
+            if less > 0. && self.cleared_beside(motion, pose, [less, cutting], work, cancel)? {
+                wide = Some(less);
+            }
         }
-        Ok(())
+        proven.round = wide.and_then(pass);
+        Ok(wide.is_some())
     }
 
     /// A move of a tool that stays along the stock's +Z while the part turns

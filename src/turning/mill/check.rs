@@ -1168,7 +1168,7 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                         let pose = PoseMove::of(m, &s.frame, sweep.tolerance_mm, None)?;
                         stock.proves_clear_pose(&tool.tool, &pose, sweep, self.cancel)
                     },
-                )?
+                )? || stock.over_cut_floor(&tool.tool, &s.motion, &s.frame, sweep, self.cancel)?
             } else {
                 stock.proves_clear_pose(&tool.tool, &s.pose, sweep, self.cancel)?
             };

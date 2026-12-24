@@ -225,6 +225,34 @@ impl DexelStock {
         }
     }
 
+    /// Whether a move of a flat cutter in a frame runs over a floor that
+    /// passes cut, on it or above it, with nothing in the way of the rest of
+    /// the tool: what the rays' cells, partly in a wall, do not show.
+    pub(crate) fn over_cut_floor(
+        &self,
+        tool: &PreparedAssembly,
+        local: &Motion,
+        frame: &WorkFrame,
+        options: SweepOptions,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let cutter = tool.cutter().definition();
+        if !matches!(cutter.shape, CutterShape::Flat) {
+            return Ok(false);
+        }
+        // (Along +Z the view keeps what this run cut.)
+        let view = (*frame == WorkFrame::identity()).then_some(&self.view);
+        for passes in self.passes_in(frame).into_iter().chain(view) {
+            let mut work = options.max_cell_visits;
+            if passes.flat_history_clearance(local, cutter.diameter_mm / 2., &mut work, cancel)? {
+                let pose =
+                    crate::kinematics::PoseMove::of(local, frame, options.tolerance_mm, None)?;
+                return self.wide_parts_clear(tool, &pose, options, cancel);
+            }
+        }
+        Ok(false)
+    }
+
     /// An air move off the stock's +Z (`Stock::require_air_clearance` is the
     /// rule along it): inside the setup's own passes, with every part wider
     /// than the cutter clear of material, or the whole assembly clear of it.

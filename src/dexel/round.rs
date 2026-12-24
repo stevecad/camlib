@@ -216,7 +216,9 @@ impl Round {
                 ]
             });
             let d = about.turn.abs();
-            if !about.joints && apart(a, b, d) > self.apart_mm {
+            // (Pieces are often cut to exactly what is stated, up to the
+            // rounding of their angles.)
+            if !about.joints && apart(a, b, d) > self.apart_mm * (1. + 1e-9) {
                 return None;
             }
             return Some(Way {
@@ -686,6 +688,25 @@ mod tests {
         assert!(!holds(&round, &ramp, 4., 10.));
         cut(&mut round, &at_depth(33.), 4., 0.);
         assert!(holds(&round, &ramp, 4., 10.));
+    }
+
+    #[test]
+    fn pieces_as_long_as_the_tolerance_allows_are_told() {
+        let round = round();
+        // 16 mm out, turning 0.025: 0.00125 mm off at most, as stated.
+        for k in 0..2000 {
+            let t = -3. + 0.003 * f64::from(k);
+            assert!(
+                round
+                    .way(&tip(at(5., t, 16., 0.), at(9., t + 0.025, 16., 0.)))
+                    .is_some()
+            );
+        }
+        assert!(
+            round
+                .way(&tip(at(5., 0., 16., 0.), at(9., 0.02501, 16., 0.)))
+                .is_none()
+        );
     }
 
     #[test]
