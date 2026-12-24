@@ -2417,8 +2417,9 @@ barrel cutters and undercut cutters are refused.
 on all of the wall. `fit="middle"` sets the cutter square to the middle of
 the wall: nothing is left and the foot and head are cut into. `"balanced"`
 moves it out by half of that. `"best"` (the default) also turns the axis on
-every ruling so that the largest deviation is least. No placement is worse
-than the one before it.
+every ruling so that the largest deviation is least. Each is taken over the
+one before it only where it gains more than the deviation is measured to, so an
+upright wall is cut with the tool upright, at every depth (#741).
 
 The report's `deviation_mm` holds the least and the greatest distance of the
 cut from the wall, negative into the part. It is a bound proven between the
