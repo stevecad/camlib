@@ -244,7 +244,11 @@ impl DexelStock {
         let view = (*frame == WorkFrame::identity()).then_some(&self.view);
         for passes in self.passes_in(frame).into_iter().chain(view) {
             let mut work = options.max_cell_visits;
-            if passes.flat_history_clearance(local, cutter.diameter_mm / 2., &mut work, cancel)? {
+            let radius = cutter.diameter_mm / 2.;
+            // On the floor along it, or anywhere clear of it.
+            if passes.flat_history_clearance(local, radius, &mut work, cancel)?
+                || passes.history_clearance(local, radius, 0., &mut work, cancel)?
+            {
                 let pose =
                     crate::kinematics::PoseMove::of(local, frame, options.tolerance_mm, None)?;
                 return self.wide_parts_clear(tool, &pose, options, cancel);
