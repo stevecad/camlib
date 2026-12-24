@@ -296,3 +296,195 @@ impl Stock {
         hash.finalize().into()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{stock::NEVER, stream::StreamManifest, tool::ToolAssembly};
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    /// A 10 mm high stock and a 4 mm end mill with `flutes` of cutting length.
+    fn fixture(shape: CutterShape, flutes: f64) -> (Stock, ToolAssembly) {
+        let manifest: StreamManifest = serde_json::from_str(include_str!(
+            "../../fixtures/operations/adaptive-pocket.json"
+        ))
+        .unwrap();
+        let mut tool = manifest.tools[0].clone();
+        tool.cutter.shape = shape;
+        tool.cutter.cutting_length_mm = flutes;
+        let stock = Stock::new(manifest.stock.height().unwrap().clone()).unwrap();
+        assert_eq!(stock.spec().max_mm[2], 10.);
+        (stock, tool)
+    }
+    fn cut(tool: &ToolAssembly, id: u64, curve: Curve) -> Motion {
+        Motion {
+            id,
+            operation: "op".into(),
+            tool: tool.id.clone(),
+            kind: MoveKind::Cut,
+            curve,
+            feed_mm_min: Some(600.),
+            axis: Default::default(),
+        }
+    }
+    fn line(from: [f64; 2], to: [f64; 2]) -> Curve {
+        Curve::Line {
+            start: [from[0], 13., from[1]],
+            end: [to[0], 13., to[1]],
+        }
+    }
+    fn swept(stock: &Stock, tool: &ToolAssembly, m: &Motion) -> Result<StockDelta, String> {
+        let options = SweepOptions::default();
+        stock.preview_sweep(&tool.prepare().unwrap(), m, 1., options, &NEVER)
+    }
+    fn clear(stock: &Stock, m: &Motion, height: f64) -> bool {
+        let work = &mut 100_000;
+        stock
+            .cut_clearance(m, 2., height, Floor::FlutesEnd, work, &NEVER)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_sloped_pass_clears_the_way_under_it_and_is_no_column() {
+        let (mut stock, tool) = fixture(CutterShape::Flat, 2.);
+        let commit = |stock: &mut Stock, m: &Motion| {
+            let delta = swept(stock, &tool, m).unwrap();
+            stock.apply_delta(&delta).unwrap();
+            delta
+        };
+        let level = commit(&mut stock, &cut(&tool, 1, line([8., 8.], [18., 8.])));
+        assert!(level.cleared_column.is_some() && level.cleared_pass.is_none());
+        let before = stock.clone();
+        let ramp = cut(&tool, 2, line([8., 8.], [18., 6.]));
+        let sloped = commit(&mut stock, &ramp);
+        assert!(sloped.cleared_column.is_none() && sloped.cleared_pass.is_some());
+        // Under it at the same slope, the flutes just long enough.
+        let under = cut(&tool, 3, line([18., 4.], [8., 6.]));
+        assert!(clear(&stock, &under, 2.));
+        assert!(!clear(&stock, &under, 2. - 1e-6) && !clear(&before, &under, 2.));
+        let steeper = cut(&tool, 3, line([18., 3.9], [8., 6.]));
+        assert!(!clear(&stock, &steeper, 2.));
+        // The stock takes the one and refuses the other.
+        assert!(swept(&stock, &tool, &under).is_ok());
+        assert!(swept(&stock, &tool, &steeper).is_err());
+        assert!(swept(&before, &tool, &under).is_err());
+        // Whoever reads floors that were cut never hears of it.
+        assert!(
+            !stock
+                .flutes_end_clearance(&under, 2., 2., &mut 100_000, &NEVER)
+                .unwrap()
+        );
+        assert_eq!(stock.committed_clearance(1e-5, &NEVER).unwrap().len(), 1);
+        assert_eq!(
+            stock.committed_clearance_fingerprint(),
+            before.committed_clearance_fingerprint()
+        );
+        assert_ne!(
+            stock.cut_clearance_fingerprint(),
+            before.cut_clearance_fingerprint()
+        );
+
+        // Kept with a checkpoint's state, and made again by a verified replay.
+        let mut resumed = Stock::from_snapshot(StockSnapshot {
+            spec: stock.spec().clone(),
+            generation: stock.generation(),
+            cells: stock.cells().to_vec(),
+        })
+        .unwrap();
+        assert!(!clear(&resumed, &under, 2.));
+        resumed.restore_clearance(stock.clearance_state()).unwrap();
+        assert!(clear(&resumed, &under, 2.));
+        assert_eq!(
+            resumed.cut_clearance_fingerprint(),
+            stock.cut_clearance_fingerprint()
+        );
+        let wire = || -> StockDelta {
+            serde_json::from_slice(&serde_json::to_vec(&sloped).unwrap()).unwrap()
+        };
+        assert!(wire().cleared_pass.is_none());
+        let mut replayed = wire();
+        before
+            .certify_verified_replay(
+                &mut replayed,
+                &tool.prepare().unwrap(),
+                &ramp,
+                SweepOptions::default(),
+                &NEVER,
+            )
+            .unwrap();
+        assert_eq!(
+            replayed.cleared_pass.unwrap().encode(),
+            sloped.cleared_pass.as_ref().unwrap().encode()
+        );
+        // A foreign change proves nothing, nor what is taken back.
+        let mut foreign = before.clone();
+        foreign.apply_delta(&wire()).unwrap();
+        assert!(!clear(&foreign, &under, 2.));
+        stock.undo_delta(&sloped).unwrap();
+        assert!(!clear(&stock, &under, 2.));
+    }
+
+    #[test]
+    fn a_ball_clears_from_its_full_width_up() {
+        let (mut stock, tool) = fixture(CutterShape::Ball, 4.);
+        let first = cut(&tool, 1, line([8., 6.], [18., 6.]));
+        let delta = swept(&stock, &tool, &first).unwrap();
+        assert!(delta.cleared_column.is_none() && delta.cleared_pass.is_some());
+        stock.apply_delta(&delta).unwrap();
+        // Two millimetres deeper its corner is just under the flutes' end; a
+        // hair more and it stands beside the shank.
+        let next = |z: f64| cut(&tool, 2, line([8., z], [18., z]));
+        assert!(clear(&stock, &next(4.), 4.) && swept(&stock, &tool, &next(4.)).is_ok());
+        assert!(!clear(&stock, &next(3.99), 4.) && swept(&stock, &tool, &next(3.99)).is_err());
+        // In a stock no higher than the flutes nothing is kept.
+        let (stock, tool) = fixture(CutterShape::Ball, 10.);
+        let delta = swept(&stock, &tool, &cut(&tool, 1, line([8., 6.], [18., 6.]))).unwrap();
+        assert!(delta.cleared_pass.is_none());
+    }
+
+    #[test]
+    fn an_arc_in_a_vertical_plane_is_judged_at_its_lowest_tip() {
+        let (mut stock, tool) = fixture(CutterShape::Flat, 2.);
+        let delta = swept(&stock, &tool, &cut(&tool, 1, line([4., 8.], [22., 8.]))).unwrap();
+        stock.apply_delta(&delta).unwrap();
+        // About a point over Y13, from its left side through its bottom.
+        let arc = |x: f64, z: f64, r: f64, sweep: f64| {
+            let end = if sweep == PI {
+                [x + r, 13., z]
+            } else {
+                [x, 13., z - r]
+            };
+            Curve::Arc {
+                start: [x - r, 13., z],
+                end,
+                center: [x, 13., z],
+                plane: Plane::Xz,
+                sweep_rad: -sweep,
+            }
+        };
+        for (curve, proven) in [
+            // Down to Z6.5, the flutes ending 0.5 over what was cut.
+            (arc(12., 8.5, 2., FRAC_PI_2), true),
+            // Down to Z6.1 and up again; and to Z5.9, both its ends as high.
+            (arc(12., 8.5, 2.4, PI), true),
+            (arc(12., 8.5, 2.6, PI), false),
+            // Out over the end of the pass at X22.
+            (arc(20.5, 8.5, 2., PI), false),
+        ] {
+            let m = cut(&tool, 2, curve);
+            assert_eq!(clear(&stock, &m, 2.), proven, "{m:?}");
+            assert_eq!(swept(&stock, &tool, &m).is_ok(), proven, "{m:?}");
+        }
+        // Beside the pass it is not.
+        let mut beside = arc(12., 8.5, 2., FRAC_PI_2);
+        if let Curve::Arc {
+            start, end, center, ..
+        } = &mut beside
+        {
+            for p in [start, end, center] {
+                p[1] = 13.01;
+            }
+        }
+        assert!(!clear(&stock, &cut(&tool, 2, beside), 2.));
+    }
+}

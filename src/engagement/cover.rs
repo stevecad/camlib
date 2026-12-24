@@ -2069,4 +2069,512 @@ mod tests {
         }
         assert!(yes > 90 && no > 90, "{yes} proven, {no} not");
     }
+
+    /// An independent account of what a cut empties: whether the point `x` at
+    /// height `z` is over a place of its path within `r` of it from where it
+    /// was at `z` or lower. `r` and the height from which the cutter is that
+    /// wide are the cutter's.
+    fn emptied(cut: &Curve, [r, full]: [f64; 2], x: Point, z: f64, slack: f64) -> bool {
+        let (a, b) = (cut.start(), cut.end());
+        let within = r + slack;
+        // The lowest the cut was over a part `from`..`to` of its path.
+        let low = |from: f64, to: f64| {
+            let at = |t: f64| a[2] + t * (b[2] - a[2]) + full;
+            from <= to && at(from).min(at(to)) <= z + slack
+        };
+        match *cut {
+            Curve::Line { .. } => {
+                let d = [b[0] - a[0], b[1] - a[1]];
+                let l = d[0].hypot(d[1]);
+                let w = [x[0] - a[0], x[1] - a[1]];
+                let (along, off) = (
+                    (w[0] * d[0] + w[1] * d[1]) / l,
+                    (w[0] * d[1] - w[1] * d[0]) / l,
+                );
+                if off.abs() > within {
+                    return false;
+                }
+                let half = (within * within - off * off).sqrt();
+                low(((along - half) / l).max(0.), ((along + half) / l).min(1.))
+            }
+            Curve::Arc {
+                center, sweep_rad, ..
+            }
+            | Curve::Helix {
+                center, sweep_rad, ..
+            } => {
+                let rho = (a[0] - center[0]).hypot(a[1] - center[1]);
+                let w = [x[0] - center[0], x[1] - center[1]];
+                let d = w[0].hypot(w[1]);
+                let cos = (rho * rho + d * d - within * within) / (2. * rho * d);
+                if cos > 1. {
+                    return false;
+                }
+                let half = if cos <= -1. { PI } else { cos.acos() };
+                let sign = sweep_rad.signum();
+                let from = (a[1] - center[1]).atan2(a[0] - center[0]);
+                let turn = sign * (w[1].atan2(w[0]) - from);
+                let span = sweep_rad.abs();
+                (-3..=3).any(|k| {
+                    let middle = turn + TAU * f64::from(k);
+                    low(
+                        ((middle - half) / span).max(0.),
+                        ((middle + half) / span).min(1.),
+                    )
+                })
+            }
+        }
+    }
+    /// Whether everything within `radius` of `curve`, from `height` over its
+    /// tip up, is where one of the cuts emptied it, sampled densely.
+    fn over_the_cuts(
+        cuts: &[(Curve, [f64; 2])],
+        curve: &Curve,
+        radius: f64,
+        height: f64,
+        slack: f64,
+    ) -> bool {
+        let (a, b) = (curve.start(), curve.end());
+        let at = |t: f64| -> (Point, f64) {
+            let z = a[2] + t * (b[2] - a[2]) + height;
+            match *curve {
+                Curve::Line { .. } => ([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])], z),
+                Curve::Arc {
+                    center, sweep_rad, ..
+                }
+                | Curve::Helix {
+                    center, sweep_rad, ..
+                } => {
+                    let rho = (a[0] - center[0]).hypot(a[1] - center[1]);
+                    let angle = (a[1] - center[1]).atan2(a[0] - center[0]) + t * sweep_rad;
+                    let p = [center[0] + rho * angle.cos(), center[1] + rho * angle.sin()];
+                    (p, z)
+                }
+            }
+        };
+        (0..=200).all(|i| {
+            let (q, z) = at(i as f64 / 200.);
+            (0..=4).all(|ring| {
+                (0..36).all(|j| {
+                    let angle = TAU * j as f64 / 36.;
+                    let rho = radius * ring as f64 / 4.;
+                    let x = [q[0] + rho * angle.cos(), q[1] + rho * angle.sin()];
+                    cuts.iter()
+                        .any(|(cut, tool)| emptied(cut, *tool, x, z, slack))
+                })
+            })
+        })
+    }
+    fn passes(cuts: &[(Curve, [f64; 2])]) -> Vec<ClearedPass> {
+        cuts.iter()
+            .filter_map(|(c, [r, full])| {
+                ClearedPass::from_motion(&motion(c.clone()), *r, *full, 1e-5)
+            })
+            .collect()
+    }
+    fn followed(cuts: &[(Curve, [f64; 2])], curve: &Curve, radius: f64, height: f64) -> bool {
+        let passes = passes(cuts);
+        let all: Vec<_> = passes.iter().collect();
+        follows(&all, curve, radius, height, 100., Floor::FlutesEnd)
+    }
+    fn sloped(a: Vec3, b: Vec3) -> Curve {
+        Curve::Line { start: a, end: b }
+    }
+    /// About `c`, from the angle `from` by `sweep`, `rho` from it, the tip
+    /// going from one height to the other.
+    fn round_about(c: Point, rho: f64, from: f64, sweep: f64, [z0, z1]: [f64; 2]) -> Curve {
+        let at = |t: f64, z: f64| [c[0] + rho * t.cos(), c[1] + rho * t.sin(), z];
+        let (start, end) = (at(from, z0), at(from + sweep, z1));
+        let (center, plane, sweep_rad) = ([c[0], c[1], z0], Plane::Xy, sweep);
+        if z0 == z1 {
+            Curve::Arc {
+                start,
+                end,
+                center,
+                plane,
+                sweep_rad,
+            }
+        } else {
+            Curve::Helix {
+                start,
+                end,
+                center,
+                plane,
+                sweep_rad,
+            }
+        }
+    }
+
+    /// Certificate 5 on straight ways: level and sloped passes on one line,
+    /// each point under one of them, and every near miss.
+    #[test]
+    fn a_line_over_sloped_and_level_passes_of_the_same_line_is_proven() {
+        const R: f64 = 4.;
+        const FLAT: [f64; 2] = [R, 0.];
+        // A wall's line that no binary number lies on, and a point of it.
+        let on = |s: f64, z: f64| [3. + s * 0.6, 7. + s * 0.8, z];
+        // What a level leaves on both sides of a tab, and on its flank.
+        let cuts = vec![
+            (sloped(on(0., 11.), on(20., 11.)), FLAT),
+            (sloped(on(20., 11.), on(26., 17.)), FLAT),
+            (sloped(on(40., 17.), on(26., 17.)), FLAT),
+        ];
+        // The level under it, 5 deeper, whose flank starts 5 earlier: the
+        // flutes end 5 over its tip, exactly on what the level above left.
+        let next = [
+            sloped(on(0., 6.), on(15., 6.)),
+            sloped(on(15., 6.), on(26., 17.)),
+            sloped(on(26., 17.), on(15., 6.)),
+            sloped(on(26., 17.), on(40., 17.)),
+            // Straight up at a point of it.
+            sloped(on(20., 6.), on(20., 30.)),
+        ];
+        for curve in &next {
+            assert!(followed(&cuts, curve, R, 5.), "{curve:?}");
+            assert!(over_the_cuts(&cuts, curve, R, 5., 1e-9), "{curve:?}");
+            // Wider than the cutter.
+            assert!(!followed(&cuts, curve, R + 1e-9, 5.), "{curve:?}");
+        }
+        // A nanometre lower than what was left, anywhere.
+        for curve in [&next[0], &next[4]] {
+            assert!(!followed(&cuts, curve, R, 5. - 1e-9), "{curve:?}");
+            assert!(!over_the_cuts(&cuts, curve, R, 5. - 1e-6, 0.));
+        }
+        // On the flank there is room, but not 5.1 of it at its foot.
+        assert!(followed(&cuts, &next[1], R, 5.));
+        assert!(!followed(&cuts, &sloped(on(15., 5.9), on(26., 17.)), R, 5.));
+        // A face needs the passes' path error between.
+        let kept = passes(&cuts);
+        let all: Vec<_> = kept.iter().collect();
+        for (height, proven) in [(5., false), (5. + 1e-6, false), (5.001, true)] {
+            let clear = follows(&all, &next[0], R, height, 100., Floor::Clear);
+            assert_eq!(clear, proven, "{height}");
+        }
+        // Without the flank; with a gap of a nanometre before it; with one
+        // beside the line by as much; with one that lies the other way.
+        let whole = sloped(on(5., 8.), on(35., 14.));
+        assert!(followed(&cuts, &whole, R, 5.));
+        for flank in [
+            None,
+            Some(sloped(on(20. + 1e-9, 11.), on(26., 17.))),
+            Some(sloped(
+                [on(20., 11.)[0] + 1e-9, on(20., 11.)[1], 11.],
+                [on(26., 17.)[0] + 1e-9, on(26., 17.)[1], 17.],
+            )),
+            Some(sloped(on(20., 17.), on(26., 11.))),
+        ] {
+            let mut cuts = cuts.clone();
+            cuts.remove(1);
+            cuts.extend(flank.map(|f| (f, FLAT)));
+            assert!(!followed(&cuts, &whole, R, 5.), "{:?}", cuts.last());
+        }
+        // Past the end of the passes by a nanometre, and before their start.
+        assert!(!followed(
+            &cuts,
+            &sloped(on(5., 8.), on(40. + 1e-9, 17.)),
+            R,
+            5.
+        ));
+        assert!(!followed(
+            &cuts,
+            &sloped(on(-1e-9, 8.), on(35., 17.)),
+            R,
+            5.
+        ));
+        assert!(!followed(&[], &whole, R, 5.));
+    }
+
+    /// Certificate 5 round a corner: any stretch of a pass's circle, up or
+    /// down it, over helices and arcs that meet; not another circle.
+    #[test]
+    fn a_stretch_of_an_arc_over_passes_of_the_same_circle_is_proven() {
+        const R: f64 = 4.;
+        const FLAT: [f64; 2] = [R, 0.];
+        let c = [20.1, -10.3];
+        let about = |from: f64, sweep: f64, z: [f64; 2]| round_about(c, 5., from, sweep, z);
+        // One quarter turn in three pieces, over the turn where angles jump.
+        let cuts = vec![
+            (about(2.6, 0.3, [11., 11.]), FLAT),
+            (about(2.9, 0.4, [11., 13.]), FLAT),
+            (about(4.2, -0.9, [13., 13.]), FLAT),
+        ];
+        for (curve, height) in [
+            (about(2.6, 1.6, [6., 11.]), 5.),
+            (about(4.2, -1.6, [8., 8.]), 5.),
+            (about(2.7, 0.1, [6., 6.]), 5.),
+            (about(3.2, 0.2, [7.5, 9.]), 5.),
+            (about(3.0, 0.1, [6.5, 7.]), 5.),
+        ] {
+            assert!(followed(&cuts, &curve, R, height), "{curve:?}");
+            assert!(over_the_cuts(&cuts, &curve, R, height, 1e-9), "{curve:?}");
+            assert!(!followed(&cuts, &curve, R + 1e-9, height), "{curve:?}");
+        }
+        for (why, curve) in [
+            ("too low at one end", about(2.6, 1.6, [8. - 1e-9; 2])),
+            ("past the end", about(2.6, 1.6 + 1e-9, [6., 11.])),
+            ("before the start", about(2.6 - 1e-9, 1.6, [6., 11.])),
+            ("the long way round", about(2.6, 1.6 - TAU, [8., 8.])),
+            (
+                "a wider circle",
+                round_about(c, 5. + 1e-9, 2.7, 0.1, [8., 8.]),
+            ),
+            (
+                "another centre",
+                round_about([c[0], c[1] + 1e-9], 5., 2.7, 0.1, [8., 8.]),
+            ),
+        ] {
+            assert!(!followed(&cuts, &curve, R, 5.), "{why}");
+        }
+        // The chord of a stretch lies on no pass.
+        let (a, b) = (cuts[0].0.start(), cuts[0].0.end());
+        assert!(!followed(
+            &cuts,
+            &sloped([a[0], a[1], 8.], [b[0], b[1], 8.]),
+            R,
+            5.
+        ));
+        // Down a helix of three turns, the last of them flat: a plunge at its
+        // start finds what the lowest turn left.
+        let helix = vec![
+            (round_about(c, 5., 0.4, 3. * TAU, [20., 11.]), FLAT),
+            (round_about(c, 5., 0.4, TAU, [11., 11.]), FLAT),
+        ];
+        let start = round_about(c, 5., 0.4, 1., [0., 0.]).start();
+        let down = |z: f64| sloped([start[0], start[1], 30.], [start[0], start[1], z]);
+        assert!(followed(&helix, &down(6.), R, 5.));
+        assert!(!followed(&helix, &down(5.9), R, 5.));
+        let turn = |z| round_about(c, 5., 0.4, -TAU, z);
+        assert!(followed(&helix, &turn([6., 7.]), R, 5.));
+        assert!(!followed(&helix[..1], &turn([6., 6.]), R, 5.));
+        assert!(followed(&helix[..1], &turn([9., 9.]), R, 5.));
+
+        // An arc whose declared end lies off its circle, as far as a motion
+        // may have it, ends there: another that ends in the same point is
+        // held by it, and nothing else is.
+        let off = |curve: Curve, by: f64| {
+            let Curve::Arc {
+                start,
+                mut end,
+                center,
+                plane,
+                sweep_rad,
+            } = curve
+            else {
+                unreachable!()
+            };
+            end[0] += by;
+            Curve::Arc {
+                start,
+                end,
+                center,
+                plane,
+                sweep_rad,
+            }
+        };
+        let end = (off(about(2.6, 1., [11., 11.]), 1e-6), FLAT);
+        let part = about(3.1, 0.5, [6., 6.]);
+        assert!(followed(
+            std::slice::from_ref(&end),
+            &off(part.clone(), 1e-6),
+            R,
+            5.
+        ));
+        assert!(!followed(
+            std::slice::from_ref(&end),
+            &off(part, 2e-6),
+            R,
+            5.
+        ));
+    }
+
+    /// A cutter that is not flat leaves its corner: what is over its pass is
+    /// empty from where it first has its full width.
+    #[test]
+    fn a_rounded_cutters_pass_counts_from_its_full_width() {
+        const R: f64 = 4.;
+        let level = |z: f64| sloped([0., 0., z], [30., 0., z]);
+        for full in [R, 1., 2.5] {
+            let cuts = [(level(20.), [R, full])];
+            // Levels of 6 under flutes of 6 and the corner.
+            assert!(followed(&cuts, &level(14.), R, 6. + full), "{full}");
+            assert!(over_the_cuts(&cuts, &level(14.), R, 6. + full, 1e-9));
+            assert!(!followed(&cuts, &level(14.), R, 6. + full - 1e-9), "{full}");
+            // A slimmer section would clear the corner where it stands; the
+            // proof does not say so.
+            assert!(!followed(&cuts, &level(14.), 1., 6.), "{full}");
+        }
+        // No pass at all of one that goes straight down, or stays in place.
+        let down = sloped([0., 0., 9.], [0., 0., 2.]);
+        assert!(ClearedPass::from_motion(&motion(down), R, 0., 1e-5).is_none());
+        let upright = Curve::Arc {
+            start: [0., 0., 9.],
+            end: [4., 0., 5.],
+            center: [4., 0., 9.],
+            plane: Plane::Xz,
+            sweep_rad: -FRAC_PI_2,
+        };
+        assert!(ClearedPass::from_motion(&motion(upright.clone()), R, 0., 1e-5).is_none());
+        assert!(!followed(&[(level(0.), [R, 0.])], &upright, 1., 50.));
+    }
+
+    /// The moves a contour makes over its holding tabs, on straights and round
+    /// corners, at every level: each is over what the level before left at
+    /// that point of the loop, however high the tab and however its flank cuts
+    /// a corner's arc into pieces. A loop at an angle, so that no coordinate
+    /// is a round number.
+    #[test]
+    fn every_move_over_tabs_follows_the_level_above() {
+        use crate::{
+            pocket::Stroke,
+            profiles::{TabPlan, tabbed_loop},
+        };
+        const R: f64 = 4.;
+        const FLUTES: f64 = 10.;
+        let quarter = R * FRAC_PI_2;
+        for tilt in [0., 0.4] {
+            let turned = |x: f64, y: f64| {
+                let (s, c) = f64::sin_cos(tilt);
+                [50.3 + c * x - s * y, 41.7 + s * x + c * y]
+            };
+            let straight = |a: Point, b: Point| Stroke {
+                a: turned(a[0], a[1]),
+                b: turned(b[0], b[1]),
+                arc: None,
+            };
+            let corner = |a: Point, b: Point, c: Point| Stroke {
+                a: turned(a[0], a[1]),
+                b: turned(b[0], b[1]),
+                arc: Some((turned(c[0], c[1]), FRAC_PI_2)),
+            };
+            // Round a 40 x 20 part, the cutter's radius off it.
+            let ring = [
+                straight([-20., -14.], [20., -14.]),
+                corner([20., -14.], [24., -10.], [20., -10.]),
+                straight([24., -10.], [24., 10.]),
+                corner([24., 10.], [20., 14.], [20., 10.]),
+                straight([20., 14.], [-20., 14.]),
+                corner([-20., 14.], [-24., 10.], [-20., 10.]),
+                straight([-24., 10.], [-24., -10.]),
+                corner([-24., -10.], [-20., -14.], [-20., -10.]),
+            ];
+            // In the middle of a side and of a corner, and of two corners.
+            let second = 60. + 1.5 * quarter;
+            let places = [
+                vec![20., second],
+                vec![40. + quarter / 2., 100. + 2.5 * quarter],
+            ];
+            for centers in &places {
+                for high in [3., 6., 9., 12.] {
+                    for ramp in [true, false] {
+                        for step in [5., 8., 10.] {
+                            let plan = TabPlan {
+                                top: 2. + high,
+                                half: 2. + R,
+                                ramp,
+                                centers: vec![centers.clone()],
+                            };
+                            let mut cuts: Vec<(Curve, [f64; 2])> = vec![];
+                            let (mut z, mut asked) = (26., 0);
+                            while z > 2. {
+                                z = f64::max(z - step, 2.);
+                                let moves =
+                                    tabbed_loop(&ring, z, z, Some((&plan, centers)), &[]).unwrap();
+                                let what = format!("{high} high, ramp {ramp}, Z{z} of {step}");
+                                for (curve, _) in &moves {
+                                    let tip = curve.start()[2].min(curve.end()[2]);
+                                    // Over the stock's top there is nothing.
+                                    if tip + FLUTES < 26. {
+                                        asked += 1;
+                                        assert!(
+                                            followed(&cuts, curve, R, FLUTES),
+                                            "{what}: {curve:?}"
+                                        );
+                                    }
+                                }
+                                cuts.extend(moves.into_iter().map(|(c, _)| (c, [R, 0.])));
+                            }
+                            assert!(asked >= 8, "{asked}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whatever certificate 5 proves was emptied: random passes along one line
+    /// or one circle and some a little off it, level and sloped, flat and
+    /// rounded, against moves along the same, point by point.
+    #[test]
+    fn what_follows_a_path_was_emptied_there() {
+        let mut state = 0x0fed_cba9_8765_4321_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut yes, mut no) = ([0; 2], [0; 2]);
+        for round in 0..400 {
+            let curved = round % 2 == 1;
+            let origin = [20. + 10. * next(), 20. + 10. * next()];
+            let heading = TAU * next();
+            let rho = 3. + 6. * next();
+            // The place `s` mm along the way, `off` to its left.
+            let curve = |from: f64, to: f64, off: f64, z: [f64; 2]| {
+                if curved {
+                    let (start, sweep) = (heading + from / rho, (to - from) / rho);
+                    round_about(origin, rho + off, start, sweep, z)
+                } else {
+                    let (s, c) = heading.sin_cos();
+                    let at = |t: f64, z: f64| {
+                        [origin[0] + t * c - off * s, origin[1] + t * s + off * c, z]
+                    };
+                    sloped(at(from, z[0]), at(to, z[1]))
+                }
+            };
+            let mut cuts = vec![];
+            // Joined end to end over the whole way, or any stretches of it.
+            let joined = next() < 0.6;
+            let (mut from, mut z) = (0., 5. + 3. * next());
+            for _ in 0..2 + (next() * 5.) as usize {
+                let (to, end) = (from + 2. + 6. * next(), 5. + 3. * next());
+                let ends = if next() < 0.4 { [z, z] } else { [z, end] };
+                let full = if next() < 0.3 { 1. } else { 0. };
+                let off = if next() < 0.15 {
+                    [1e-9, -1e-6, 1e-3, 0.4][(4. * next()) as usize]
+                } else {
+                    0.
+                };
+                let r = if next() < 0.9 { 3. } else { 2.5 };
+                let cut = if next() < 0.5 {
+                    curve(from, to, off, ends)
+                } else {
+                    curve(to, from, off, [ends[1], ends[0]])
+                };
+                cuts.push((cut, [r, full]));
+                from = if joined { to } else { 20. * next() };
+                z = if joined { ends[1] } else { 5. + 3. * next() };
+            }
+            for _ in 0..12 {
+                let (a, l) = (18. * next(), 1. + 9. * next());
+                let z = [1. + 4.5 * next(), 1. + 4.5 * next()];
+                let way = if next() < 0.5 { [a, a + l] } else { [a + l, a] };
+                let m = curve(way[0], way[1], 0., z);
+                let radius = [3., 2.5, 2.][(3. * next()) as usize];
+                if followed(&cuts, &m, radius, 4.) {
+                    yes[usize::from(curved)] += 1;
+                    assert!(
+                        over_the_cuts(&cuts, &m, radius, 4., 1e-9),
+                        "{m:?} of {radius} over {cuts:?}"
+                    );
+                } else {
+                    no[usize::from(curved)] += 1;
+                }
+            }
+        }
+        assert!(
+            yes.iter().chain(&no).all(|n| *n > 100),
+            "{yes:?} proven, {no:?} not"
+        );
+    }
 }
