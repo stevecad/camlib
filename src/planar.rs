@@ -1102,13 +1102,36 @@ impl PreparedRegion {
         if !clipper.execute(ClipType::Difference, FillRule::NonZero, &mut closed, None) {
             return Err("integer sweep difference failed".into());
         }
-        self.integer_result(
-            closed,
-            "clipper2_rust_1.2.0_chorded",
-            self.definition.boundary_error_mm + tolerance,
-            chord,
-            grid,
-        )
+        let error = self.definition.boundary_error_mm + tolerance;
+        let backend = "clipper2_rust_1.2.0_chorded";
+        let refusal = match self.integer_result(closed.clone(), backend, error, chord, grid) {
+            Ok(left) => return Ok(left),
+            Err(refusal) => refusal,
+        };
+        // Two sweeps that meet exactly (a channel as wide as a whole number of
+        // passes, #729) leave the slivers between their outlines' chords:
+        // triangles too small to be a region's boundary. Each sweep's outline
+        // is inside its circle by `SWEEP_SAGITTA` of its radius and the grid
+        // units above, so what is thinner than two of that is not known to be
+        // left standing. Only a result that cannot be built with them is
+        // taken without them (`open_slivers`), its error that much more.
+        let widest = chains.iter().map(|c| c.1).fold(0., f64::max);
+        let half = SWEEP_SAGITTA * widest + 4. * grid;
+        for times in [1., 1.5, 2.] {
+            if cancel.is_cancelled() {
+                return Err("sweep subtraction cancelled".into());
+            }
+            let width = times * half;
+            let opened = open_slivers(&closed, width / grid);
+            if let Ok(mut left) = self.integer_result(opened, backend, error + width, chord, grid) {
+                left.report.diagnostics.push(format!(
+                    "slivers thinner than {} mm between the sweeps' outlines left out",
+                    2. * width
+                ));
+                return Ok(left);
+            }
+        }
+        Err(refusal)
     }
     fn integer_boolean_prepared(
         &self,
@@ -1616,6 +1639,23 @@ fn absorb_short_edges(paths: &mut Paths64, limit: f64, reach: f64) {
             }
         }
     }
+}
+
+/// `paths` without what is thinner than two of `units`: shrunk by them and
+/// grown back (the morphological opening), corners mitred, so that a corner
+/// that stays comes back where it was.
+fn open_slivers(paths: &Paths64, units: f64) -> Paths64 {
+    let by = |paths: &Paths64, delta: f64| {
+        clipper2_rust::inflate_paths_64(
+            paths,
+            delta,
+            clipper2_rust::JoinType::Miter,
+            clipper2_rust::EndType::Polygon,
+            2.,
+            0.,
+        )
+    };
+    by(&by(paths, -units), units)
 }
 
 /// Drop the holes (negative paths) smaller than `below_mm2`.

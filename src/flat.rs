@@ -4218,11 +4218,7 @@ fn level_loops(
             Ok(())
         };
         let mut d = 0.;
-        let mut eroded = prepared
-            .offset_prepared(d)
-            .map_err(|e| format!("flat-area loop offset: {e}"))?
-            .into_parts()
-            .1;
+        let mut eroded = offset_clear_of_lines(&prepared, d, guard)?;
         while !eroded.definition().components.is_empty() {
             if cancel.is_cancelled() {
                 return Err("flat-area planning cancelled".into());
@@ -4256,11 +4252,7 @@ fn level_loops(
             if next_depth <= d {
                 return Err("flat-area offset depth cannot advance by the stepover".into());
             }
-            let next = prepared
-                .offset_prepared(next_depth)
-                .map_err(|e| format!("flat-area loop offset: {e}"))?
-                .into_parts()
-                .1;
+            let next = offset_clear_of_lines(&prepared, next_depth, guard)?;
             if stepover > r && !next.definition().components.is_empty() {
                 // With the stepover above the radius, points deeper than
                 // d + r but shallower than the next ring at d + stepover are
@@ -4277,22 +4269,14 @@ fn level_loops(
                 // their ray to the boundary. At a stepover at or below the
                 // radius no interval is deeper than d + r before the next
                 // ring, so this never fires.
-                let shallow = prepared
-                    .offset_prepared(d + r - guard)
-                    .map_err(|e| format!("flat-area loop offset: {e}"))?
-                    .into_parts()
-                    .1;
+                let shallow = offset_clear_of_lines(&prepared, d + r - guard, guard)?;
                 let band = shallow
                     .boolean_prepared(&next, Boolean::Difference)
                     .map_err(|e| format!("flat-area loop offset: {e}"))?
                     .into_parts()
                     .1;
                 if !band.definition().components.is_empty() {
-                    let reach = next
-                        .offset_prepared(-r)
-                        .map_err(|e| format!("flat-area loop offset: {e}"))?
-                        .into_parts()
-                        .1;
+                    let reach = offset_clear_of_lines(&next, -r, guard)?;
                     let gap = band
                         .boolean_prepared(&reach, Boolean::Difference)
                         .map_err(|e| format!("flat-area loop offset: {e}"))?
@@ -4300,11 +4284,7 @@ fn level_loops(
                         .1;
                     if !gap.definition().components.is_empty() {
                         let half = d + stepover / 2.;
-                        let mid = prepared
-                            .offset_prepared(half)
-                            .map_err(|e| format!("flat-area loop offset: {e}"))?
-                            .into_parts()
-                            .1;
+                        let mid = offset_clear_of_lines(&prepared, half, guard)?;
                         if !mid.definition().components.is_empty() {
                             collect(&mid, half, None)?;
                         }
@@ -4328,11 +4308,7 @@ fn level_loops(
                     "flat-area remaining floor cannot be resolved within the erosion limit".into(),
                 );
             }
-            let eroded = prepared
-                .offset_prepared(step)
-                .map_err(|e| format!("flat-area loop offset: {e}"))?
-                .into_parts()
-                .1;
+            let eroded = offset_clear_of_lines(&prepared, step, guard)?;
             collect(&eroded, step, Some(core + r))?;
             core = step;
         }
@@ -4393,6 +4369,29 @@ fn level_loops(
     Ok(groups)
 }
 
+/// `region` offset by `depth` (positive: eroded). Where the loops from two
+/// sides meet exactly at that depth, the offset is a line there, which the
+/// kernel returns as a boundary that touches itself and refuses (#729): the
+/// offset is then taken up to three guards (16 tolerances each) deeper, where
+/// the line is gone. A ring that much further in leaves nothing between it and
+/// the ring before that the disk does not reach, up to those guards, and what
+/// it does not hold (the line) is a strip `uncovered` leaves out or a ring at
+/// half a stepover takes, as for any offset that pinched off.
+fn offset_clear_of_lines(
+    region: &crate::planar::PreparedRegion,
+    depth: f64,
+    guard: f64,
+) -> Result<crate::planar::PreparedRegion, String> {
+    let refusal = match region.offset_prepared(depth) {
+        Ok(offset) => return Ok(offset.into_parts().1),
+        Err(refusal) => refusal,
+    };
+    (1..=3)
+        .find_map(|k| region.offset_prepared(depth + k as f64 * guard).ok())
+        .map(|offset| offset.into_parts().1)
+        .ok_or_else(|| format!("flat-area loop offset: {refusal}"))
+}
+
 /// The points of `prepared` deeper than `depth` (the reach of the rings cut
 /// so far), or `None` when there are none: the offset by `depth` plus the
 /// tolerance, without what is only the kernel's picture of a line
@@ -4406,11 +4405,7 @@ fn uncovered(
     tolerance: f64,
     guard: f64,
 ) -> Result<Option<crate::planar::PreparedRegion>, String> {
-    let deeper = prepared
-        .offset_prepared(depth + tolerance)
-        .map_err(|e| format!("flat-area loop offset: {e}"))?
-        .into_parts()
-        .1;
+    let deeper = offset_clear_of_lines(prepared, depth + tolerance, guard)?;
     without_slivers(deeper, guard)
 }
 
@@ -4430,19 +4425,11 @@ fn without_slivers(
         return Ok(None);
     }
     let e = region.definition().boundary_error_mm + guard;
-    let core = region
-        .offset_prepared(e)
-        .map_err(|e| format!("flat-area loop offset: {e}"))?
-        .into_parts()
-        .1;
+    let core = offset_clear_of_lines(&region, e, guard)?;
     if core.definition().components.is_empty() {
         return Ok(None);
     }
-    let opened = core
-        .offset_prepared(-e)
-        .map_err(|e| format!("flat-area loop offset: {e}"))?
-        .into_parts()
-        .1;
+    let opened = offset_clear_of_lines(&core, -e, guard)?;
     Ok((!opened.definition().components.is_empty()).then_some(opened))
 }
 
