@@ -420,9 +420,7 @@ class FlatBlocksTest(unittest.TestCase):
             for floors in ((), self.trims(grid, grid, heights, 8)):
                 with self.subTest(name, floors=bool(floors)):
                     moves = []
-                    report = self.run_flat(
-                        grid, grid, heights, diameter=8, stepover=1, moves=moves, floors=floors
-                    )
+                    report = self.run_flat(grid, grid, heights, diameter=8, stepover=1, moves=moves, floors=floors)
                     self.assertEqual(report["runs_completed"], report["runs"])
                     # (A cutter of 8 fits in none of them, down at 2.)
                     self.assertFalse([place for place in report.get("unreached", ()) if place["z_mm"] == 8])
