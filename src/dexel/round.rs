@@ -31,6 +31,13 @@
 //! ways `B - H` is linear, and the stretches must cover the way from end to
 //! end, to the last digits of the coordinates.
 //!
+//! A tool square to the line has nothing round it but air from the greatest
+//! distance on that the stock's material is from the line: a place `h` along
+//! the tool is at least `h` from it. So a section is clear too wherever its
+//! bottom is no lower than that. (A bar's cells show it a little thicker than
+//! it is, and the shank of a tool cut in to the end of its flutes stands right
+//! on it.)
+//!
 //! Angles are compared as arc lengths at the stock's farthest place from the
 //! line, so that no place in the stock is off by more than the digits allow,
 //! and passes a whole turn apart are at one place.
@@ -39,28 +46,24 @@
 //!
 //! A run without a machine tells a straight move of the joints in pieces with
 //! a straight tip line each and the tool turning evenly (law P2,
-//! `rotary::Writer`), within a stated tolerance of it. The way compared is the
-//! joints' own, as one arc is compared with another and not its chords: a
-//! pass and a section on it share that error. What it does to the height
-//! matters, for two moves cut in different pieces dip differently. With the
-//! turn `d` of a piece from `(r0, u0)` to `(r1, u1)` (height and side), the
-//! straight tip is off the joints' place by at most
+//! `rotary::Writer`), within a stated tolerance of it. The planned motion is
+//! the joints' (`docs/multi-axis.md` 7.1), so the way compared is theirs: a
+//! pass and a section on one way share that error, as those on one arc do
+//! (certificate 1 there), however either is cut in pieces. A piece that is
+//! farther from the joints' move than the run states is not told here. With
+//! its turn `d` from `(r0, u0)` to `(r1, u1)` (height and side), it is off by
+//! at most
 //!
 //! ```text
-//! down    r d^2 / 8                       (the chord's dip; inward only)
-//! up/down d |u1 - u0| / 4 + |u| d^3 / 62
-//! aside   |u| d^2 / 8 + d |r1 - r0| / 4 + r d^3 / 62
+//! along the tool   r d^2 / 8 + d |u1 - u0| / 4 + |u| d^3 / 62
+//! aside            |u| d^2 / 8 + d |r1 - r0| / 4 + r d^3 / 62
 //! ```
 //!
 //! since on `s` in `[0, 1]`: `s (1 - s) <= 1/4`, and
 //! `|s sin((1 - s) d) - (1 - s) sin(s d)| <= d^3 max s (1 - s) |2 s - 1| / 6 =
-//! d^3 / (36 sqrt 3)`. A move that is aside by more than the run's stated
-//! tolerance is not told here. `H` is taken higher by `up`, `B` lower by
-//! `down` and `up`; but not where two such pieces have the same two ends: there
-//! the way from one tip to the other is linear and at both ends along the
-//! tool, and in between it is no longer than at the longer end, so a tip that
-//! is `h` lower at the ends is never more than `h` lower.
-use super::DexelStock;
+//! d^3 / (36 sqrt 3)`. Neither is more than the `((r + |u|) d^2 +
+//! 2 (|r1 - r0| + |u1 - u0|) d) / 8` that `rotary::Writer` cuts them by.
+use super::{DexelStock, blank::DexelBlank};
 use crate::{
     kinematics::PoseMove,
     motion::Vec3,
@@ -96,11 +99,8 @@ pub(super) struct Way {
     ends: [Vec3; 2],
     /// The tip's height along the tool there.
     tip: [f64; 2],
-    /// How far the true tip may be over and under that between the ends.
-    up: f64,
-    down: f64,
-    /// Every joint moves in proportion (law P4), or the tip runs straight (P2).
-    joints: bool,
+    /// Whether the tool is square to the line, or along it.
+    square: bool,
 }
 impl Way {
     fn length(&self) -> f64 {
@@ -112,7 +112,7 @@ impl Way {
 #[derive(Clone, Debug)]
 pub(crate) struct RoundPass {
     way: Way,
-    /// Empty from here up at its two ends (but for `way.up`).
+    /// Empty from here up at its two ends.
     from: [f64; 2],
     radius: f64,
 }
@@ -135,10 +135,12 @@ enum Kind {
 #[derive(Clone, Debug)]
 pub(super) struct Round {
     axis: RoundAxis,
-    /// How far aside of the joints' way a move told by its tip may be.
-    aside_mm: f64,
+    /// How far from the joints' move one told by its tip may be.
+    apart_mm: f64,
     /// The stock's farthest place from the line.
     reach: f64,
+    /// No material is farther from it than this.
+    outer: f64,
     roots: Vec<Arc<Node>>,
     count: usize,
     /// The longest any pass turned (as an arc length).
@@ -146,14 +148,29 @@ pub(super) struct Round {
 }
 
 impl Round {
-    fn new(axis: RoundAxis, aside_mm: f64, stock: &DexelStock) -> Self {
+    fn new(axis: RoundAxis, apart_mm: f64, outer: Option<f64>, stock: &DexelStock) -> Self {
         let ends = [stock.spec().min_mm, stock.spec().max_mm];
         let reach = (0..8usize)
             .map(|c| axis.locate(std::array::from_fn(|k| ends[(c >> k) & 1][k]))[2])
             .fold(1., f64::max);
+        let bar = match &stock.spec().blank {
+            Some(DexelBlank::RoundBar {
+                axis: bar,
+                point_mm,
+                radius_mm,
+            }) => {
+                let mut along = [0.; 3];
+                along[*bar as usize] = 1.;
+                let same = 1. - dot(along, axis.direction()).abs() <= f64::EPSILON
+                    && axis.locate(*point_mm)[2] <= last_digits(reach);
+                same.then_some(*radius_mm)
+            }
+            _ => None,
+        };
         Self {
+            outer: outer.or(bar).map_or(reach, |r| r.min(reach)),
             axis,
-            aside_mm,
+            apart_mm,
             reach,
             roots: vec![],
             count: 0,
@@ -183,17 +200,9 @@ impl Round {
                     dot(p, self.axis.outward(t)),
                 ]
             });
-            let (mut up, mut down) = (0., 0.);
-            if !about.joints {
-                let d = about.turn.abs();
-                let (r, u) = (a[2].abs().max(b[2].abs()), a[1].abs().max(b[1].abs()));
-                let cube = d * d * d / 62.;
-                let aside = u * d * d / 8. + d * (b[2] - a[2]).abs() / 4. + r * cube;
-                if aside > self.aside_mm {
-                    return None;
-                }
-                up = d * (b[1] - a[1]).abs() / 4. + u * cube;
-                down = r * d * d / 8. + up;
+            let d = about.turn.abs();
+            if !about.joints && apart(a, b, d) > self.apart_mm {
+                return None;
             }
             return Some(Way {
                 ends: [
@@ -201,9 +210,7 @@ impl Round {
                     [b[0], b[1], turns[1] * self.reach],
                 ],
                 tip: [a[2], b[2]],
-                up,
-                down,
-                joints: about.joints,
+                square: true,
             });
         }
         // Along the line.
@@ -235,9 +242,7 @@ impl Round {
                 [end, 0., turns[1] * self.reach],
             ],
             tip: [dot(p, from.axis), dot(q, from.axis)],
-            up: 0.,
-            down: 0.,
-            joints: true,
+            square: false,
         })
     }
 
@@ -308,6 +313,10 @@ impl Round {
         let whole = TAU * self.reach;
         let highest = bottom[0].max(bottom[1]) + last;
         let mut proven: Vec<[f64; 2]> = vec![];
+        if way.square {
+            let over = bottom.map(|b| b - self.outer + last);
+            proven.extend(positive([0., 1.], over));
+        }
         // Passes begin in the first turn: this way's turns that may meet one.
         let (lo, hi) = (
             way.ends[0][2].min(way.ends[1][2]),
@@ -335,8 +344,8 @@ impl Round {
                 }
                 match &node.kind {
                     Kind::Branch([left, right]) => stack.extend([left.as_ref(), right.as_ref()]),
-                    Kind::Leaf(pass) if radius <= pass.radius => {
-                        proven.extend(over(pass, way, ends, bottom, last));
+                    Kind::Leaf(pass) if radius <= pass.radius && way.square == pass.way.square => {
+                        proven.extend(over(pass, ends, bottom, last));
                     }
                     Kind::Leaf(_) => {}
                 }
@@ -360,16 +369,21 @@ impl Round {
     }
 }
 
+/// How far a piece with a straight tip, turning by `d` from `a` to `b` (along
+/// the line, side, height), may be from the joints' move between them.
+fn apart(a: Vec3, b: Vec3, d: f64) -> f64 {
+    let (r, u) = (a[2].abs().max(b[2].abs()), a[1].abs().max(b[1].abs()));
+    let (climb, across) = ((b[2] - a[2]).abs(), (b[1] - a[1]).abs());
+    let cube = d * d * d / 62.;
+    let along = r * d * d / 8. + d * across / 4. + u * cube;
+    let aside = u * d * d / 8. + d * climb / 4. + r * cube;
+    along.max(aside)
+}
+
 /// The part of a way (its ends a number of whole turns on, `ends`) that lies
 /// on the pass's own with its bottom, from `bottom[0]` to `bottom[1]`, no lower than the pass
 /// emptied.
-fn over(
-    pass: &RoundPass,
-    way: &Way,
-    ends: [Vec3; 2],
-    bottom: [f64; 2],
-    last: f64,
-) -> Option<[f64; 2]> {
+fn over(pass: &RoundPass, ends: [Vec3; 2], bottom: [f64; 2], last: f64) -> Option<[f64; 2]> {
     let [a, b] = pass.way.ends;
     let length = pass.way.length();
     let unit = sub(b, a).map(|v| v / length);
@@ -398,18 +412,20 @@ fn over(
         }
         t
     };
-    let same = |x: f64, y: f64| (x - y).abs() <= last;
-    let alike = way.joints == pass.way.joints
-        && (same(at[0], 0.) && same(at[1], length) || same(at[1], 0.) && same(at[0], length));
-    let apart = if alike { 0. } else { pass.way.up + way.down };
     let clear = t.map(|t| {
         let k = ((at[0] + t * run) / length).clamp(0., 1.);
         let emptied = pass.from[0] + k * (pass.from[1] - pass.from[0]);
         let b = bottom[0] + t * (bottom[1] - bottom[0]);
-        b - emptied - apart + last_digits(b.abs().max(emptied.abs()))
+        b - emptied + last_digits(b.abs().max(emptied.abs()))
     });
-    let zero = || t[0] + (t[1] - t[0]) * (clear[0] / (clear[0] - clear[1]));
-    match clear.map(|c| c >= 0.) {
+    positive(t, clear)
+}
+
+/// The part of `t` where what runs in a straight line from `v[0]` at its start
+/// to `v[1]` at its end is not negative.
+fn positive(t: [f64; 2], v: [f64; 2]) -> Option<[f64; 2]> {
+    let zero = || t[0] + (t[1] - t[0]) * (v[0] / (v[0] - v[1]));
+    match v.map(|v| v >= 0.) {
         [true, true] => Some(t),
         [true, false] => Some([t[0], zero()]),
         [false, true] => Some([zero(), t[1]]),
@@ -419,12 +435,14 @@ fn over(
 
 impl DexelStock {
     /// The moves to come turn about `axis` (stock coordinates), within
-    /// `aside_mm` of straight joint moves where they are told by their tips.
-    /// What was emptied about the same line before stays known.
-    pub(crate) fn turns_about(&mut self, axis: RoundAxis, aside_mm: f64) {
+    /// `apart_mm` of straight joint moves where they are told by their tips.
+    /// What was emptied about the same line before stays known. `outer_mm`:
+    /// the material's greatest distance from it, where the caller knows it
+    /// better than the stock's own blank tells.
+    pub(crate) fn turns_about(&mut self, axis: RoundAxis, apart_mm: f64, outer_mm: Option<f64>) {
         match &mut self.round {
-            Some(round) if round.axis == axis => round.aside_mm = aside_mm,
-            _ => self.round = Some(Round::new(axis, aside_mm, self)),
+            Some(round) if round.axis == axis => round.apart_mm = apart_mm,
+            _ => self.round = Some(Round::new(axis, apart_mm, outer_mm, self)),
         }
     }
     /// Whether what turned with the part before holds a section of the tool
@@ -464,7 +482,7 @@ mod tests {
         stock::NEVER,
     };
 
-    const ASIDE: f64 = 1.25e-3;
+    const APART: f64 = 1.25e-3;
 
     /// Along X through (0, 2, -3).
     fn axis() -> RoundAxis {
@@ -482,7 +500,7 @@ mod tests {
             "max_mm": [60., 42., 37.], "cell_size_mm": 2., "max_rays": 1_000_000, "max_intervals": 4_000_000,
         }))
         .unwrap();
-        Round::new(axis(), ASIDE, &DexelStock::new(spec).unwrap())
+        Round::new(axis(), APART, None, &DexelStock::new(spec).unwrap())
     }
     fn at(x: f64, turn: f64, r: f64, side: f64) -> Station {
         Station { x, turn, r, side }
@@ -550,12 +568,13 @@ mod tests {
         for turns in [-2., 0., 1.] {
             assert!(all(&below(8., 0., turns), 4., 10.));
         }
-        // As deep as the flutes: only what is cut in the same pieces.
-        assert!(!below(10., 0., 0.).iter().any(|p| holds(&round, p, 4., 10.)));
-        let same = chain(at(10., -0.4, 22., 0.), at(35., 0.9, 22., 0.), 41);
-        assert!(same.iter().all(|p| holds(&round, p, 4., 10.)));
-        let deeper = chain(at(10., -0.4, 21.99, 0.), at(35., 0.9, 21.99, 0.), 41);
-        assert!(!deeper.iter().any(|p| holds(&round, p, 4., 10.)));
+        // As deep as the flutes, and no deeper.
+        assert!(all(&below(10., 0., 0.), 4., 10.));
+        assert!(
+            !below(10. + 1e-6, 0., 0.)
+                .iter()
+                .any(|p| holds(&round, p, 4., 10.))
+        );
         // A nanometre beside it, or wider: not proven.
         assert!(
             !below(8., 1e-6, 0.)
@@ -579,6 +598,21 @@ mod tests {
         // Past its end.
         let past = tip(at(10., -0.4, 24., 0.), at(9.5, -0.426, 24., 0.));
         assert!(!holds(&round, &past, 4., 10.));
+    }
+
+    #[test]
+    fn outside_the_bar_there_is_nothing() {
+        let mut round = round();
+        round.outer = 40.;
+        let at_depth = |r: f64| tip(at(10., 0., r, 2.), at(20., 0.02, r, 2.));
+        // To the end of the flutes in the bar, and a hair deeper.
+        assert!(holds(&round, &at_depth(30.), 9., 10.));
+        assert!(!holds(&round, &at_depth(30. - 1e-6), 9., 10.));
+        // Down a ramp: over the bar first, then where a level was cut.
+        let ramp = tip(at(10., 0., 32., 2.), at(20., 0.02, 28., 2.));
+        assert!(!holds(&round, &ramp, 4., 10.));
+        cut(&mut round, &at_depth(33.), 4., 0.);
+        assert!(holds(&round, &ramp, 4., 10.));
     }
 
     #[test]
@@ -607,9 +641,9 @@ mod tests {
             cut(&mut round, &p, 4., 4.);
         }
         let low = |by: f64| chain(at(10., 0., 36. - by, 0.), at(40., 0.5, 30. - by, 0.), 37);
-        // The ball's full width begins 4 up: 6 less the dip of a piece.
-        assert!(low(5.99).iter().all(|p| holds(&round, p, 4., 10.)));
-        assert!(!low(6.01).iter().any(|p| holds(&round, p, 4., 10.)));
+        // The ball's full width begins 4 up.
+        assert!(low(6.).iter().all(|p| holds(&round, p, 4., 10.)));
+        assert!(!low(6. + 1e-6).iter().any(|p| holds(&round, p, 4., 10.)));
         // A level way under it is clear only where the ramp was low enough.
         let level = chain(at(10., 0., 28., 0.), at(40., 0.5, 28., 0.), 60);
         let clear: Vec<bool> = level.iter().map(|p| holds(&round, p, 4., 10.)).collect();
@@ -618,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn the_straight_tip_is_no_farther_from_the_joint_move_than_stated() {
+    fn a_straight_tip_is_no_farther_from_the_joint_move_than_stated() {
         let axis = axis();
         let mut state = 7u64;
         let mut random = |lo: f64, hi: f64| {
@@ -628,7 +662,7 @@ mod tests {
             lo + (hi - lo) * ((state >> 33) as f64 / (1u64 << 31) as f64)
         };
         let round = Round {
-            aside_mm: 1e3,
+            apart_mm: 1e3,
             ..round()
         };
         for _ in 0..400 {
@@ -645,11 +679,9 @@ mod tests {
                 a.side + random(-3., 3.),
             );
             let pose = tip(a, b);
-            let way = round.way(&pose).unwrap();
-            let d = (b.turn - a.turn).abs();
-            let r = a.r.abs().max(b.r.abs());
-            let u = a.side.abs().max(b.side.abs());
-            let aside = u * d * d / 8. + d * (b.r - a.r).abs() / 4. + r * d * d * d / 62.;
+            assert!(round.way(&pose).is_some());
+            let [p, q] = [a, b].map(|s| [s.x, s.side, s.r]);
+            let most = apart(p, q, (b.turn - a.turn).abs());
             for k in 0..=50 {
                 let s = k as f64 / 50.;
                 let (true_tip, on) = (pose.pose(s).unwrap().tip, a.toward(&b, s));
@@ -659,10 +691,9 @@ mod tests {
                     dot(off, axis.round(on.turn)),
                 );
                 assert!(
-                    up <= way.up + 1e-9 && -up <= way.down + 1e-9,
-                    "{up} {way:?}"
+                    up.abs().max(side.abs()) <= most + 1e-9,
+                    "{up} {side} {most}"
                 );
-                assert!(side.abs() <= aside + 1e-9, "{side} {aside}");
                 assert!(dot(off, axis.direction()).abs() < 1e-9);
             }
         }

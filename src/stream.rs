@@ -1313,9 +1313,9 @@ impl StreamProducer {
     }
     /// The moves to come turn about a line of the solid stock
     /// (`DexelStock::turns_about`).
-    pub(crate) fn turns_about(&mut self, axis: crate::rotary::RoundAxis, aside_mm: f64) {
+    pub(crate) fn turns_about(&mut self, axis: crate::rotary::RoundAxis, apart_mm: f64) {
         if let RunStock::Dexel(stock) = &mut self.state.stock {
-            stock.turns_about(axis, aside_mm);
+            stock.turns_about(axis, apart_mm, None);
         }
     }
     /// Prepare the native evolving-stock hierarchy for an independent

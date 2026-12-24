@@ -292,7 +292,13 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                 direction: [0., 0., 1.],
                 zero: [1., 0., 0.],
             };
-            stock.turns_about(spindle.prepare()?, self.job.tolerance_mm);
+            let widest = self
+                .turned
+                .outer_top()
+                .iter()
+                .map(|p| p[2])
+                .fold(0., f64::max);
+            stock.turns_about(spindle.prepare()?, self.job.tolerance_mm, Some(widest));
             self.milled = Some(stock);
         }
         Ok(())
