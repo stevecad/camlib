@@ -212,6 +212,7 @@ pub(crate) struct Shield {
 }
 
 /// An arc piece of a move along its chord (module note).
+#[derive(Clone, Copy)]
 pub(crate) struct ArcPiece {
     from: P2,
     by: P2,
@@ -846,8 +847,9 @@ pub(crate) struct Seated<'a> {
 }
 
 impl<'a> Seated<'a> {
-    /// As `Thread::new`; `rn`: the nose radius; `last`: the ends of the
-    /// straight cut just before. None: the seat is level.
+    /// As `Thread::new`; `rn`: the nose radius; `cuts`: what was cut just
+    /// before, from where and by how much, a line or an arc piece's chord.
+    /// None: the seat is level.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         faces: &[Vec<P2>],
@@ -855,7 +857,7 @@ impl<'a> Seated<'a> {
         path: [P2; 2],
         arc: Option<&'a ArcPiece>,
         ways: &[P2],
-        last: Option<(P2, P2)>,
+        cuts: &[(P2, P2, Option<ArcPiece>)],
         rn: f64,
         guard: f64,
     ) -> Option<Self> {
@@ -863,21 +865,29 @@ impl<'a> Seated<'a> {
             return None;
         }
         let still = Thread::new(faces, seat, path, 0., guard);
-        let before = last.map(|(a, b)| (a, [b[0] - a[0], b[1] - a[1]]));
-        let last = before.map_or(vec![], |(a, by)| {
-            still.shields.iter().map(|s| s.swept(a, by)).collect()
-        });
+        let swept = |shields: &[Shield]| -> Vec<Vec<(P2, f64)>> {
+            let of = |(from, by, arc): &(P2, P2, Option<ArcPiece>)| {
+                let one = |s: &Shield| match arc {
+                    Some(arc) => s.drawn_in(arc).map(|s| s.swept(*from, *by)),
+                    None => Some(s.swept(*from, *by)),
+                };
+                shields.iter().filter_map(one).collect::<Vec<_>>()
+            };
+            cuts.iter().flat_map(of).collect()
+        };
+        let last = swept(&still.shields);
         // The nose's points as seated (its polygon's: steps of at most 2
         // degrees), at the radii they cut at. Farther from the axis a point
         // is lifted less, so toward the axis they are as at the path's least
         // radius, and away from it as if level: within the nose's true image
         // at every place of the path.
-        let near = [Some((path[0], path[1])), before]
-            .into_iter()
-            .flatten()
-            .map(|(from, by)| from[1].min(from[1] + by[1]))
-            .fold(f64::INFINITY, f64::min)
-            - arc.map_or(0., |a| a.sag + a.slack);
+        let bow = |arc: Option<&ArcPiece>| arc.map_or(0., |a| a.sag + a.slack);
+        let near = cuts
+            .iter()
+            .map(|(from, by, arc)| (from, by, bow(arc.as_ref())))
+            .chain([(&path[0], &path[1], bow(arc))])
+            .map(|(from, by, bow)| from[1].min(from[1] + by[1]) - bow)
+            .fold(f64::INFINITY, f64::min);
         let reach = rn / 1f64.to_radians().cos() * (1. + 1e-9) + 1e-12;
         let seated: Vec<P3> = faces
             .iter()
@@ -896,11 +906,7 @@ impl<'a> Seated<'a> {
         let nose = (near > rn)
             .then(|| Shield::new(&seated.iter().map(level).collect::<Vec<_>>(), guard))
             .flatten();
-        let nose_last = before.iter().flat_map(|(a, by)| {
-            let nose: Option<&Shield> = nose.as_ref();
-            nose.map(|n| n.swept(*a, *by))
-        });
-        let nose_last = nose_last.collect();
+        let nose_last = swept(nose.as_slice());
         Some(Self {
             still,
             arc,

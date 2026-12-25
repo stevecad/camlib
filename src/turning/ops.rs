@@ -1997,6 +1997,13 @@ impl Planner<'_> {
                 ));
             }
         }
+        // What this move and the one before it have cut (#753): lines, and arc
+        // pieces' chords.
+        let last = self.last_cut.filter(|_| self.last_thread.is_none());
+        let mut cuts: Vec<_> = last
+            .iter()
+            .map(|(a, b)| (*a, [b[0] - a[0], b[1] - a[1]], None))
+            .collect();
         for step in &steps {
             let points = &step.points;
             let swept = |pieces: &[Vec<[f64; 2]>]| {
@@ -2394,11 +2401,13 @@ impl Planner<'_> {
             }
             .and_then(|(a, b, arc)| {
                 let path = [a, [b[0] - a[0], b[1] - a[1]]];
-                let last = self.last_cut.filter(|_| self.last_thread.is_none());
                 super::rub::Seated::new(
-                    &faces, &tool.seat, path, arc, &feed.ways, last, tool.rn, self.guard,
+                    &faces, &tool.seat, path, arc, &feed.ways, &cuts, tool.rn, self.guard,
                 )
             });
+            if let ([a, _, b, ..], Some(arc)) = (&points[..], &bowed) {
+                cuts.push((*a, [b[0] - a[0], b[1] - a[1]], Some(*arc)));
+            }
             // The rings earlier plunges of a face grooving blade opened
             // below the face (the bins keep the surface over them).
             let opened: Vec<_> = if tool.axial && kind != MoveKind::Rapid {
