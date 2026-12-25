@@ -2384,6 +2384,21 @@ impl Planner<'_> {
                 hole,
                 least: tool.rn.max(advance),
             };
+            // A tilted insert, in the plane its seat puts its face in (#753).
+            let seated = match points[..] {
+                _ if tool.axial || thread.is_some() || kind == MoveKind::Rapid => None,
+                [a, b] => Some((a, b, None)),
+                // (An arc's stray, its second triangle, is in its slack.)
+                [a, _, b, ..] => bowed.as_ref().map(|arc| (a, b, Some(arc))),
+                _ => None,
+            }
+            .and_then(|(a, b, arc)| {
+                let path = [a, [b[0] - a[0], b[1] - a[1]]];
+                let last = self.last_cut.filter(|_| self.last_thread.is_none());
+                super::rub::Seated::new(
+                    &faces, &tool.seat, path, arc, &feed.ways, last, tool.rn, self.guard,
+                )
+            });
             // The rings earlier plunges of a face grooving blade opened
             // below the face (the bins keep the surface over them).
             let opened: Vec<_> = if tool.axial && kind != MoveKind::Rapid {
@@ -2494,11 +2509,16 @@ impl Planner<'_> {
                     // off the centre plane is farther out than it looks, and an
                     // overhang may stand on either side of it.
                     let feed = if fed { &feed } else { &no_feed };
-                    feed.lagging(piece, &tool.seat, points, insert)
+                    let rub = feed
+                        .lagging(piece, &tool.seat, points, insert)
                         .iter()
                         .map(|part| measure(&|c| super::rub::lagging_radii(part, c)))
                         .fold(f64::NEG_INFINITY, f64::max)
-                        .min(whole)
+                        .min(whole);
+                    match &seated {
+                        Some(seated) if insert && rub > 0. => rub.min(seated.rub(piece, &into)),
+                        _ => rub,
+                    }
                 };
             let reach =
                 |pieces: &[Vec<[f64; 3]>], swept: &[Vec<[f64; 2]>], insert: bool, fed: bool| {
