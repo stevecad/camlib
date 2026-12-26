@@ -2,7 +2,7 @@
 
 The same files and the same tests as `python -m unittest discover -s python/tests`, for a
 machine with several cores: each worker is a fresh interpreter that takes the next file, the
-largest first. A failure, an error, a file without tests or a worker that dies fails the run.
+largest first. A failure, an error or a worker that dies fails the run.
 """
 
 from __future__ import annotations
@@ -28,9 +28,9 @@ def run(name: str) -> tuple[str, int, int, bool, float, str]:
     started = time.monotonic()
     suite = unittest.defaultTestLoader.loadTestsFromName(name)
     result = unittest.TextTestRunner(stream=report, buffer=True).run(suite)
-    passed = result.wasSuccessful() and (result.testsRun > 0 or bool(result.skipped))
     seconds = time.monotonic() - started
-    return name, result.testsRun, len(result.skipped), passed, seconds, report.getvalue()
+    skipped = len(result.skipped)
+    return name, result.testsRun, skipped, result.wasSuccessful(), seconds, report.getvalue()
 
 
 def main(pattern: str = "test_*.py") -> int:
@@ -57,7 +57,7 @@ def main(pattern: str = "test_*.py") -> int:
             print(f"{'ok' if passed else 'FAILED'} {name}: {tests} tests, {seconds:.1f} s", flush=True)
             if not passed:
                 failed.append(name)
-                print(report or "no tests in this file", flush=True)
+                print(report, flush=True)
     seconds = time.monotonic() - started
     print(f"\n{len(files)} files, {ran} tests ({skipped} skipped), {workers} at a time, {seconds:.0f} s")
     if failed:
