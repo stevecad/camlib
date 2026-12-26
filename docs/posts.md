@@ -20,6 +20,37 @@ Both APIs replay actual decoded output against stock before export. See
 head/table axes, lathe equipment, rapid envelopes and tool-change routes.
 Low-level `post_events` remains a stockless formatter, not a release gate.
 
+### What is checked before planning, and what on the posted program
+
+A setup's checks (`StreamChecks`, and a job's finished part) are made on the
+**posted program**, read back from its G-code: scene, machine limits, stock
+contact, the material targets and the finished part, every move and every
+stage. Those are the records and findings of a `PostedRun`, and what export
+goes by. The planned moves are not checked a second time beside them (#757).
+Two kinds of operation are the exception, because the engine plans them only
+with checks: drilling with `r_plane_travel` keeps the scene and stock contact
+checks while it is planned, and a `SuppliedToolpath` the stock contact check.
+
+`Job.post` and `CompiledSetup.post` refuse the following themselves, before
+any move is planned, with the `SimulationError` an ordinary `Simulation` of the
+setup gives:
+
+- a starting stock that is not valid, `initial_stock` included;
+- checks that are not valid for the setup's operations and stock;
+- checks that cannot be prepared: a scene, a target (its mesh or region, and
+  what proves each move against it) or a finished part's surface that the
+  engine does not take;
+- a part that does not lie within its stock (#546). This one comes from
+  `post()` too, not from the run it returns.
+
+Preparing is done once for this and let go; the posted program's run prepares
+the checks again for itself. `post(cancel=...)` stops it like the rest of
+posting (`ValueError`, "post cancelled"), and so does the time limit of
+`compare_candidates`.
+
+What an operation's planner refuses, and what the checks find in the program,
+comes from the run, as it reaches it.
+
 ### Sequential playback journal reading
 
 To export or inspect a posted run's committed prefix (`0..count`) without

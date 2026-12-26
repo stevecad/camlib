@@ -35,9 +35,10 @@ use crate::{
     material::Definition,
     motion::Vec3,
     resources::check_memory,
-    stock::{CancelSignal, HeightBounds, StockSpec},
+    stock::{CancelSignal, HeightBounds, Signal, StockSpec},
     stock_mesh::{StockMesh, cell_edge, clip},
     stream::{RunStockSpec, StreamManifest},
+    stream_verification::check_preparation,
 };
 use robust::{Coord, orient2d};
 
@@ -91,6 +92,20 @@ struct Finding {
     z: [f64; 2],
     /// The stock's empty stretch there (z), or none (outside the box).
     empty: Option<[f64; 2]>,
+}
+
+/// What a run of `manifest` with all its checks refuses because of them before
+/// its first move, for a caller that plans without them (posting, whose checks
+/// are the posted program's): a starting stock or a verification configuration
+/// that is not valid, checks that cannot be prepared, and a part outside its
+/// stock (`check`, #546). In a run's order, so the same fault is named first.
+/// The rest of the manifest is for the planning run to judge.
+pub fn check_manifest(manifest: &StreamManifest, cancel: &impl CancelSignal) -> Result<(), String> {
+    let cancel = &Signal(cancel);
+    manifest.validate_starting_stock()?;
+    manifest.validate_verification()?;
+    check_preparation(manifest, cancel)?;
+    check(manifest, cancel)
 }
 
 /// Refuse a run whose part does not lie within its stock (see the module
@@ -167,6 +182,13 @@ fn part_outside(
     let Some(empty) = empty else {
         return Ok(None);
     };
+    if empty.len() != nx * ny {
+        return Err(format!(
+            "initial stock bounds length {} does not match stock grid {}",
+            empty.len(),
+            nx * ny
+        ));
+    }
     let mut flagged = vec![false; nx * ny];
     let mut found: Vec<(usize, Finding)> = vec![];
     let range = |k: usize, a: f64, b: f64, n: usize| {

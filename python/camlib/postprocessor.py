@@ -17,6 +17,7 @@ import json
 import re
 import uuid
 from types import MappingProxyType
+from weakref import WeakKeyDictionary
 
 from ._buffers import native
 from .dynamics import MotionPolicy
@@ -1651,32 +1652,101 @@ def _immutable(value):
     return False
 
 
+_MISSING = object()
+
+
+def _keep_alive(value, memo):
+    try:
+        memo[id(memo)].append(value)
+    except KeyError:
+        memo[id(memo)] = [value]
+
+
+def _fast_copy(value, memo):
+    t = type(value)
+    if t in _ATOMS:
+        return value
+    d = id(value)
+    cached = memo.get(d, _MISSING)
+    if cached is not _MISSING:
+        return cached
+    if t is tuple or t is frozenset:
+        return value if all(_immutable(v) for v in value) else deepcopy(value, memo)
+    if t is list:
+        if not value or all(_immutable(v) for v in value):
+            out = list(value)
+            memo[d] = out
+            _keep_alive(value, memo)
+            return out
+        return deepcopy(value, memo)
+    if t is dict:
+        if not value or all(_immutable(k) and _immutable(v) for k, v in value.items()):
+            out = dict(value)
+            memo[d] = out
+            _keep_alive(value, memo)
+            return out
+        return deepcopy(value, memo)
+    if t is set:
+        if not value or all(_immutable(v) for v in value):
+            out = set(value)
+            memo[d] = out
+            _keep_alive(value, memo)
+            return out
+        return deepcopy(value, memo)
+    return deepcopy(value, memo)
+
+
 class _TransactionCopy:
     """Deep copies for transactional batches (the post and decoder are copied
     before every checked batch so a refused batch changes nothing). Values
     that cannot change (atoms, and tuples and frozensets of them) are
-    shared; every other value is deep-copied, as copy.deepcopy would. A
-    subclass with its own pickling state (__getstate__/__setstate__,
+    shared; shallow containers of immutable values are copied directly without
+    entering copy.deepcopy; every other value is deep-copied, as copy.deepcopy
+    would. A subclass with its own pickling state (__getstate__/__setstate__,
     __reduce__, __slots__) is copied by copy.deepcopy's own rules."""
+
+    # Weak: a caller may make a post class for every program it writes.
+    _fast_copy_ok = WeakKeyDictionary()
 
     def __deepcopy__(self, memo):
         import copy
 
         cls = type(self)
-        if (
-            cls.__reduce_ex__ is not object.__reduce_ex__
-            or cls.__reduce__ is not object.__reduce__
-            or cls.__getstate__ is not object.__getstate__
-            or hasattr(cls, '__setstate__')
-            or any('__slots__' in vars(k) for k in cls.__mro__)
-        ):
+        fast = _TransactionCopy._fast_copy_ok.get(cls)
+        if fast is None:
+            fast = not (
+                cls.__reduce_ex__ is not object.__reduce_ex__
+                or cls.__reduce__ is not object.__reduce__
+                or cls.__getstate__ is not object.__getstate__
+                or hasattr(cls, '__setstate__')
+                or any('__slots__' in vars(k) for k in cls.__mro__)
+            )
+            _TransactionCopy._fast_copy_ok[cls] = fast
+        if not fast:
             return copy._reconstruct(self, memo, *self.__reduce_ex__(4))
         new = cls.__new__(cls)
         memo[id(self)] = new
         state = new.__dict__
         for key, value in self.__dict__.items():
-            state[key] = value if _immutable(value) else deepcopy(value, memo)
+            state[key] = _fast_copy(value, memo)
         return new
+
+
+class _ArcWords:
+    """The last answer of ``GCodePost.exact_circular_values`` and the question it
+    answers. It never changes, so the copies of a post share it. It holds the
+    machine itself: an ``id`` could be another machine's once this one is gone."""
+
+    __slots__ = ('machine', 'kind', 'question', 'answer')
+
+    def __init__(self, machine, kind, question, answer):
+        self.machine, self.kind, self.question, self.answer = machine, kind, question, answer
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def answers(self, machine, kind, question):
+        return self.machine is machine and self.kind is kind and self.question == question
 
 
 def _machine_memo(machine):
@@ -3018,10 +3088,29 @@ class GCodePost(PostProcessor):
         values as the standard one does."""
         setup = getattr(self, 'setup_tolerance_mm', None)
         tolerance = self.machine.tolerance_mm if setup is None else min(self.machine.tolerance_mm, setup)
+        pos = tuple(self.position_mm)
+        # As text, which tells -0.0 from 0.0: the position's own zero comes back
+        # in the end (a level arc's height, a full circle's start), and a post
+        # with its own number format may write the sign.
+        question = repr(
+            (
+                tuple(curve.start),
+                tuple(curve.end),
+                tuple(curve.center),
+                curve.plane,
+                curve.sweep_rad,
+                pos,
+                tolerance,
+                self.geometry_tolerance_mm,
+            )
+        )
+        cached = self.__dict__.get('_arc_word_cache')
+        if cached is not None and cached.answers(self.machine, type(curve), question):
+            return cached.answer
         try:
             end, offsets = native.round_circular_words(
                 _json(curve.to_dict()),
-                tuple(self.position_mm),
+                pos,
                 25.4 if self.machine.output_units == 'inch' else 1,
                 self.machine.decimals,
                 self.geometry_tolerance_mm,
@@ -3048,7 +3137,9 @@ class GCodePost(PostProcessor):
                 f'only such arcs, or Machine(decimals={self.machine.decimals + 1}) if the controller '
                 f'accepts that precision.'
             ) from error
-        return tuple(end), tuple(offsets)
+        result = (tuple(end), tuple(offsets))
+        self._arc_word_cache = _ArcWords(self.machine, type(curve), question, result)
+        return result
 
     def on_finish(self):
         d = self.machine.dialect
@@ -5019,8 +5110,15 @@ class PostEngine:
     def pending(self):
         return self._session is not None and self._session.has_pending()
 
+    def _post_memo(self):
+        base = self.__dict__.get('_base_memo')
+        if base is None:
+            base = _machine_memo(self.machine)
+            self._base_memo = base
+        return dict(base)
+
     def _clone_decoder(self):
-        memo = _machine_memo(self.machine)
+        memo = self._post_memo()
         rules = getattr(self.decoder, '_compiled_rules', None)
         if isinstance(rules, MappingProxyType):
             memo[id(rules)] = rules
@@ -5105,7 +5203,7 @@ class PostEngine:
         """renumber: a lowered batch's motion ids follow the decoded motions
         so far (a segment that rounds to no move takes no id), as the
         checker numbers them."""
-        post = deepcopy(self.post, _machine_memo(self.machine))
+        post = deepcopy(self.post, self._post_memo())
         decoder = self._clone_decoder()
         blocks = []
         actual = []
@@ -5486,7 +5584,27 @@ class PostEngine:
             or not (m.helices if isinstance(c, Helix) else m.arcs)
         ):
             return 'lines_machine'
-        post = deepcopy(self.post, _machine_memo(m))
+        # Standard circular_values reads only position_mm and immutable machine
+        # settings; run in place and prime _arc_word_cache so _format skips a
+        # second native round_circular_words call on the same arc.
+        if (
+            getattr(self.post.circular_values, '__func__', None) is GCodePost.circular_values
+            and getattr(self.post.exact_circular_values, '__func__', None) is GCodePost.exact_circular_values
+        ):
+            # A post has no position before its first event is written.
+            saved = getattr(self.post, 'position_mm', _MISSING)
+            self.post.position_mm = self.decoder.position
+            try:
+                self.post.circular_values(c)
+            except ValueError:
+                return 'lines_precision'
+            finally:
+                if saved is _MISSING:
+                    del self.post.position_mm
+                else:
+                    self.post.position_mm = saved
+            return 'native'
+        post = deepcopy(self.post, self._post_memo())
         post.position_mm = self.decoder.position
         try:
             post.circular_values(c)

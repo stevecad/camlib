@@ -3441,6 +3441,25 @@ impl MillTurnRun {
     }
 }
 
+/// Refuse what a run with all its checks refuses because of them before its
+/// first move (`camlib::part_in_stock::check_manifest`). Posting plans without
+/// the checks it makes on the posted program.
+#[pyfunction]
+#[pyo3(signature = (manifest_json, cancel=None))]
+fn check_before_planning(
+    py: Python<'_>,
+    manifest_json: &str,
+    cancel: Option<PyRef<'_, PostCancellation>>,
+) -> PyResult<()> {
+    let flag = cancel.map(|c| c.flag.clone()).unwrap_or_default();
+    py.detach(|| {
+        let manifest: camlib::stream::StreamManifest =
+            serde_json::from_str(manifest_json).map_err(|e| e.to_string())?;
+        camlib::part_in_stock::check_manifest(&manifest, &*flag)
+    })
+    .map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<RegionSession>()?;
@@ -3486,6 +3505,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<IntentSession>()?;
     module.add_function(wrap_pyfunction!(check_regroup_travel, module)?)?;
     module.add_function(wrap_pyfunction!(check_lathe_machine_route, module)?)?;
+    module.add_function(wrap_pyfunction!(check_before_planning, module)?)?;
     module.add_class::<MotionDecoder>()?;
     module.add_class::<DefaultMotionPost>()?;
     module.add_function(wrap_pyfunction!(format_post_words, module)?)?;

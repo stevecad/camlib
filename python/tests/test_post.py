@@ -1,15 +1,18 @@
 from dataclasses import replace
+import gc
 import math
 import unittest
 from pathlib import Path
 import tempfile
 import sys
+import weakref
 
 from camlib.motion import Program, WorkOffset, ToolChange, Spindle, Coolant, Motion, Line, Arc, Helix, Stop
 from camlib.post import (
     Cancellation,
     GCodeDialect,
     GCodePost,
+    LoweringOptions,
     Machine,
     NativeGCodeDecoder,
     PostEngine,
@@ -202,6 +205,163 @@ class PostTest(unittest.TestCase):
             self.assertTrue(result['posted_material']['complete'])
             self.assertEqual(result['posted_material']['residual']['definite_cells'], 12)
             self.assertTrue(nc.read_text().endswith('M2\n'))
+
+    def test_arc_word_cache_and_fast_copy_rollback(self):
+        p, m = fixture()
+        arc = Motion(1, 'pocket', 't1', Arc((5, 0, 3), (-5, 0, 3), (0, 0, 3), math.pi), 1200)
+        bad = Motion(2, 'pocket', 't1', Line((-5, 0, 3), (5, 0, 3)), 99999)
+        good = Motion(3, 'pocket', 't1', Line((-5, 0, 3), (0, 0, 3)), 1200)
+        engine = PostEngine(m, GCodePost, decoder=NativeGCodeDecoder)
+        engine.begin(replace(p, events=()))
+        first = engine.consume((*p.events[:3], arc))
+        self.assertEqual(len(first.motions), 1)
+        self.assertIsInstance(first.motions[0].curve, Arc)
+        pos_before = engine.post.position_mm
+        with self.assertRaises(ValueError):
+            engine.consume((bad,))
+        self.assertEqual(engine.post.position_mm, pos_before)
+        after = engine.consume((good,))
+        self.assertEqual(after.motions[0].curve.end, (0.0, 0.0, 3.0))
+        engine.finish()
+
+    def test_exact_circular_values_cache_snapshots_mutable_coordinates(self):
+        p, m = fixture()
+        post = GCodePost(m)
+        post.geometry_tolerance_mm = p.tolerance_mm
+        post.position_mm = (5.0, 0.0, 3.0)
+        arc = Arc([5, 0, 3], [-5, 0, 3], [0, 0, 3], math.pi)
+        first = post.exact_circular_values(arc)
+        self.assertEqual(first, ((-5.0, 0.0, 3.0), (-5.0, 0.0, 0.0)))
+
+        # Mutate coordinates in place on the same Arc instance; cache must miss.
+        arc.end[0] = 1
+        arc.center[0] = 3
+        second = post.exact_circular_values(arc)
+        post.__dict__.pop('_arc_word_cache', None)
+        uncached = post.exact_circular_values(arc)
+        self.assertEqual(second, uncached)
+        self.assertEqual(second, ((1.0, 0.0, 3.0), (-2.0, 0.0, 0.0)))
+
+        # Mutating start on the same instance must also miss.
+        post.position_mm = (4.0, 0.0, 3.0)
+        arc.start[0] = 4
+        arc.end[0] = 2
+        arc.center[0] = 3
+        third = post.exact_circular_values(arc)
+        post.__dict__.pop('_arc_word_cache', None)
+        self.assertEqual(third, post.exact_circular_values(arc))
+
+    def test_an_arc_as_the_first_event_is_judged_before_the_post_has_a_position(self):
+        p, m = fixture()
+        arc = Motion(1, 'pocket', 't1', Arc((5, 0, 3), (-5, 0, 3), (0, 0, 3), math.pi), 1200)
+        lowering = LoweringOptions(chord_tolerance_mm=0.0005, native_arcs=True)
+        engine = PostEngine(m, GCodePost, decoder=NativeGCodeDecoder, lowering=lowering)
+        engine.begin(replace(p, events=()))
+        self.assertFalse(hasattr(engine.post, 'position_mm'))
+        # The program's own fault is named, as it is for a line.
+        with self.assertRaisesRegex(ValueError, 'motion must name its operation and active tool'):
+            list(engine.consume_events((arc,)))
+        self.assertFalse(hasattr(engine.post, 'position_mm'))
+        # The refused arc changed nothing: the program goes on, its arc whole.
+        chunks = list(engine.consume_events((*p.events[:3], arc)))
+        curves = [motion.curve for chunk in chunks for motion in chunk.motions]
+        self.assertEqual([type(c) for c in curves], [Arc])
+        self.assertEqual(engine.arc_output['native'], 1)
+
+    def test_arc_words_are_kept_for_one_machine_and_one_sign_of_zero(self):
+        p, m = fixture()
+
+        def post(z, machine=m):
+            made = GCodePost(machine)
+            made.geometry_tolerance_mm = p.tolerance_mm
+            made.position_mm = (5.0, 0.0, z)
+            return made
+
+        # A level arc ends at the height the tool is at, a zero with its sign.
+        arc = Arc((5, 0, 0), (-5, 0, 0), (0, 0, 0), math.pi)
+        kept = post(0.0)
+        self.assertEqual(math.copysign(1, kept.exact_circular_values(arc)[0][2]), 1)
+        kept.position_mm = (5.0, 0.0, -0.0)
+        self.assertEqual(math.copysign(1, kept.exact_circular_values(arc)[0][2]), -1)
+        self.assertEqual(repr(kept.exact_circular_values(arc)), repr(post(-0.0).exact_circular_values(arc)))
+
+        # Two machines that differ only in what they round to; the first is not
+        # let go while its answer is kept, so no other can have its identity.
+        sweep = math.pi / 2 + 2 * math.atan2(0.0002, 4.9998)
+        arc = Arc((5, 0, 3), (0, 5, 3), (0.0002, 0.0002, 3), sweep)
+        fine = replace(m, decimals=6)
+        coarse = replace(m, decimals=3)
+        kept = post(3.0, fine)
+        first = kept.exact_circular_values(arc)
+        self.assertIs(kept.exact_circular_values(arc), first)
+        alive = weakref.ref(fine)
+        kept.machine = coarse
+        del fine
+        gc.collect()
+        self.assertIsNotNone(alive())
+        second = kept.exact_circular_values(arc)
+        self.assertNotEqual(second, first)
+        self.assertEqual(second, post(3.0, coarse).exact_circular_values(arc))
+
+    def test_copying_a_post_does_not_keep_its_class(self):
+        from copy import deepcopy
+
+        _, m = fixture()
+        made = type('PostOfOneProgram', (GCodePost,), {})
+        self.assertIs(type(deepcopy(made(m))), made)
+        alive = weakref.ref(made)
+        del made
+        gc.collect()
+        self.assertIsNone(alive())
+
+    def test_transactional_copy_preserves_mutable_container_aliasing(self):
+        from copy import deepcopy
+
+        _, m = fixture()
+        # Empty and non-empty shared list, dict, set, plus shallow-to-nested
+        # aliasing in both attribute-traversal orders.
+        post = GCodePost(m)
+        post.empty_list_a = post.empty_list_b = []
+        post.empty_dict_a = post.empty_dict_b = {}
+        post.empty_set_a = post.empty_set_b = set()
+        post.list_a = post.list_b = [1, 'x', (2, 3)]
+        post.dict_a = post.dict_b = {'k': 42}
+        post.set_a = post.set_b = {'a', 'b'}
+        shared_first = [10, 20]
+        post.shallow_first = shared_first
+        post.nested_second = [shared_first]
+        shared_second = {'v': 1}
+        post.nested_first = [shared_second]
+        post.shallow_second = shared_second
+        shared_tuple_item = [99]
+        post.tuple_a = post.tuple_b = (shared_tuple_item,)
+        post.tuple_item = shared_tuple_item
+
+        copied = deepcopy(post)
+        self.assertIsNot(copied.empty_list_a, post.empty_list_a)
+        self.assertIs(copied.empty_list_a, copied.empty_list_b)
+        self.assertIsNot(copied.empty_dict_a, post.empty_dict_a)
+        self.assertIs(copied.empty_dict_a, copied.empty_dict_b)
+        self.assertIsNot(copied.empty_set_a, post.empty_set_a)
+        self.assertIs(copied.empty_set_a, copied.empty_set_b)
+        self.assertIsNot(copied.list_a, post.list_a)
+        self.assertIs(copied.list_a, copied.list_b)
+        self.assertIsNot(copied.dict_a, post.dict_a)
+        self.assertIs(copied.dict_a, copied.dict_b)
+        self.assertIsNot(copied.set_a, post.set_a)
+        self.assertIs(copied.set_a, copied.set_b)
+        self.assertIs(copied.shallow_first, copied.nested_second[0])
+        self.assertIs(copied.shallow_second, copied.nested_first[0])
+        self.assertIs(copied.tuple_a, copied.tuple_b)
+        self.assertIs(copied.tuple_a[0], copied.tuple_item)
+        # Mutations through one alias are visible through the other and do not
+        # leak back to the original.
+        copied.empty_list_a.append('mut')
+        self.assertEqual(copied.empty_list_b, ['mut'])
+        self.assertEqual(post.empty_list_a, [])
+        copied.shallow_second['v'] = 2
+        self.assertEqual(copied.nested_first[0]['v'], 2)
+        self.assertEqual(post.shallow_second['v'], 1)
 
 
 if __name__ == '__main__':
