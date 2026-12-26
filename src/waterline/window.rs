@@ -1,23 +1,24 @@
-//! The part of a surface a contained waterline's contours depend on (#669).
+//! The part of a surface a contained waterline's levels depend on (#669, #784).
 //!
-//! A ball-end waterline under a containment keeps only the contour points
-//! where the tool is inside it (`keep` in `plan_pieces`), but its levels were
+//! A waterline under a containment keeps only the contour stretches where the
+//! tool is inside it (`keep` in `plan_pieces` for ball end mills;
+//! `clip_flat_loops` for flat and bull-nose end mills), but its levels were
 //! contoured over the whole stock: a small window on a large plate paid for
 //! the plate's rim and every other feature at every level, and threw them
 //! away.
 //!
-//! The contours are those of the surface's solid (the prisms under its facets)
-//! offset by the ball. For a ball centre inside the window W, everything the
-//! contouring decides compares its distance to the solid with at most the
-//! inflated radius plus the contour error: a part of the solid further than
-//! that from W in plan cannot change any of it. So the level is contoured on
-//! the solid cut to W grown by more than that distance, and inside W the
-//! level is the same one (its polyline may differ within the contour error:
-//! the cell size a level is proven at is chosen for the whole level, and
-//! there is less of it). Outside W the cut solid's own contours close
-//! the loops; they stand at least the growth outside the containment, where
-//! no point is kept. Every move is still proven against the whole surface and
-//! the limits, as before (`path_clear`, `route_clear`).
+//! For a ball end mill, the contours are those of the surface's solid (the
+//! prisms under its facets) offset by the ball: for a ball centre inside the
+//! window W, everything the contouring decides compares its distance to the
+//! solid with at most the inflated radius plus the contour error. For a flat or
+//! bull-nose end mill, each band grows the part's shadow horizontally by at
+//! most the inflated radius (plus seam-closing/projection error, the outer
+//! envelope budget and `contour_error_mm`); growing W by twice the inflated
+//! radius plus those bounds also keeps both opposing walls of any narrow gap
+//! overlapping W intact for `band_gaps`. Outside W the cut solid's own
+//! contours close the loops; they stand outside the containment, where no
+//! stretch is kept. Every move is still proven against the whole surface and
+//! the limits.
 //!
 //! A facet wholly inside the grown window is kept as it is, one wholly outside
 //! is left out, and one across its edge is cut to it. A cut facet that cannot
