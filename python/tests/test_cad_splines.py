@@ -537,10 +537,13 @@ class MesherMismatchTest(unittest.TestCase):
             export_surface_mesh(solid("ruled loft"), max_error_mm=0.01, cancel=cancel)
 
     def test_unbounded_surfaces_and_facet_caps_name_the_face(self):
+        revolved = export_surface_mesh(spline_solids.revolved_spline(), max_error_mm=0.01)
+        self.assertLessEqual(revolved.surface_error_mm, 0.01)
+        self.assertTrue(any(f["kind"] == "REVOLUTION" for f in revolved.source["face_bounds"]))
         with self.assertRaisesRegex(
-            ValueError, r"^face 1 \(REVOLUTION, [0-9.]+ mm2\): no parametric interpolation bound for CAD surface"
+            ValueError, r"^face \d+ \(OFFSET, [0-9.]+ mm2\): no parametric interpolation bound for CAD surface"
         ):
-            export_surface_mesh(spline_solids.revolved_spline(), max_error_mm=0.01)
+            export_surface_mesh(spline_solids.offset_surface_solid(), max_error_mm=0.01)
         with self.assertRaisesRegex(
             ValueError,
             r"CAD surface exceeds max_facets 2000 at requested error; face \d+ \(BSPLINE, [0-9.]+ mm2\) has the most",

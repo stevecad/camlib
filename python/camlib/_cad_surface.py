@@ -171,15 +171,22 @@ def _patch_row(patch):
 
 
 def _spline_bounds(adaptor):
-    """`_SplineBounds` of a face on a B-spline or Bezier surface, or on the
-    extrusion of a B-spline or Bezier curve (which is such a surface, linear
-    along the extrusion); None for any other surface."""
-    from OCP.GeomAbs import GeomAbs_BezierSurface, GeomAbs_BSplineSurface, GeomAbs_SurfaceOfExtrusion
+    """`_SplineBounds` of a face on a B-spline or Bezier surface, on the
+    extrusion or revolution of a B-spline, Bezier or offset curve; None for
+    any other surface."""
+    from OCP.GeomAbs import (
+        GeomAbs_BezierSurface,
+        GeomAbs_BSplineSurface,
+        GeomAbs_SurfaceOfExtrusion,
+        GeomAbs_SurfaceOfRevolution,
+    )
     from OCP.GeomConvert import GeomConvert_BSplineSurfaceToBezierSurface
 
     kind = adaptor.GetType()
     if kind == GeomAbs_SurfaceOfExtrusion:
         return _extrusion_bounds(adaptor)
+    if kind == GeomAbs_SurfaceOfRevolution:
+        return _revolution_bounds(adaptor)
     if kind == GeomAbs_BezierSurface:
         patch = adaptor.Bezier()
         u0, u1, v0, v1 = patch.Bounds()
@@ -294,6 +301,412 @@ def _extrusion_bounds(adaptor):
     )
 
 
+def _revolution_axis(adaptor):
+    """Unit axis `(origin, unit_dir)` of a `GeomAbs_SurfaceOfRevolution`."""
+    ax = adaptor.AxeOfRevolution()
+    origin = tuple(ax.Location().Coord())
+    direction = tuple(ax.Direction().Coord())
+    length = _norm(direction)
+    if not all(math.isfinite(x) for x in (*origin, *direction)) or length <= 0.0:
+        raise ValueError('GeomAbs_SurfaceOfRevolution: invalid revolution axis')
+    return origin, tuple(c / length for c in direction)
+
+
+def _perp_norm(vec, unit_axis):
+    along = sum(v * a for v, a in zip(vec, unit_axis))
+    return _norm(tuple(v - along * a for v, a in zip(vec, unit_axis)))
+
+
+def _axis_distance(point, origin, unit_axis):
+    return _perp_norm(tuple(p - o for p, o in zip(point, origin)), unit_axis)
+
+
+def _finite_v_bounds(adaptor):
+    """Finite face V parameter interval for a surface of revolution."""
+    v0, v1 = adaptor.FirstVParameter(), adaptor.LastVParameter()
+    # OCCT marks unbounded curves/surfaces with Precision::Infinite() (~2e100).
+    if not (math.isfinite(v0) and math.isfinite(v1) and abs(v0) < 1e90 and abs(v1) < 1e90 and v1 >= v0):
+        raise ValueError('no derivative bound for an endless CAD surface of revolution meridian')
+    return v0, v1
+
+
+def _revolution_bezier_arc_bounds(hp_exact, span, origin_f, unit_axis):
+    """Certified `(r_max, |C'|, r_max, |C'_perp|, |C''|)` over one exact rational
+    Bezier meridian arc of a surface of revolution."""
+    from ._offset_curve import _local_derivatives
+
+    if not math.isfinite(span) or span <= 0.0:
+        raise ValueError('GeomAbs_SurfaceOfRevolution: invalid meridian parameter interval')
+    shifted, weights, (_, n1, n2), (_, w1, w2) = _local_derivatives(hp_exact, span, 2, center=True)
+    w_min = min(weights)
+    if w_min <= 0.0:
+        raise ValueError('GeomAbs_SurfaceOfRevolution: meridian weights must be positive')
+    rels = [tuple(float(wp[k] / w - origin_f[k]) for k in range(3)) for wp, w in hp_exact]
+    scale_r = max((_norm(rel) for rel in rels), default=0.0)
+    r_max = max((_perp_norm(rel, unit_axis) for rel in rels), default=0.0)
+    r_max = r_max * (1.0 + 1e-12) + 16.0 * math.ulp(max(1.0, scale_r))
+    radius = max((_norm(p) for p in shifted), default=0.0)
+    radius_perp = max((_perp_norm(p, unit_axis) for p in shifted), default=0.0)
+    n1max = max(map(_norm, n1), default=0.0)
+    n1perp = max((_perp_norm(v, unit_axis) for v in n1), default=0.0)
+    n2max = max(map(_norm, n2), default=0.0)
+    w1max = max((abs(x[0]) for x in w1), default=0.0)
+    w2max = max((abs(x[0]) for x in w2), default=0.0)
+    speed = ((n1max + w1max * radius) / w_min) * (1.0 + 1e-12)
+    speed_perp = min(speed, ((n1perp + w1max * radius_perp) / w_min) * (1.0 + 1e-12))
+    accel = ((n2max + w2max * radius + 2.0 * w1max * speed) / w_min) * (1.0 + 1e-12)
+    return r_max, speed, r_max, speed_perp, accel
+
+
+class _RevolutionBounds:
+    """Derivative bounds of a surface of revolution whose meridian is a B-spline
+    or Bezier curve (polynomial or rational, periodic or non-periodic).
+
+    For `F(u, v) = P0 + <(C(v) - P0), a> a + R_u((C(v) - P0)_perp)`:
+    `|Fu| = |Fuu| = |(C(v) - P0)_perp|`, `|Fv| = |C'(v)|`,
+    `|Fuv| = |(C'(v))_perp|`, `|Fvv| = |C''(v)|`."""
+
+    def __init__(self, arcs, c0_knots, v_domain, v_period, origin, unit_axis):
+        self.arcs = tuple(arcs)
+        self._starts = [arc[1] for arc in self.arcs]
+        self._ends = [arc[2] for arc in self.arcs]
+        self.c0_knots = tuple(sorted(c0_knots))
+        self.domain = (0.0, math.tau, float(v_domain[0]), float(v_domain[1]))
+        self.periods = (math.tau, v_period)
+        self._origin_f = tuple(Fraction(c) for c in origin)
+        self._unit_axis = unit_axis
+        r_max = max(arc[3][0] for arc in self.arcs)
+        speed = max(arc[3][1] for arc in self.arcs)
+        speed_perp = max(arc[3][3] for arc in self.arcs)
+        accel = max(arc[3][4] for arc in self.arcs)
+        self.whole = (
+            (r_max, speed, 0.0, 0.0, 0.0, 'lipschitz') if self.c0_knots else (r_max, speed, r_max, speed_perp, accel)
+        )
+
+    def _span_bounds(self, a, b, du, dv, limit):
+        from bisect import bisect_left, bisect_right
+        from ._offset_curve import _segment_exact_hp
+
+        dom0, dom1 = self.domain[2], self.domain[3]
+        if b < dom0 or a > dom1:
+            return self.whole
+        a, b = max(a, dom0), min(b, dom1)
+        if b > a:
+            i0 = min(bisect_right(self._ends, a), len(self.arcs) - 1)
+            i1 = max(i0 + 1, min(bisect_left(self._starts, b), len(self.arcs)))
+        else:
+            i0 = min(bisect_left(self._ends, a), len(self.arcs) - 1)
+            i1 = i0 + 1
+        kinked = any(a < k < b for k in self.c0_knots)
+        selected = self.arcs[i0:i1]
+        r_max = max(arc[3][0] for arc in selected)
+        speed = max(arc[3][1] for arc in selected)
+        speed_perp = max(arc[3][3] for arc in selected)
+        accel = max(arc[3][4] for arc in selected)
+        coarse = (r_max, speed, 0.0, 0.0, 0.0, 'lipschitz') if kinked else (r_max, speed, r_max, speed_perp, accel)
+        if limit is not None:
+            est = (
+                (r_max * du + speed * dv) / 2
+                if kinked
+                else (r_max * du * du + 2 * speed_perp * du * dv + accel * dv * dv) / 8
+            )
+            if est <= limit:
+                return coarse
+        if not any(a > arc[1] or b < arc[2] for arc in selected):
+            return coarse
+        r_max = speed = speed_perp = accel = 0.0
+        for hp, k0, k1, span_b in selected:
+            lo, hi = max(a, k0), min(b, k1)
+            if lo > k0 or hi < k1:
+                fspan = Fraction(hi) - Fraction(lo)
+                if fspan > 0:
+                    sub_hp = _segment_exact_hp(hp, k0, k1, lo, hi)
+                    b_loc = _revolution_bezier_arc_bounds(sub_hp, fspan, self._origin_f, self._unit_axis)
+                else:
+                    b_loc = span_b
+            else:
+                b_loc = span_b
+            r_max = max(r_max, b_loc[0])
+            speed = max(speed, b_loc[1])
+            speed_perp = max(speed_perp, b_loc[3])
+            accel = max(accel, b_loc[4])
+        return (r_max, speed, 0.0, 0.0, 0.0, 'lipschitz') if kinked else (r_max, speed, r_max, speed_perp, accel)
+
+    def local(self, u0, u1, v0, v1, limit=None):
+        du = abs(u1 - u0)
+        lo, hi = (v0, v1) if v0 <= v1 else (v1, v0)
+        dv = hi - lo
+        v_period = self.periods[1]
+        if v_period is None:
+            return self._span_bounds(lo, hi, du, dv, limit)
+        if dv >= v_period:
+            return self.whole
+        dom0 = self.domain[2]
+        shift = math.floor((lo - dom0) / v_period) * v_period
+        a, b = lo - shift, hi - shift
+        if b <= dom0 + v_period:
+            return self._span_bounds(a, b, du, dv, limit)
+        b1 = self._span_bounds(a, dom0 + v_period, du, dv, limit)
+        b2 = self._span_bounds(dom0, b - v_period, du, dv, limit)
+        seam_tol = 4 * math.ulp(max(abs(dom0), abs(dom0 + v_period), v_period))
+        kinked = (
+            (len(b1) > 5 and b1[5] == 'lipschitz')
+            or (len(b2) > 5 and b2[5] == 'lipschitz')
+            or any(abs(k - dom0) <= seam_tol or abs(k - (dom0 + v_period)) <= seam_tol for k in self.c0_knots)
+        )
+        r_max = max(b1[0], b2[0])
+        speed = max(b1[1], b2[1])
+        if kinked:
+            return (r_max, speed, 0.0, 0.0, 0.0, 'lipschitz')
+        return (r_max, speed, r_max, max(b1[3], b2[3]), max(b1[4], b2[4]))
+
+    def clamp(self, uv):
+        u, v = uv
+        if self.periods[1] is None:
+            v = min(max(v, self.domain[2]), self.domain[3])
+        return (u, v)
+
+
+class _OffsetRevolutionBounds:
+    """Derivative bounds of a surface of revolution whose meridian is a
+    `GeomAbs_OffsetCurve`."""
+
+    def __init__(self, curve_bounds, curve_adaptor, origin, unit_axis):
+        self.curve = curve_bounds
+        self._adaptor = curve_adaptor
+        self._origin = origin
+        self._unit_axis = unit_axis
+        self._starts = [s[0] for s in curve_bounds.spans]
+        self._ends = [s[1] for s in curve_bounds.spans]
+        self._span_radii = tuple(self._mvt_radius(s0, s1, sp) for s0, s1, sp, _ in curve_bounds.spans)
+        self.domain = (0.0, math.tau, curve_bounds.domain[0], curve_bounds.domain[1])
+        self.periods = (math.tau, curve_bounds.period)
+        r_max = max(self._span_radii)
+        self.whole = (
+            (r_max, curve_bounds.speed, r_max, curve_bounds.speed, curve_bounds.accel)
+            if curve_bounds.accel is not None
+            else (r_max, curve_bounds.speed, 0.0, 0.0, 0.0, 'lipschitz')
+        )
+
+    def _mvt_radius(self, a, b, speed):
+        mid = tuple(self._adaptor.Value(0.5 * (a + b)).Coord())
+        scale = max(1.0, _norm(mid), _norm(self._origin))
+        return (_axis_distance(mid, self._origin, self._unit_axis) + speed * 0.5 * (b - a)) * (
+            1.0 + 1e-12
+        ) + 16.0 * math.ulp(scale)
+
+    def _span_radius(self, a, b):
+        from bisect import bisect_left, bisect_right
+
+        dom0, dom1 = self.domain[2], self.domain[3]
+        if b < dom0 or a > dom1:
+            return max(self._span_radii)
+        a, b = max(a, dom0), min(b, dom1)
+        if b > a:
+            i0 = min(bisect_right(self._ends, a), len(self._span_radii) - 1)
+            i1 = max(i0 + 1, min(bisect_left(self._starts, b), len(self._span_radii)))
+        else:
+            i0 = min(bisect_left(self._ends, a), len(self._span_radii) - 1)
+            i1 = i0 + 1
+        return max(self._span_radii[i] for i in range(i0, i1))
+
+    def local(self, u0, u1, v0, v1, limit=None):
+        lo, hi = (v0, v1) if v0 <= v1 else (v1, v0)
+        sp, ac = self.curve.local(lo, hi)
+        v_period = self.periods[1]
+        if v_period is None:
+            dom0, dom1 = self.domain[2], self.domain[3]
+            a, b = max(lo, dom0), min(hi, dom1)
+            r_span = self._span_radius(a, b)
+            r = min(r_span, self._mvt_radius(a, b, sp)) if b >= a else r_span
+        elif hi - lo >= v_period:
+            r = max(self._span_radii)
+        else:
+            dom0 = self.domain[2]
+            shift = math.floor((lo - dom0) / v_period) * v_period
+            a, b = lo - shift, hi - shift
+            if b <= dom0 + v_period:
+                r = min(self._span_radius(a, b), self._mvt_radius(a, b, sp))
+            else:
+                r1 = min(self._span_radius(a, dom0 + v_period), self._mvt_radius(a, dom0 + v_period, sp))
+                r2 = min(self._span_radius(dom0, b - v_period), self._mvt_radius(dom0, b - v_period, sp))
+                r = max(r1, r2)
+        if ac is None:
+            return (r, sp, 0.0, 0.0, 0.0, 'lipschitz')
+        return (r, sp, r, sp, ac)
+
+    def clamp(self, uv):
+        u, v = uv
+        if self.periods[1] is None:
+            v = min(max(v, self.domain[2]), self.domain[3])
+        return (u, v)
+
+
+def _revolution_bounds(adaptor):
+    """`_RevolutionBounds` / `_OffsetRevolutionBounds` for a surface of
+    revolution of a B-spline, Bezier or offset meridian; None for analytic
+    meridians."""
+    from OCP.GeomAbs import GeomAbs_BezierCurve, GeomAbs_BSplineCurve, GeomAbs_OffsetCurve
+
+    origin, unit_axis = _revolution_axis(adaptor)
+    basis = adaptor.BasisCurve()
+    bkind = basis.GetType()
+    if bkind == GeomAbs_OffsetCurve:
+        from OCP.GeomAdaptor import GeomAdaptor_Curve
+        from ._offset_curve import _extract_offset_curve, offset_curve_bounds
+
+        v0, v1 = _finite_v_bounds(adaptor)
+        b0, b1 = basis.FirstParameter(), basis.LastParameter()
+        unbounded_basis = not (math.isfinite(b0) and math.isfinite(b1) and abs(b0) < 1e90 and abs(b1) < 1e90)
+        if unbounded_basis or b0 < v0 - 1e-12 or b1 > v1 + 1e-12:
+            oc_adaptor = GeomAdaptor_Curve(_extract_offset_curve(basis, 3), v0, v1)
+        else:
+            oc_adaptor = basis
+        return _OffsetRevolutionBounds(offset_curve_bounds(oc_adaptor, 3), oc_adaptor, origin, unit_axis)
+    if bkind == GeomAbs_BezierCurve:
+        from ._offset_curve import _arc_to_exact_hp
+
+        arc = basis.Bezier()
+        k0, k1 = arc.FirstParameter(), arc.LastParameter()
+        hp, _ = _arc_to_exact_hp(arc)
+        origin_f = tuple(Fraction(c) for c in origin)
+        span_b = _revolution_bezier_arc_bounds(hp, Fraction(k1) - Fraction(k0), origin_f, unit_axis)
+        return _RevolutionBounds([(hp, k0, k1, span_b)], (), (k0, k1), None, origin, unit_axis)
+    if bkind != GeomAbs_BSplineCurve:
+        return None
+    from ._offset_curve import _bspline_canonical_arcs
+
+    spline = basis.BSpline()
+    deg = spline.Degree()
+    raw_arcs, v_period, u0 = _bspline_canonical_arcs(spline, 3)
+    if v_period is not None:
+        c0 = [spline.Knot(i) for i in range(1, spline.NbKnots()) if spline.Multiplicity(i) >= deg]
+        v_domain = (u0, u0 + v_period)
+    else:
+        c0 = [spline.Knot(i) for i in range(2, spline.NbKnots()) if spline.Multiplicity(i) >= deg]
+        v_domain = (spline.FirstParameter(), spline.LastParameter())
+    origin_f = tuple(Fraction(c) for c in origin)
+    arcs = [
+        (hp, k0, k1, _revolution_bezier_arc_bounds(hp, Fraction(k1) - Fraction(k0), origin_f, unit_axis))
+        for hp, _rat, k0, k1 in raw_arcs
+    ]
+    return _RevolutionBounds(arcs, c0, v_domain, v_period, origin, unit_axis)
+
+
+def _analytic_revolution_local(adaptor, *, allow_none=False):
+    """Per-v-band `(r, |C'|, r, |C'_perp|, |C''|)` callable for an analytic
+    meridian of `GeomAbs_SurfaceOfRevolution`."""
+    from OCP.GeomAbs import (
+        GeomAbs_BezierCurve,
+        GeomAbs_BSplineCurve,
+        GeomAbs_Circle,
+        GeomAbs_Ellipse,
+        GeomAbs_Hyperbola,
+        GeomAbs_Line,
+        GeomAbs_OffsetCurve,
+        GeomAbs_Parabola,
+    )
+
+    basis = adaptor.BasisCurve()
+    bkind = basis.GetType()
+    if allow_none and bkind in (GeomAbs_BSplineCurve, GeomAbs_BezierCurve, GeomAbs_OffsetCurve):
+        return None
+    origin, unit_axis = _revolution_axis(adaptor)
+    if bkind == GeomAbs_Line:
+        line_dir = tuple(basis.Line().Direction().Coord())
+        d_perp = min(1.0, _perp_norm(line_dir, unit_axis) * (1.0 + 1e-12))
+
+        def line_rev(v0, v1):
+            pa = tuple(basis.Value(v0).Coord())
+            pb = tuple(basis.Value(v1).Coord())
+            scale = max(1.0, _norm(pa), _norm(pb), _norm(origin))
+            r = max(_axis_distance(pa, origin, unit_axis), _axis_distance(pb, origin, unit_axis))
+            r = r * (1.0 + 1e-12) + 16.0 * math.ulp(scale)
+            return r, 1.0, r, d_perp, 0.0
+
+        return line_rev
+    if bkind == GeomAbs_Circle:
+        circ = basis.Circle()
+        rad = circ.Radius()
+        if not (math.isfinite(rad) and rad > 0.0):
+            raise ValueError('GeomAbs_SurfaceOfRevolution: invalid circle meridian')
+        center = tuple(circ.Location().Coord())
+        r_global = (_axis_distance(center, origin, unit_axis) + rad) * (1.0 + 1e-12) + 16.0 * math.ulp(
+            max(1.0, _norm(center), _norm(origin), rad)
+        )
+
+        def circle_rev(v0, v1):
+            pm = tuple(basis.Value(0.5 * (v0 + v1)).Coord())
+            r_mvt = (_axis_distance(pm, origin, unit_axis) + rad * 0.5 * abs(v1 - v0)) * (
+                1.0 + 1e-12
+            ) + 16.0 * math.ulp(max(1.0, _norm(pm), _norm(origin)))
+            r = min(r_global, r_mvt)
+            return r, rad, r, rad, rad
+
+        return circle_rev
+    if bkind == GeomAbs_Ellipse:
+        elips = basis.Ellipse()
+        major = elips.MajorRadius()
+        if not (math.isfinite(major) and major > 0.0):
+            raise ValueError('GeomAbs_SurfaceOfRevolution: invalid ellipse meridian')
+        center = tuple(elips.Location().Coord())
+        r_global = (_axis_distance(center, origin, unit_axis) + major) * (1.0 + 1e-12) + 16.0 * math.ulp(
+            max(1.0, _norm(center), _norm(origin), major)
+        )
+
+        def ellipse_rev(v0, v1):
+            pm = tuple(basis.Value(0.5 * (v0 + v1)).Coord())
+            r_mvt = (_axis_distance(pm, origin, unit_axis) + major * 0.5 * abs(v1 - v0)) * (
+                1.0 + 1e-12
+            ) + 16.0 * math.ulp(max(1.0, _norm(pm), _norm(origin)))
+            r = min(r_global, r_mvt)
+            return r, major, r, major, major
+
+        return ellipse_rev
+    if bkind == GeomAbs_Parabola:
+        focal = basis.Parabola().Focal()
+        if not (math.isfinite(focal) and focal > 0.0):
+            raise ValueError('GeomAbs_SurfaceOfRevolution: invalid parabola meridian')
+
+        def parabola_rev(v0, v1):
+            far = max(abs(v0), abs(v1))
+            speed = math.hypot(far / (2 * focal), 1.0) * (1.0 + 1e-12)
+            accel = (1.0 / (2 * focal)) * (1.0 + 1e-12)
+            if not (math.isfinite(speed) and math.isfinite(accel)):
+                raise ValueError(f'no derivative bound for an endless CAD surface of revolution meridian {bkind}')
+            pm = tuple(basis.Value(0.5 * (v0 + v1)).Coord())
+            r = (_axis_distance(pm, origin, unit_axis) + speed * 0.5 * abs(v1 - v0)) * (1.0 + 1e-12) + 16.0 * math.ulp(
+                max(1.0, _norm(pm), _norm(origin))
+            )
+            if not math.isfinite(r):
+                raise ValueError(f'no derivative bound for an endless CAD surface of revolution meridian {bkind}')
+            return r, speed, r, speed, accel
+
+        return parabola_rev
+    if bkind == GeomAbs_Hyperbola:
+        a_rad, b_rad = basis.Hyperbola().MajorRadius(), basis.Hyperbola().MinorRadius()
+        if not (math.isfinite(a_rad) and math.isfinite(b_rad) and a_rad > 0.0 and b_rad > 0.0):
+            raise ValueError('GeomAbs_SurfaceOfRevolution: invalid hyperbola meridian')
+
+        def hyperbola_rev(v0, v1):
+            far = max(abs(v0), abs(v1))
+            sinh, cosh = (math.sinh(far), math.cosh(far)) if far < 700 else (math.inf, math.inf)
+            speed = math.hypot(a_rad * sinh, b_rad * cosh) * (1.0 + 1e-12)
+            accel = math.hypot(a_rad * cosh, b_rad * sinh) * (1.0 + 1e-12)
+            if not (math.isfinite(speed) and math.isfinite(accel)):
+                raise ValueError(f'no derivative bound for an endless CAD surface of revolution meridian {bkind}')
+            pm = tuple(basis.Value(0.5 * (v0 + v1)).Coord())
+            r = (_axis_distance(pm, origin, unit_axis) + speed * 0.5 * abs(v1 - v0)) * (1.0 + 1e-12) + 16.0 * math.ulp(
+                max(1.0, _norm(pm), _norm(origin))
+            )
+            if not math.isfinite(r):
+                raise ValueError(f'no derivative bound for an endless CAD surface of revolution meridian {bkind}')
+            return r, speed, r, speed, accel
+
+        return hyperbola_rev
+    raise ValueError(f'no derivative bound for CAD surface of revolution meridian {bkind}')
+
+
 def _surface_bounds(adaptor, spline=None):
     """Bounds for |Fu|, |Fv|, |Fuu|, |Fuv|, |Fvv| in world coordinates.
 
@@ -305,6 +718,7 @@ def _surface_bounds(adaptor, spline=None):
         GeomAbs_Sphere,
         GeomAbs_Torus,
         GeomAbs_SurfaceOfExtrusion,
+        GeomAbs_SurfaceOfRevolution,
         GeomAbs_BSplineSurface,
         GeomAbs_BezierSurface,
         GeomAbs_OffsetCurve,
@@ -340,6 +754,13 @@ def _surface_bounds(adaptor, spline=None):
             return spline.whole
         speed, accel = _curve_bounds(basis, 3)
         return speed, 1.0, accel or 0.0, 0.0, 0.0, accel is None
+    if kind == GeomAbs_SurfaceOfRevolution:
+        rev = spline if spline is not None else _revolution_bounds(adaptor)
+        if rev is not None:
+            return rev.whole
+        local = _analytic_revolution_local(adaptor)
+        v0, v1 = _finite_v_bounds(adaptor)
+        return local(v0, v1)
     raise ValueError(f'no parametric interpolation bound for CAD surface {kind}')
 
 
@@ -355,9 +776,11 @@ def _local_bounds(adaptor):
     apex: face-wide bounds there ask for facets far smaller than the surface
     needs (and, bisected, for facets below the numeric resolution).
     """
-    from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Sphere
+    from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Sphere, GeomAbs_SurfaceOfRevolution
 
     kind = adaptor.GetType()
+    if kind == GeomAbs_SurfaceOfRevolution:
+        return _analytic_revolution_local(adaptor, allow_none=True)
     if kind == GeomAbs_Sphere:
         # F = C + r (cos v cos u, cos v sin u, sin v):
         # |Fu| = |Fuu| = r |cos v|, |Fuv| = r |sin v|, |Fv| = |Fvv| = r.
@@ -1353,7 +1776,13 @@ def _divide_at_c0(shape):
     returned as they are."""
     import cadquery as cq
     from OCP.BRepAdaptor import BRepAdaptor_Surface
-    from OCP.GeomAbs import GeomAbs_BSplineCurve, GeomAbs_BSplineSurface, GeomAbs_C1, GeomAbs_SurfaceOfExtrusion
+    from OCP.GeomAbs import (
+        GeomAbs_BSplineCurve,
+        GeomAbs_BSplineSurface,
+        GeomAbs_C1,
+        GeomAbs_SurfaceOfExtrusion,
+        GeomAbs_SurfaceOfRevolution,
+    )
     from OCP.ShapeUpgrade import ShapeUpgrade_ShapeDivideContinuity
 
     def kinked(face):
@@ -1363,11 +1792,12 @@ def _divide_at_c0(shape):
             return any(spline.UMultiplicity(i) >= spline.UDegree() for i in range(2, spline.NbUKnots())) or any(
                 spline.VMultiplicity(i) >= spline.VDegree() for i in range(2, spline.NbVKnots())
             )
-        if adaptor.GetType() == GeomAbs_SurfaceOfExtrusion:
+        if adaptor.GetType() in (GeomAbs_SurfaceOfExtrusion, GeomAbs_SurfaceOfRevolution):
             basis = adaptor.BasisCurve()
             if basis.GetType() == GeomAbs_BSplineCurve:
                 spline = basis.BSpline()
-                return any(spline.Multiplicity(i) >= spline.Degree() for i in range(2, spline.NbKnots()))
+                first_knot = 1 if spline.IsPeriodic() else 2
+                return any(spline.Multiplicity(i) >= spline.Degree() for i in range(first_knot, spline.NbKnots()))
         return False
 
     faces = shape.Faces()
@@ -1792,7 +2222,13 @@ def _seam_move_bound(adaptor, spline, bounds, du, dv, uv_box):
     """Bound ||F(new) - F(orig)|| in mm over `uv_box`.
     Returns the 3D move bound, or None if unsupported or `uv_box` leaves the proven domain."""
     from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Sphere, GeomAbs_Torus
-    from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Ellipse, GeomAbs_Line, GeomAbs_SurfaceOfExtrusion
+    from OCP.GeomAbs import (
+        GeomAbs_Circle,
+        GeomAbs_Ellipse,
+        GeomAbs_Line,
+        GeomAbs_SurfaceOfExtrusion,
+        GeomAbs_SurfaceOfRevolution,
+    )
 
     u0, u1, v0, v1 = uv_box
     kind = adaptor.GetType()
@@ -1802,8 +2238,14 @@ def _seam_move_bound(adaptor, spline, bounds, du, dv, uv_box):
         kind == GeomAbs_SurfaceOfExtrusion and adaptor.BasisCurve().GetType() in global_bases
     ):
         fu, fv = bounds[:2]  # Analytic first-derivative bounds hold globally on R^2.
-    elif kind == GeomAbs_Cone:
-        fu, fv = _local_bounds(adaptor)(v0 - dv, v1 + dv)[:2]  # Varies only with v; global in u.
+    elif kind == GeomAbs_Cone or (kind == GeomAbs_SurfaceOfRevolution and spline is None):
+        local = _local_bounds(adaptor)
+        if local is None:
+            return None
+        try:
+            fu, fv = local(v0 - dv, v1 + dv)[:2]  # Varies only with v; global in u.
+        except ValueError:
+            return None
     elif spline is not None:
         du0, du1, dv0, dv1 = spline.domain
         in_u = spline.periods[0] is not None or (du0 <= u0 and u1 <= du1)

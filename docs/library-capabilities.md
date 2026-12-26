@@ -149,9 +149,10 @@ combinations and impossible dimensions are rejected before any motion.
 
 The CadQuery adapter exports planar faces (lines, circles, and bounded
 approximations of ellipses/B-splines) and surfaces made of planes, cylinders,
-cones, spheres, tori, extrusions, and B-spline and Bezier surfaces (polynomial
-or rational, periodic, with poles, trimmed). Load STEP/BREP in CadQuery first;
-camlib does not parse STEP.
+cones, spheres, tori, extrusions, surfaces of revolution (with analytic,
+B-spline, Bezier, or offset-curve meridians), and B-spline and Bezier surfaces
+(polynomial or rational, periodic, with poles, trimmed). Load STEP/BREP in
+CadQuery first; camlib does not parse STEP.
 
 A solid's mesh (`export_surface_mesh`) is watertight and comes with a proven
 `surface_error_mm` no larger than the `max_error_mm` asked for. For a spline
@@ -238,7 +239,7 @@ What the adapter does with a spline solid, and reports in the mesh's `source`:
   ones). A face is never meshed on its own: its edges would not be shared with
   its neighbours.
 - Refusals name the face (`face 12 (BSPLINE, 48.300 mm2): ...`): a surface
-  with no bound (a surface of revolution of a spline, an offset surface), a
+  with no bound (an offset surface), a
   face no triangulation matches, or `max_facets` exceeded.
 - Memory (#556) is checked before it is spent, against what is available
   (`CAMLIB_MEMORY_BUDGET_BYTES`, else the system's and the container's free

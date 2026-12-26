@@ -111,8 +111,7 @@ def folded_sheet_block(depth=6.0):
 
 
 def revolved_spline():
-    """A spline profile revolved about an axis: a surface of revolution, for
-    which the adapter has no bound."""
+    """A spline profile revolved about an axis: a surface of revolution."""
     return (
         cq.Workplane("XZ")
         .moveTo(0, 0)
@@ -123,3 +122,17 @@ def revolved_spline():
         .revolve(360, (0, 0, 0), (0, 1, 0))
         .val()
     )
+
+
+def offset_surface_solid(offset=0.5, depth=5.0):
+    """An offset of the saddle B-spline surface extruded down: a valid solid
+    carrying an OFFSET face, for which the adapter has no bound."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
+    from OCP.Geom import Geom_OffsetSurface
+    from OCP.gp import gp_Vec
+
+    base = BRepAdaptor_Surface(saddle_face().wrapped).Surface().Surface()
+    face = BRepBuilderAPI_MakeFace(Geom_OffsetSurface(base, offset), 1e-7).Face()
+    return cq.Shape.cast(BRepPrimAPI_MakePrism(face, gp_Vec(0, 0, -depth)).Shape())
