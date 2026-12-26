@@ -53,7 +53,7 @@ use super::FacingPlan;
 use crate::{
     Point,
     limits::{AvoidArea, Limits, PreparedLimits, REGION_CLEARANCE},
-    motion::{Curve, MoveKind, Vec3},
+    motion::{Curve, MoveKind, Plane, Vec3},
     planar::{Boolean, Boundary, Component, ConstructionOptions, PlanarRegion, PreparedRegion},
     pocket::{Crossing, Stroke},
     stock::CancelSignal,
@@ -110,6 +110,41 @@ impl Frame {
             }
         }
         region
+    }
+    fn world_curve(self, curve: &Curve, op_id: &str) -> Result<Curve, String> {
+        match *curve {
+            Curve::Line { start, end } => Ok(if matches!(self, Frame::World) {
+                curve.clone()
+            } else {
+                Curve::Line {
+                    start: self.to_world(start),
+                    end: self.to_world(end),
+                }
+            }),
+            Curve::Arc {
+                start,
+                end,
+                center,
+                plane: Plane::Xy,
+                sweep_rad,
+            } => Ok(if matches!(self, Frame::World) {
+                curve.clone()
+            } else {
+                Curve::Arc {
+                    start: self.to_world(start),
+                    end: self.to_world(end),
+                    center: self.to_world(center),
+                    plane: Plane::Xy,
+                    sweep_rad,
+                }
+            }),
+            Curve::Arc { plane, .. } => Err(format!(
+                "facing {op_id}: internal planning error: facing routes around limits only support lines and XY arcs, got {plane:?} arc"
+            )),
+            Curve::Helix { .. } => Err(format!(
+                "facing {op_id}: internal planning error: facing routes around limits only support lines and XY arcs, got a helix"
+            )),
+        }
     }
 }
 
@@ -699,32 +734,8 @@ enum At {
     Stretch { stretch: usize, end: usize },
 }
 impl<C: CancelSignal> Builder<'_, C> {
-    fn world_curve(&self, curve: &Curve) -> Curve {
-        let frame = Frame::of(self.plan);
-        if matches!(frame, Frame::World) {
-            return curve.clone();
-        }
-        let world = |p: Vec3| frame.to_world(p);
-        match *curve {
-            Curve::Line { start, end } => Curve::Line {
-                start: world(start),
-                end: world(end),
-            },
-            Curve::Arc {
-                start,
-                end,
-                center,
-                plane,
-                sweep_rad,
-            } => Curve::Arc {
-                start: world(start),
-                end: world(end),
-                center: world(center),
-                plane,
-                sweep_rad,
-            },
-            Curve::Helix { .. } => unreachable!("facing routes use lines and XY arcs"),
-        }
+    fn world_curve(&self, curve: &Curve) -> Result<Curve, String> {
+        Frame::of(self.plan).world_curve(curve, &self.plan.op.id)
     }
 
     fn poll(&self) -> Result<(), String> {
@@ -734,8 +745,8 @@ impl<C: CancelSignal> Builder<'_, C> {
         Ok(())
     }
     fn proven(&self, curve: &Curve, kind: MoveKind) -> Result<bool, String> {
-        self.limits
-            .allows_curve(&self.world_curve(curve), kind != MoveKind::Rapid)
+        let world = self.world_curve(curve)?;
+        self.limits.allows_curve(&world, kind != MoveKind::Rapid)
     }
     /// Plan one move, proven inside the limits first.
     fn push(&mut self, curve: Curve, kind: MoveKind, count: Count) -> Result<(), String> {
@@ -749,13 +760,18 @@ impl<C: CancelSignal> Builder<'_, C> {
         }
         match &curve {
             Curve::Line { .. } if start == end => return Ok(()),
-            Curve::Arc { sweep_rad, .. } if *sweep_rad == 0. || start == end => {
+            Curve::Arc {
+                plane: Plane::Xy,
+                sweep_rad,
+                ..
+            } if *sweep_rad == 0. || start == end => {
                 // A piece of no length: an arc split at its own end.
                 return Ok(());
             }
             _ => {}
         }
-        if !self.proven(&curve, kind)? {
+        let world = self.world_curve(&curve)?;
+        if !self.limits.allows_curve(&world, kind != MoveKind::Rapid)? {
             return Err(if kind == MoveKind::Rapid {
                 format!(
                     "facing {}: the rapid from {start:?} to {end:?} passes through an avoid area below its top; raise the clearance/retract heights above it",
@@ -768,10 +784,9 @@ impl<C: CancelSignal> Builder<'_, C> {
                 )
             });
         }
-        let curve = self.world_curve(&curve);
-        curve.prepare(self.plan.op.tolerance_mm)?;
+        world.prepare(self.plan.op.tolerance_mm)?;
         self.position = end;
-        self.steps.push_back((curve, kind, count));
+        self.steps.push_back((world, kind, count));
         Ok(())
     }
     fn line(&mut self, end: Vec3, kind: MoveKind, count: Count) -> Result<(), String> {
@@ -1516,4 +1531,167 @@ pub(super) fn route(
         steps: builder.steps,
         report: builder.report,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::facing::TraverseAxis;
+
+    #[test]
+    fn world_curve_transforms_lines_and_xy_arcs_and_refuses_unsupported_curves() {
+        let frames = [
+            Frame::World,
+            Frame::Quarter,
+            Frame::Angle { cos: 0.6, sin: 0.8 },
+        ];
+        let line = Curve::Line {
+            start: [1., 2., 3.],
+            end: [4., 5., 3.],
+        };
+        let xy_arc = Curve::Arc {
+            start: [1., 0., 3.],
+            end: [0., 1., 3.],
+            center: [0., 0., 3.],
+            plane: Plane::Xy,
+            sweep_rad: std::f64::consts::FRAC_PI_2,
+        };
+        let helix = Curve::Helix {
+            start: [1., 0., 3.],
+            end: [1., 0., 2.],
+            center: [0., 0., 3.],
+            plane: Plane::Xy,
+            sweep_rad: std::f64::consts::TAU,
+        };
+        let xz_arc = Curve::Arc {
+            start: [1., 0., 3.],
+            end: [0., 0., 4.],
+            center: [0., 0., 3.],
+            plane: Plane::Xz,
+            sweep_rad: std::f64::consts::FRAC_PI_2,
+        };
+        let yz_arc = Curve::Arc {
+            start: [0., 1., 3.],
+            end: [0., 0., 4.],
+            center: [0., 0., 3.],
+            plane: Plane::Yz,
+            sweep_rad: std::f64::consts::FRAC_PI_2,
+        };
+
+        for frame in frames {
+            assert_eq!(
+                frame.world_curve(&line, "face-1").unwrap(),
+                Curve::Line {
+                    start: frame.to_world([1., 2., 3.]),
+                    end: frame.to_world([4., 5., 3.]),
+                }
+            );
+            assert_eq!(
+                frame.world_curve(&xy_arc, "face-1").unwrap(),
+                Curve::Arc {
+                    start: frame.to_world([1., 0., 3.]),
+                    end: frame.to_world([0., 1., 3.]),
+                    center: frame.to_world([0., 0., 3.]),
+                    plane: Plane::Xy,
+                    sweep_rad: std::f64::consts::FRAC_PI_2,
+                }
+            );
+
+            let helix_err = frame.world_curve(&helix, "face-1").unwrap_err();
+            assert!(helix_err.contains("face-1"), "{helix_err}");
+            assert!(helix_err.contains("helix"), "{helix_err}");
+
+            for (bad_arc, plane_label) in [(&xz_arc, "Xz"), (&yz_arc, "Yz")] {
+                let arc_err = frame.world_curve(bad_arc, "face-1").unwrap_err();
+                assert!(arc_err.contains("face-1"), "{arc_err}");
+                assert!(arc_err.contains(plane_label), "{arc_err}");
+            }
+        }
+    }
+
+    #[test]
+    fn builder_proven_and_push_refuse_helix_and_non_xy_arcs_without_mutating_state() {
+        let manifest: crate::stream::StreamManifest =
+            serde_json::from_str(include_str!("../../fixtures/operations/facing.json")).unwrap();
+        let crate::pocket::Operation::Facing(base) = manifest.operations[0].clone() else {
+            panic!("facing fixture")
+        };
+        let tool = &manifest.tools[0];
+        let spec = manifest.stock.height().unwrap();
+
+        for axis in [TraverseAxis::X, TraverseAxis::Y] {
+            let mut op = base.clone();
+            op.axis = axis;
+            let op_id = op.id.clone();
+            let plan = FacingPlan::prepare(
+                op,
+                tool,
+                spec,
+                manifest.initial_position_mm,
+                1,
+                &crate::stock::NEVER,
+            )
+            .unwrap();
+            let radius = tool.cutter.diameter_mm / 2.;
+            let frame = Frame::of(&plan);
+            let initial = frame.to_rows(plan.initial);
+            let geometry = Geometry {
+                plan: &plan,
+                radius,
+                stock_lo: [spec.min_mm[0], spec.min_mm[1]],
+                stock_hi: [spec.max_mm[0], spec.max_mm[1]],
+                angled: None,
+            };
+            let limits = PreparedLimits::new(
+                &Limits {
+                    contain: None,
+                    avoid: vec![],
+                },
+                radius,
+                plan.op.tolerance_mm,
+            )
+            .unwrap();
+            let mut builder = Builder {
+                plan: &plan,
+                geometry,
+                limits,
+                cancel: &crate::stock::NEVER,
+                position: initial,
+                steps: VecDeque::new(),
+                report: AroundLimitsReport::default(),
+            };
+
+            let helix = Curve::Helix {
+                start: initial,
+                end: [initial[0], initial[1], initial[2] - 1.],
+                center: [initial[0] - 1., initial[1], initial[2]],
+                plane: Plane::Xy,
+                sweep_rad: std::f64::consts::TAU,
+            };
+            let proven_err = builder.proven(&helix, MoveKind::Cut).unwrap_err();
+            assert!(proven_err.contains(&op_id), "{proven_err}");
+            assert!(proven_err.contains("helix"), "{proven_err}");
+
+            let push_err = builder.push(helix, MoveKind::Cut, Count::Row).unwrap_err();
+            assert!(push_err.contains(&op_id), "{push_err}");
+            assert!(push_err.contains("helix"), "{push_err}");
+            assert_eq!(builder.position, initial);
+            assert!(builder.steps.is_empty());
+
+            let zero_xz_arc = Curve::Arc {
+                start: initial,
+                end: initial,
+                center: [initial[0] - 1., initial[1], initial[2]],
+                plane: Plane::Xz,
+                sweep_rad: 0.,
+            };
+            let arc_err = builder
+                .push(zero_xz_arc, MoveKind::Cut, Count::Row)
+                .unwrap_err();
+            assert!(arc_err.contains(&op_id), "{arc_err}");
+            assert!(arc_err.contains("Xz"), "{arc_err}");
+            assert_eq!(builder.position, initial);
+            assert!(builder.steps.is_empty());
+        }
+    }
 }
