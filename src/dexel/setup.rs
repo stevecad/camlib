@@ -40,6 +40,19 @@ pub(crate) struct SetupDelta {
     pub(super) round: Option<super::round::RoundPass>,
 }
 
+impl super::DexelDelta {
+    /// The pending ramp exit (`IndexableRampExit`) the move leaves, wherever
+    /// it was admitted: on the setup's own heights, or on the +Z view.
+    pub(crate) fn pending_indexable_ramp(
+        &self,
+    ) -> Option<&crate::tool::rotational::IndexableRampExit> {
+        let own = self.setup.heights.as_ref();
+        own.map_or(&self.view, |(_, delta)| delta)
+            .indexable_ramp
+            .as_ref()
+    }
+}
+
 /// The coordinates of a point of the stock in the frame's own.
 fn seen_from(frame: &WorkFrame, p: Vec3) -> Vec3 {
     let q: Vec3 = std::array::from_fn(|k| p[k] - frame.origin_mm[k]);
