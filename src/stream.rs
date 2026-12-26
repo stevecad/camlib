@@ -1034,24 +1034,100 @@ struct CheckpointFields {
     /// coordinates (+Z where the checkpoint records none).
     axis: Vec3,
     controls: Option<ControlState>,
+    /// Pending indexable linear-ramp exit/reversal clearance state (#773).
+    indexable_ramp: Option<crate::tool::rotational::IndexableRampExit>,
 }
 /// A checkpoint's flags byte: it has a last motion ID, it records the
-/// spindle tool (a u32 after the cell count and any control state), and it
-/// records a tool axis other than +Z (three f64 after that; tri-dexel runs).
+/// spindle tool (a u32 after the cell count and any control state), it
+/// records a tool axis other than +Z (three f64 after that; tri-dexel runs),
+/// and it optionally records a pending indexable linear-ramp exit state.
 const HAS_LAST: u8 = 1;
 const HAS_SPINDLE: u8 = 2;
 const HAS_AXIS: u8 = 4;
+const HAS_INDEXABLE_RAMP: u8 = 8;
+/// Fixed byte size of an encoded `IndexableRampExit` in a checkpoint header:
+/// tool index (4) + ramp_end (24) + end (24) + ramp_dir (16) + dir (16)
+/// + center_radius_mm (8) + clear_z_mm (8) + d_center_mm (8).
+const INDEXABLE_RAMP_BYTES: usize = 4 + 24 + 24 + 16 + 16 + 8 + 8 + 8;
 /// The tool axis of every three-axis move.
 const UP: Vec3 = [0., 0., 1.];
 /// The recorded spindle tool of a run that has not moved a tool yet.
 const NO_TOOL: u32 = u32::MAX;
+fn put_indexable_ramp(
+    body: &mut Vec<u8>,
+    manifest: &StreamManifest,
+    ramp: &crate::tool::rotational::IndexableRampExit,
+) -> Result<(), String> {
+    let idx = manifest
+        .tools
+        .iter()
+        .position(|t| t.id == ramp.tool)
+        .ok_or("checkpoint of an undeclared indexable ramp tool")? as u32;
+    put_u32(body, idx);
+    put_vec3(body, ramp.ramp_end);
+    put_vec3(body, ramp.end);
+    put_f64(body, ramp.ramp_dir[0]);
+    put_f64(body, ramp.ramp_dir[1]);
+    put_f64(body, ramp.dir[0]);
+    put_f64(body, ramp.dir[1]);
+    put_f64(body, ramp.center_radius_mm);
+    put_f64(body, ramp.clear_z_mm);
+    put_f64(body, ramp.d_center_mm);
+    Ok(())
+}
+fn read_indexable_ramp(
+    body: &mut Decoder<'_>,
+    manifest: &StreamManifest,
+) -> Result<crate::tool::rotational::IndexableRampExit, String> {
+    let idx = body.u32()? as usize;
+    let tool = manifest
+        .tools
+        .get(idx)
+        .ok_or("invalid checkpoint indexable ramp tool")?
+        .id
+        .clone();
+    let ramp_end = body.vec3()?;
+    let end = body.vec3()?;
+    let ramp_dir = [body.f64()?, body.f64()?];
+    let dir = [body.f64()?, body.f64()?];
+    let center_radius_mm = body.f64()?;
+    let clear_z_mm = body.f64()?;
+    let d_center_mm = body.f64()?;
+    let unit = |v: [f64; 2]| {
+        let sq = v[0] * v[0] + v[1] * v[1];
+        sq.is_finite() && (sq - 1.).abs() <= 1e-6
+    };
+    if !point_valid(ramp_end)
+        || !point_valid(end)
+        || !unit(ramp_dir)
+        || !unit(dir)
+        || !center_radius_mm.is_finite()
+        || center_radius_mm <= 0.
+        || !clear_z_mm.is_finite()
+        || !d_center_mm.is_finite()
+        || d_center_mm <= 0.
+    {
+        return Err("invalid checkpoint indexable ramp exit state".into());
+    }
+    Ok(crate::tool::rotational::IndexableRampExit {
+        tool,
+        ramp_end,
+        end,
+        ramp_dir,
+        dir,
+        center_radius_mm,
+        clear_z_mm,
+        d_center_mm,
+    })
+}
 impl CheckpointFields {
     fn read(body: &mut Decoder<'_>, manifest: &StreamManifest) -> Result<Self, String> {
         let sequence = body.u64()?;
         let position = body.vec3()?;
         let flags = body.u8()?;
-        if flags > (HAS_LAST | HAS_SPINDLE | HAS_AXIS)
+        if flags > (HAS_LAST | HAS_SPINDLE | HAS_AXIS | HAS_INDEXABLE_RAMP)
             || flags & HAS_AXIS != 0 && manifest.stock.dexel().is_none()
+            || flags & HAS_INDEXABLE_RAMP != 0 && manifest.stock.turn().is_some()
         {
             return Err("invalid stock checkpoint cursor/shape/position".into());
         }
@@ -1076,6 +1152,11 @@ impl CheckpointFields {
                 body.vec3()?
             } else {
                 UP
+            },
+            indexable_ramp: if flags & HAS_INDEXABLE_RAMP != 0 {
+                Some(read_indexable_ramp(body, manifest)?)
+            } else {
+                None
             },
         })
     }
@@ -1202,6 +1283,70 @@ pub struct StreamReceiver {
     /// What the finished setup's passes emptied, for the setups to come that
     /// look at the part as it did (#736).
     emptied: Vec<crate::indexed::Emptied>,
+    /// Prepared indexable tool assemblies, kept so a receiver following wire
+    /// frames can track pending linear-ramp exits without re-preparing tools.
+    indexable_tools: std::sync::Arc<HashMap<String, PreparedAssembly>>,
+}
+
+fn prepare_indexable_tools(
+    manifest: &StreamManifest,
+) -> Result<std::sync::Arc<HashMap<String, PreparedAssembly>>, String> {
+    let tools = manifest
+        .tools
+        .iter()
+        .filter(|t| t.cutter.shape.indexable().is_some())
+        .map(|t| Ok((t.id.clone(), t.prepare()?)))
+        .collect::<Result<HashMap<_, _>, String>>()?;
+    Ok(std::sync::Arc::new(tools))
+}
+
+/// Advance or derive a receiver's pending indexable linear-ramp exit state from
+/// a received motion frame. Because wire frames do not report stock contact
+/// when no stored cell/ray bound changes, any descending cutting line of an
+/// indexable tool is conservatively treated as a ramp; after a checkpoint
+/// restore this can only refuse more, never less.
+fn advance_received_indexable_ramp(
+    prev: Option<&crate::tool::rotational::IndexableRampExit>,
+    tool: Option<&PreparedAssembly>,
+    local_motion: &Motion,
+    stock_min: Vec3,
+    stock_max: Vec3,
+    options: SweepOptions,
+) -> Option<crate::tool::rotational::IndexableRampExit> {
+    let end = local_motion.curve.end();
+    let bounds = local_motion
+        .curve
+        .prepare(options.tolerance_mm)
+        .ok()
+        .map(|p| p.bounds());
+    let scale = stock_min
+        .iter()
+        .chain(&stock_max)
+        .chain(bounds.iter().flat_map(|b| b.min.iter().chain(&b.max)))
+        .map(|x| x.abs())
+        .fold(1., f64::max);
+    let guard = options.tolerance_mm.max(512. * f64::EPSILON * scale);
+    // If a received frame fails the transition check, the held state could only
+    // have come from an over-approximated air descent (a producer refuses any
+    // invalid transition after an in-stock ramp), so drop it rather than
+    // rejecting a valid stream frame.
+    let mut ramp_exit = prev.and_then(|exit| {
+        crate::tool::rotational::check_ramp_exit_transition(exit, local_motion, end, guard)
+            .ok()
+            .flatten()
+    });
+    if local_motion.kind.cuts()
+        && let Some(tool) = tool
+        && let Ok(Some(new_exit)) =
+            crate::tool::rotational::check_cutting_descent(tool, local_motion, end)
+    {
+        ramp_exit = Some(crate::tool::rotational::merge_ramp_exit(
+            ramp_exit.as_ref(),
+            new_exit,
+            guard,
+        ));
+    }
+    ramp_exit
 }
 impl StreamProducer {
     pub fn new(manifest: StreamManifest) -> Result<Self, String> {
@@ -2531,6 +2676,7 @@ impl StreamReceiver {
             },
         };
         let identity = identity_bytes(&manifest)?;
+        let indexable_tools = prepare_indexable_tools(&manifest)?;
         let axis = manifest
             .indexed
             .as_ref()
@@ -2552,6 +2698,7 @@ impl StreamReceiver {
             restored_proofs: None,
             axis,
             emptied: vec![],
+            indexable_tools,
         })
     }
     /// The committed height-field stock (milling and thermal runs).
@@ -2640,6 +2787,39 @@ impl StreamReceiver {
         if chunk.motion.kind.is_rapid() && !chunk.changes.is_empty() {
             return Err("a rapid removes no stock".into());
         }
+        let received_ramp = if native.is_none() {
+            let stock = self.stock.dexel()?;
+            let prev = stock.pending_indexable_ramp();
+            let tool = self.indexable_tools.get(&chunk.motion.tool);
+            if prev.is_none() && tool.is_none() {
+                None
+            } else {
+                self.manifest
+                    .tools
+                    .iter()
+                    .find(|t| t.id == chunk.motion.tool)
+                    .and_then(|def| {
+                        stock.indexable_ramp_motion(
+                            self.manifest.indexed.as_ref(),
+                            def,
+                            &chunk.motion,
+                            self.manifest.sweep.tolerance_mm,
+                        )
+                    })
+                    .and_then(|(local_motion, min_mm, max_mm)| {
+                        advance_received_indexable_ramp(
+                            prev,
+                            tool,
+                            &local_motion,
+                            min_mm,
+                            max_mm,
+                            self.manifest.sweep,
+                        )
+                    })
+            }
+        } else {
+            None
+        };
         let RunStock::Dexel(stock) = &mut self.stock else {
             return Err("tri-dexel chunk on a run without tri-dexel stock".into());
         };
@@ -2653,7 +2833,12 @@ impl StreamReceiver {
                 }
                 stock.apply_delta(delta)?
             }
-            None => stock.apply_changes(&chunk.motion, 1., &chunk.changes)?,
+            None => {
+                stock.apply_changes(&chunk.motion, 1., &chunk.changes)?;
+                if received_ramp.is_some() {
+                    stock.restore_indexable_ramp(received_ramp);
+                }
+            }
         }
         self.axis = axis;
         self.sequence = to_complete;
@@ -2843,7 +3028,33 @@ impl StreamReceiver {
             return Err("stream chunk missing, repeated or out of order".into());
         }
         self.check_motion(&chunk.motion)?;
-        self.stock.height_mut()?.apply_delta(&chunk.delta)?;
+        let received_ramp = {
+            let stock = self.stock.height()?;
+            if chunk.delta.native_identity == Some(stock.identity()) {
+                None
+            } else {
+                let prev = stock.indexable_ramp();
+                let tool = self.indexable_tools.get(&chunk.motion.tool);
+                if prev.is_none() && tool.is_none() {
+                    None
+                } else {
+                    let spec = stock.spec();
+                    advance_received_indexable_ramp(
+                        prev,
+                        tool,
+                        &chunk.motion,
+                        spec.min_mm,
+                        spec.max_mm,
+                        self.manifest.sweep,
+                    )
+                }
+            }
+        };
+        let stock = self.stock.height_mut()?;
+        stock.apply_delta(&chunk.delta)?;
+        if received_ramp.is_some() {
+            stock.set_indexable_ramp(received_ramp);
+        }
         self.sequence = chunk.to_complete;
         self.position = chunk.motion.curve.end();
         self.last_motion_id = Some(chunk.motion.id);
@@ -2893,11 +3104,17 @@ impl StreamReceiver {
         if recorded == Some(NO_TOOL) && self.sequence != 0 {
             return Err("checkpoint of a moved run without its spindle tool".into());
         }
+        let ramp = match &self.stock {
+            RunStock::Height(stock) => stock.indexable_ramp(),
+            RunStock::Dexel(stock) => stock.pending_indexable_ramp(),
+            RunStock::Turn(_) => None,
+        };
         put_u8(
             &mut body,
             (u8::from(self.last_motion_id.is_some()) * HAS_LAST)
                 | (u8::from(recorded.is_some()) * HAS_SPINDLE)
-                | (u8::from(self.axis != UP) * HAS_AXIS),
+                | (u8::from(self.axis != UP) * HAS_AXIS)
+                | (u8::from(ramp.is_some()) * HAS_INDEXABLE_RAMP),
         );
         put_u64(&mut body, self.last_motion_id.unwrap_or(0));
         match &self.stock {
@@ -2909,6 +3126,9 @@ impl StreamReceiver {
                 }
                 if let Some(t) = recorded {
                     put_u32(&mut body, t);
+                }
+                if let Some(ramp) = ramp {
+                    put_indexable_ramp(&mut body, &self.manifest, ramp)?;
                 }
                 let digest = (proofs.is_some() || columns).then(|| cells_digest(stock.cells()));
                 let mut section = proofs
@@ -2951,6 +3171,9 @@ impl StreamReceiver {
                 }
                 if self.axis != UP {
                     put_vec3(&mut body, self.axis);
+                }
+                if let Some(ramp) = ramp {
+                    put_indexable_ramp(&mut body, &self.manifest, ramp)?;
                 }
                 let bytes = stock.grid().total_rays() * 8 + stock.intervals() * 16;
                 check_size(body.len() + bytes, limit)?;
@@ -3030,6 +3253,7 @@ impl StreamReceiver {
             restored_proofs: None,
             axis: UP,
             emptied: vec![],
+            indexable_tools: std::sync::Arc::new(HashMap::new()),
         })
     }
     fn from_checkpoint_dexel(
@@ -3063,7 +3287,9 @@ impl StreamReceiver {
         }
         let up = crate::motion::WorkFrame::identity();
         stock.begin_in(setup.map_or(&up, |s| &s.frame))?;
+        stock.restore_indexable_ramp(fields.indexable_ramp.clone());
         let (last_tool, last_tool_known) = fields.spindle_tool(&manifest);
+        let indexable_tools = prepare_indexable_tools(&manifest)?;
         Ok(Self {
             identity: identity_bytes(&manifest)?,
             manifest,
@@ -3082,6 +3308,7 @@ impl StreamReceiver {
             restored_proofs: None,
             axis: fields.axis,
             emptied,
+            indexable_tools,
         })
     }
     /// A single retained file, parsed into final cell storage in bounded blocks.
@@ -3132,9 +3359,12 @@ impl StreamReceiver {
             }
             read_prefix(reader, &mut prefix, count, length)?;
         }
-        // The flags byte says whether the spindle tool follows.
+        // The flags byte says whether the spindle tool and indexable ramp exit follow.
         if flags & HAS_SPINDLE != 0 {
             read_prefix(reader, &mut prefix, 4, length)?;
+        }
+        if flags & HAS_INDEXABLE_RAMP != 0 {
+            read_prefix(reader, &mut prefix, INDEXABLE_RAMP_BYTES, length)?;
         }
         let mut meta = Decoder {
             bytes: &prefix,
@@ -3205,7 +3435,9 @@ impl StreamReceiver {
         if let Some(initial) = &manifest.initial_stock {
             stock.initial_volume(initial)?;
         }
+        stock.set_indexable_ramp(fields.indexable_ramp.clone());
         let (last_tool, last_tool_known) = fields.spindle_tool(&manifest);
+        let indexable_tools = prepare_indexable_tools(&manifest)?;
         Ok(Self {
             manifest,
             identity,
@@ -3222,6 +3454,7 @@ impl StreamReceiver {
             restored_proofs,
             axis: UP,
             emptied: vec![],
+            indexable_tools,
         })
     }
     /// A lathe move's first `fraction` from the stock at its start (the
@@ -3785,6 +4018,7 @@ fn decode_chunk_prepared(
         axial_column: None,
         departure: None,
         shift: false,
+        indexable_ramp: None,
     };
     let chunk = MotionChunk {
         sequence,

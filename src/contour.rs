@@ -396,12 +396,31 @@ impl ContourPlan {
         spec.grid()?;
         let tool = assembly.prepare()?;
         let cutter = tool.cutter().definition();
+        let indexable_center_radius_mm = crate::tool::rotational::indexable_center_radius_mm(&tool);
+        let indexable_body_recess_mm = crate::tool::rotational::indexable_body_recess_mm(&tool);
+        let indexable_recess_radial_margin_mm =
+            crate::tool::rotational::indexable_recess_radial_margin_mm(&tool);
         if let Some(m) = cutter.shape.indexable() {
             if op.stepdown_mm > m.max_depth_of_cut_mm {
                 return Err("indexable contour stepdown_mm exceeds max_depth_of_cut_mm".into());
             }
-            if op.entry.is_some() || op.tabs.is_some() {
-                return Err("indexable Contour requires exterior air entry and no tabs; ramped/tab transitions are unsupported".into());
+            if op.tabs.is_some() {
+                return Err("indexable Contour does not support holding tabs; remove tabs".into());
+            }
+            if let Some(crate::entry::PocketEntry::Ramp(r)) = &op.entry {
+                if r.angle_rad.to_degrees() > m.max_ramp_angle_deg {
+                    return Err(
+                        "indexable RampEntry exceeds max_ramp_angle_deg; reduce the entry angle"
+                            .into(),
+                    );
+                }
+                let feed_z = op
+                    .feed_z_mm
+                    .or(op.retract_z_mm)
+                    .unwrap_or(op.clearance_z_mm);
+                if spec.max_mm[2] + crate::entry::skin(op.tolerance_mm) >= feed_z {
+                    return Err("indexable ramp needs feed_z_mm above its stock entry height plus the numerical clearance reserve".into());
+                }
             }
         }
         // Wall passes (#618): the offsets from the final one, outermost first.
@@ -728,17 +747,51 @@ impl ContourPlan {
         } else {
             vec![]
         };
+        let entry_top_clearance_mm = if ramp.is_some() && indexable_center_radius_mm.is_some() {
+            crate::entry::skin(op.tolerance_mm)
+        } else {
+            0.
+        };
         if let Some(ramp) = &ramp {
             // Refused before any motion.
             for (index, ring) in loops.iter().enumerate() {
-                let length: f64 = ring.iter().map(crate::profiles::stroke_length).sum();
-                let mut above = spec.max_mm[2];
+                let length: f64 = if let Some(r_center) = indexable_center_radius_mm {
+                    let plan =
+                        crate::profiles::indexable_ramp_plan(ring, r_center, op.tolerance_mm);
+                    let straight: f64 = plan.iter().sum();
+                    if straight <= 64. * op.tolerance_mm {
+                        return Err(format!(
+                            "contour {}, loop {index}: indexable RampEntry requires straight segments long enough to clear the cutter's {:.4} mm noncutting center clearance",
+                            op.id,
+                            2. * r_center + crate::entry::skin(op.tolerance_mm)
+                        ));
+                    }
+                    straight
+                } else {
+                    ring.iter().map(crate::profiles::stroke_length).sum()
+                };
+                let mut above = spec.max_mm[2] + entry_top_clearance_mm;
                 for &level in ramp_levels
                     .iter()
                     .chain(ramp_levels.is_empty().then_some(&target))
                 {
-                    ramp.laps(length, above - level, op.stepdown_mm)
+                    let depth = above - level;
+                    let laps = ramp
+                        .laps(length, depth, op.stepdown_mm)
                         .map_err(|e| format!("contour {}, loop {index}: {e}", op.id))?;
+                    if let (Some(r_center), Some(recess)) =
+                        (indexable_center_radius_mm, indexable_body_recess_mm)
+                    {
+                        let slope = (depth / laps as f64) / length;
+                        let ridge = 2. * r_center * slope;
+                        if recess <= ridge + 64. * op.tolerance_mm {
+                            return Err(format!(
+                                "contour {}, loop {index}: body recess {recess:.4} mm is not greater than the {ridge:.4} mm uncut center ridge at ramp angle {:.3} degrees; reduce ramp angle or use a cutter with deeper recess",
+                                op.id,
+                                metallic::atan2(depth / laps as f64, length).to_degrees()
+                            ));
+                        }
+                    }
                     above = level;
                 }
             }
@@ -1363,6 +1416,10 @@ impl ContourPlan {
             motion.entry_ramp = Some(ramp);
             motion.ramp_levels = ramp_levels;
             motion.ramp_by_level = ramp_by_level;
+            motion.indexable_center_radius_mm = indexable_center_radius_mm;
+            motion.indexable_body_recess_mm = indexable_body_recess_mm;
+            motion.indexable_recess_radial_margin_mm = indexable_recess_radial_margin_mm;
+            motion.entry_top_clearance_mm = entry_top_clearance_mm;
         }
         if let Some(limits) = limits {
             motion.limits = Some(crate::limits::PreparedLimits::new(

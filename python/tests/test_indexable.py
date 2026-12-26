@@ -7,15 +7,30 @@ import math
 import unittest
 from tempfile import TemporaryDirectory
 
-from camlib import Engine, ToolAssembly
+from camlib import Engine, StockContactOptions, StreamChecks, ToolAssembly
 from camlib.jobs import Job, Setup, OperationNode, RegenerationCache
 from camlib.material import Options, Target, Verifier
-from camlib.motion import Program
-from camlib.operations import Pocket, HelicalEntry, RampEntry, Contour, OffsetClearing
+from camlib.motion import Line, Program
+from camlib.operations import (
+    Pocket,
+    HelicalEntry,
+    RampEntry,
+    Contour,
+    OffsetClearing,
+    SuppliedToolpath,
+    Tabs,
+    ToolpathMove,
+)
 from camlib.planar import Boundary, Component, PlanarRegion
 from camlib.post import LoweringOptions, Machine, ToolSetting, post_events
 from camlib.postprocessor import GCodeDialect
-from camlib.simulation import OperationUpdate, Simulation, SimulationError, StockSpec
+from camlib.simulation import (
+    DexelStockSpec,
+    OperationUpdate,
+    Simulation,
+    SimulationError,
+    StockSpec,
+)
 from support.indexable import facing_job, roughing_job, tool
 
 
@@ -318,3 +333,246 @@ class IndexableTest(unittest.TestCase):
             with self.subTest(strategy=type(c['operations'][0]).__name__), Simulation(**c) as sim:
                 list(sim.run_operations())
                 self.assertGreater(sim.state.volume()['removed_lower_mm3'], 0)
+
+    def _mill_machine(self, mill, initial_position_mm):
+        setting = ToolSetting.for_tool(mill, number=1, length_register=1, position_after_mm=initial_position_mm)
+        return Machine(
+            'synthetic indexable post',
+            (setting,),
+            dialect=GCodeDialect.linuxcnc(),
+            output_units='mm',
+            decimals=3,
+            max_feed_mm_min=10000,
+            max_spindle_rpm=30000,
+            planes=('xy', 'xz', 'yz'),
+            arcs=True,
+            helices=True,
+            max_sweep_rad=6.283185307179586,
+            max_tool_number=99,
+            max_length_register=99,
+            tool_changes=True,
+            flood=True,
+            mist=True,
+            tool_change_position_mode='table',
+            rapid_mm_min=6000,
+        )
+
+    def test_pocket_ramp_entry_plans_simulates_and_posts_for_face_and_high_feed(self):
+        region = PlanarRegion('pocket', (Component(Boundary.polygon(((-25, -20), (25, -20), (25, 20), (-25, 20)))),))
+        for rounded in (False, True):
+            mill = tool(rounded)
+            op = Pocket(
+                'pocket',
+                mill,
+                region,
+                6,
+                5.0,
+                0.5,
+                3,
+                12,
+                entry=RampEntry(angle_deg=2, min_length_mm=5),
+                feed_mm_min=500,
+                plunge_mm_min=100,
+                spindle_rpm=1000,
+                tool_number=1,
+                length_register=1,
+                coolant='flood',
+            )
+            for stock_kind, stock in (
+                ('height', StockSpec((-25, -20, 0), (25, 20, 6), 0.5)),
+                ('dexel', DexelStockSpec((-25, -20, 0), (25, 20, 6), 0.5)),
+            ):
+                with self.subTest(rounded=rounded, stock=stock_kind):
+                    cfg = dict(
+                        stock=stock,
+                        tools=(mill,),
+                        operations=(op,),
+                        revision='indexable-ramp-1',
+                        initial_position_mm=(0, 0, 12),
+                    )
+                    events = []
+                    with Simulation(**cfg) as sim:
+                        for update in sim.run_operations():
+                            if isinstance(update, OperationUpdate):
+                                events.extend(update.events)
+                            else:
+                                events.append(dict(kind='motion', motion=update.motion))
+                        self.assertGreater(sim.state.volume()['removed_lower_mm3'], 0)
+                    ramps = [
+                        e['motion']['curve']
+                        for e in events
+                        if e['kind'] == 'motion'
+                        and e['motion']['curve']['kind'] == 'line'
+                        and e['motion']['curve']['end'][2] < e['motion']['curve']['start'][2]
+                        and math.hypot(
+                            e['motion']['curve']['end'][0] - e['motion']['curve']['start'][0],
+                            e['motion']['curve']['end'][1] - e['motion']['curve']['start'][1],
+                        )
+                        > 0
+                    ]
+                    self.assertTrue(ramps)
+                    for curve in ramps:
+                        dx = curve['end'][0] - curve['start'][0]
+                        dy = curve['end'][1] - curve['start'][1]
+                        dz = curve['start'][2] - curve['end'][2]
+                        self.assertLessEqual(math.degrees(math.atan2(dz, math.hypot(dx, dy))), 2.0 + 1e-6)
+                    setup = Setup('main', stock, (mill,), (OperationNode(op, sources=()),), (0, 0, 12))
+                    job = Job('indexable-pocket-ramp', '1', (setup,))
+                    machine = self._mill_machine(mill, (0, 0, 12))
+                    posted = job.post_nc('main', machine=machine, accept={'unchecked_machine'})
+                    self.assertTrue(posted.text)
+                    self.assertGreater(posted.motions, 0)
+                    self.assertEqual(posted.findings, ())
+
+    def test_contour_ramp_entry_plans_simulates_and_posts_for_face_and_high_feed(self):
+        region = PlanarRegion('part', (Component(Boundary.polygon(((-8, -6), (8, -6), (8, 6), (-8, 6)))),))
+        for rounded in (False, True):
+            mill = tool(rounded)
+            op = Contour(
+                'outline',
+                mill,
+                region,
+                floor_z_mm=5.0,
+                stepdown_mm=0.5,
+                clearance_z_mm=12,
+                lead_in_mm=2,
+                lead_out_mm=2,
+                entry=RampEntry(angle_deg=2),
+                feed_mm_min=500,
+                plunge_mm_min=100,
+                spindle_rpm=1000,
+                tool_number=1,
+                length_register=1,
+                coolant='flood',
+            )
+            for stock_kind, stock in (
+                ('height', StockSpec((-22, -20, 0), (22, 20, 6), 0.5)),
+                ('dexel', DexelStockSpec((-22, -20, 0), (22, 20, 6), 0.5)),
+            ):
+                with self.subTest(rounded=rounded, stock=stock_kind):
+                    setup = Setup('main', stock, (mill,), (OperationNode(op, sources=()),), (0, 0, 12))
+                    job = Job('indexable-contour-ramp', '1', (setup,))
+                    machine = self._mill_machine(mill, (0, 0, 12))
+                    posted = job.post_nc('main', machine=machine, accept={'unchecked_machine'})
+                    self.assertTrue(posted.text)
+                    self.assertGreater(posted.motions, 0)
+                    self.assertEqual(posted.findings, ())
+
+    def test_ramp_entry_refusals_and_supplied_reversal_checks(self):
+        mill = tool(False)
+        region = PlanarRegion('part', (Component(Boundary.polygon(((-8, -6), (8, -6), (8, 6), (-8, 6)))),))
+        stock = StockSpec((-22, -20, 0), (22, 20, 6), 0.5)
+        # Steep contour ramp refused.
+        steep = Contour(
+            'steep',
+            mill,
+            region,
+            floor_z_mm=5.5,
+            stepdown_mm=0.5,
+            clearance_z_mm=12,
+            lead_in_mm=2,
+            lead_out_mm=2,
+            entry=RampEntry(angle_deg=5),
+            feed_mm_min=500,
+            plunge_mm_min=100,
+            spindle_rpm=1000,
+            tool_number=1,
+            length_register=1,
+            coolant='flood',
+        )
+        with self.assertRaisesRegex((ValueError, SimulationError), 'max_ramp_angle_deg'):
+            with Simulation(
+                stock=stock, tools=(mill,), operations=(steep,), revision='r1', initial_position_mm=(0, 0, 12)
+            ) as sim:
+                list(sim.run_operations())
+
+        # Contour tabs with indexable cutter refused.
+        tabbed = replace(
+            steep, id='tabbed', entry=RampEntry(angle_deg=2), tabs=Tabs(count=2, width_mm=2, height_mm=0.3)
+        )
+        with self.assertRaisesRegex((ValueError, SimulationError), 'tabs'):
+            with Simulation(
+                stock=stock, tools=(mill,), operations=(tabbed,), revision='r2', initial_position_mm=(0, 0, 12)
+            ) as sim:
+                list(sim.run_operations())
+
+        # Zero max_ramp_angle_deg forbids RampEntry.
+        data = json.loads(json.dumps(mill.to_dict()))
+        data['cutter']['shape']['milling']['max_ramp_angle_deg'] = 0.0
+        zero_ramp_mill = ToolAssembly.from_dict(data)
+        zero_pocket = Pocket(
+            'zero',
+            zero_ramp_mill,
+            PlanarRegion('p', (Component(Boundary.polygon(((-25, -20), (25, -20), (25, 20), (-25, 20)))),)),
+            6,
+            5.5,
+            0.5,
+            3,
+            12,
+            entry=RampEntry(angle_deg=1, min_length_mm=5),
+            feed_mm_min=500,
+            plunge_mm_min=100,
+            spindle_rpm=1000,
+            tool_number=1,
+            length_register=1,
+            coolant='flood',
+        )
+        with self.assertRaisesRegex((ValueError, SimulationError), 'max_ramp_angle_deg'):
+            with Simulation(
+                stock=StockSpec((-25, -20, 0), (25, 20, 6), 0.5),
+                tools=(zero_ramp_mill,),
+                operations=(zero_pocket,),
+                revision='r3',
+                initial_position_mm=(0, 0, 12),
+            ) as sim:
+                list(sim.run_operations())
+
+        # SuppliedToolpath: immediate unlifted 180-degree reversal after linear ramp refused;
+        # lifting by Sandvik clearance h before reversing is admitted.
+        def supplied_moves(include_lift):
+            moves = [
+                ToolpathMove('plunge', Line((0.0, 0.0, 12.0), (0.0, 0.0, 6.02)), feed_mm_min=100.0),
+                ToolpathMove('cut', Line((0.0, 0.0, 6.02), (12.0, 0.0, 5.7)), feed_mm_min=500.0),
+            ]
+            if include_lift:
+                moves.append(ToolpathMove('retract', Line((12.0, 0.0, 5.7), (12.0, 0.0, 5.85)), feed_mm_min=500.0))
+                moves.append(ToolpathMove('cut', Line((12.0, 0.0, 5.85), (0.0, 0.0, 5.85)), feed_mm_min=500.0))
+                moves.append(ToolpathMove('retract', Line((0.0, 0.0, 5.85), (0.0, 0.0, 12.0)), feed_mm_min=500.0))
+            else:
+                moves.append(ToolpathMove('cut', Line((12.0, 0.0, 5.7), (0.0, 0.0, 5.7)), feed_mm_min=500.0))
+                moves.append(ToolpathMove('retract', Line((0.0, 0.0, 5.7), (0.0, 0.0, 12.0)), feed_mm_min=500.0))
+            return tuple(moves)
+
+        bad_supplied = SuppliedToolpath(
+            'bad-rev',
+            mill,
+            supplied_moves(False),
+            clearance_z_mm=12,
+            spindle_rpm=1000,
+            tool_number=1,
+            length_register=1,
+            coolant='flood',
+        )
+        checks = StreamChecks(stock_contact=StockContactOptions())
+        with self.assertRaisesRegex((ValueError, SimulationError), 'exit/reversal'):
+            with Simulation(
+                stock=stock,
+                tools=(mill,),
+                operations=(bad_supplied,),
+                revision='r4',
+                initial_position_mm=(0, 0, 12),
+                verification=checks,
+            ) as sim:
+                list(sim.run_operations())
+
+        good_supplied = replace(bad_supplied, id='good-rev', motions=supplied_moves(True))
+        with Simulation(
+            stock=stock,
+            tools=(mill,),
+            operations=(good_supplied,),
+            revision='r5',
+            initial_position_mm=(0, 0, 12),
+            verification=checks,
+        ) as sim:
+            list(sim.run_operations())
+            self.assertGreater(sim.state.volume()['removed_lower_mm3'], 0)

@@ -265,12 +265,14 @@ Required: `region`, `top_z_mm`, `floor_z_mm`, `stepdown_mm`, `stepover_mm`
 that are kept.** Boundaries are polygons (`Boundary.polygon`) or line/arc loops
 (`Boundary.circle`, or bulge vertices). Flat, center-cutting end mills.
 
-Declared [indexable mills](indexable-geometry.md) also support Pocket and
-raster/offset Roughing with exterior air entry or a permitted helix. Their
+Declared [indexable mills](indexable-geometry.md) also support Pocket (with
+exterior air entry, a permitted helix, or a verified linear `RampEntry`) and
+raster/offset Roughing (with exterior air entry or a permitted helix). Their
 noncutting center prohibits plunging into stock. The material check uses their
 actual swept profile, including shoulder and curved-floor residual; planar
 guide coverage cannot establish a flat floor. Adaptive clearing refuses
-these tools. Contour supports exterior air entry without tabs.
+these tools. Contour supports exterior air entry or a verified linear
+`RampEntry`, without tabs.
 
 - Allowances: `radial_allowance_mm`, `bottom_allowance_mm` leave stock on walls/floor.
 - Wall passes: `wall_passes=WallPasses(count, stepover_mm)` (#638), as on
@@ -699,8 +701,9 @@ Refused, before any motion:
   `HelicalEntry`, `entry=None` (plunge), a smaller cutter, or declare
   `min_length_mm` for the tool.
 - More than 1000 zigzag legs or laps (an angle far too small for the path).
-- A `RampEntry` with a cutter that is not center cutting (see the decisions
-  above).
+- A `RampEntry` with a monolithic cutter that is not center cutting, or an
+  indexable mill whose `max_ramp_angle_deg` is zero or below the requested
+  angle (see the decisions above).
 - `RampEntry` on a `Contour` with holding tabs, or with limits that block part
   of a loop: the tool comes back down from a tab or a lift steeper than the
   ramp angle. A `Contour` accepts no other entry type.
@@ -4453,10 +4456,13 @@ is built).
   (`StreamChecks(stock_contact=StockContactOptions())`), or the run is
   refused: no planner proof stands behind a supplied rapid, link, shank or
   holder.
-- A cutter that is not center cutting descends only through air: a fed move
-  that goes down is refused, with its index, unless the stock proves nothing
-  remains above its lowest point under the whole move. camlib has no
-  ramp-angle data for such cutters.
+- A monolithic cutter that is not center cutting descends only through air: a
+  fed move that goes down is refused, with its index, unless the stock proves
+  nothing remains above its lowest point under the whole move. camlib has no
+  ramp-angle data for such cutters. An indexable cutter (`FaceMill` or
+  `HighFeedMill`) is checked instead by the annular sweep against its declared
+  `max_ramp_angle_deg`, `helical_hole_diameter_mm`, body recess, and
+  linear-ramp exit/reversal rules.
 - Spindle speed, coolant, work offset, tool number and length register are
   declared on the operation and written like any other operation's.
 
