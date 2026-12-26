@@ -604,6 +604,107 @@ class PostedPlaybackTest(unittest.TestCase):
             finally:
                 _JournalFiles._get = orig_get
 
+    def test_release_gate_machine_check_and_export_enforce_tamper_and_keep_handles_bounded(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from camlib.playback import _JournalFiles
+        from test_machine import model as machine_model
+
+        p, options = config()
+        extra = Motion(99, 'pocket', 't1', Line((10, 0, 3), (12, 0, 3)), 600)
+        p = replace(p, events=(*p.events[:5], extra, *p.events[5:]))
+        options['stock'] = StockSpec((100, 100, 0), (110, 110, 10), 1)
+        options['machine'] = replace(options['machine'], crash_model=machine_model(p, options['machine']))
+        checks = StreamChecks(stock_contact=StockContactOptions())
+        with PostedRun(p, verification=checks, **options) as run:
+            run.wait()
+            # Byte-identical NC text vs nc_lines() paging.
+            paged = []
+            start = 1
+            while page := run.nc_lines(start, limit=2):
+                paged.extend(line['text'] + '\n' for line in page)
+                start += len(page)
+            expected_text = ''.join(paged)
+
+            # Track _JournalFiles opens across check_release and export.
+            opened = []
+            orig_get = _JournalFiles._get
+
+            def tracking_get(self_jf, name):
+                if name not in self_jf._open:
+                    opened.append(name)
+                return orig_get(self_jf, name)
+
+            _JournalFiles._get = tracking_get
+            try:
+                released = run.export()
+                self.assertEqual(released['text'], expected_text)
+                self.assertEqual(released['lines'], len(paged))
+                self.assertEqual(released['machine']['status'], 'clear')
+                # Each pass opens post-chunks.bin at most once (check_machine + export = 2).
+                self.assertLessEqual(opened.count('post-chunks.bin'), 2)
+                self.assertLessEqual(opened.count('verification.bin'), 1)
+                with TemporaryDirectory() as tmp:
+                    target = Path(tmp) / 'out.nc'
+                    written = run.export(path=target)
+                    self.assertIsNone(written['text'])
+                    self.assertEqual(written['lines'], len(paged))
+                    self.assertEqual(target.read_text(), expected_text)
+            finally:
+                _JournalFiles._get = orig_get
+
+            # Tampered post journal files must never pass check_machine or export.
+            from camlib.export import ExportRefused
+
+            for name in ('post-chunks.bin', 'post-chunks.idx', 'post-manifest.json'):
+                path = run.directory / name
+                original = path.read_bytes()
+                changed = bytearray(original)
+                changed[-1] ^= 0xFF
+                path.write_bytes(bytes(changed))
+                try:
+                    with self.subTest(tamper=name):
+                        if name == 'post-manifest.json':
+                            with self.assertRaises(ProtocolError):
+                                run.check_machine()
+                            with self.assertRaises(ProtocolError):
+                                run.export()
+                        else:
+                            report = run.check_machine()
+                            self.assertEqual(report['status'], 'uncertain', report)
+                            self.assertFalse(report['complete'])
+                            with self.assertRaises(ExportRefused):
+                                run.export()
+                            # Even accepting uncertain machine status must still refuse
+                            # tampered post chunks when streaming NC lines.
+                            with self.assertRaises(ProtocolError):
+                                run.export(accept={'uncertain'})
+                finally:
+                    path.write_bytes(original)
+
+            # Tampered verification.idx flags must raise ProtocolError in check_release.
+            v_idx = run.directory / 'verification.idx'
+            orig_v = v_idx.read_bytes()
+            tampered = bytearray(orig_v)
+            off, length, flags, completed, number, prev_i, prev_m = struct.unpack_from('<QIIQQQQ', tampered, 0)
+            struct.pack_into('<QIIQQQQ', tampered, 0, off, length, flags ^ 1, completed, number, prev_i, prev_m)
+            v_idx.write_bytes(bytes(tampered))
+            try:
+                with self.assertRaisesRegex(ProtocolError, 'flags mismatch'):
+                    run.check_release()
+            finally:
+                v_idx.write_bytes(orig_v)
+
+            # Swapped motions.idx entry must raise ProtocolError in check_release.
+            m_idx = run.directory / 'motions.idx'
+            orig_m = m_idx.read_bytes()
+            m_idx.write_bytes(orig_m[32:64] + orig_m[32:])
+            try:
+                with self.assertRaisesRegex(ProtocolError, 'attribution mismatch'):
+                    run.check_release()
+            finally:
+                m_idx.write_bytes(orig_m)
+
 
 if __name__ == '__main__':
     unittest.main()

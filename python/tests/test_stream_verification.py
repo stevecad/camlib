@@ -224,6 +224,140 @@ class StreamVerificationTest(unittest.TestCase):
             with self.assertRaises(ProtocolError):
                 list(run.verification_records(5))
 
+    def test_retained_binary_motion_frame_and_tamper_checks(self):
+        with RecordedRun(
+            StockSpec((0, 0, 0), (20, 20, 10), 0.2),
+            (tool(),),
+            moves(),
+            revision="binary-decode-1",
+            initial_position_mm=(3, 5, 6),
+            verification=checks(),
+            checkpoint_every=2,
+            rapid_mm_min=6000,
+        ) as run:
+            run.wait()
+            count = run._verification_count
+            self.assertEqual(count, 6)
+            reader = VerificationStream(run.wait_ready())
+            # Binary motion_frame decode matches dict decode and summary metadata.
+            for index in range(count):
+                entry = run._verification_entry(index, count)
+                offset, length, _, completed, number, _, _ = entry
+                with (run.directory / "verification.bin").open("rb") as f:
+                    f.seek(offset)
+                    frame = Frame.parse(f.read(length))
+                raw_motion = run._read_chunk_raw(completed - 1) if completed else None
+                motion_dict = None
+                if completed:
+                    src = run.read_chunk(completed - 1)
+                    dec = _Decoder(src.payload)
+                    dec.string(128)
+                    dec.string(512)
+                    dec.take(32)
+                    dec.unpack("<3Q")
+                    motion_dict = dec.motion()
+                by_frame = reader.read(frame, completed, retained=True, motion_frame=raw_motion)
+                by_dict = reader.read(frame, completed, motion_dict, retained=True)
+                self.assertEqual(by_frame._record_summary(), by_dict._record_summary())
+                self.assertEqual(by_frame.progress, by_dict.progress)
+                self.assertEqual(by_frame.check, by_dict.check)
+                self.assertEqual(by_frame._record_summary()[0], number)
+
+            # Swapped motion_frame is refused with attribution mismatch.
+            entry0 = run._verification_entry(0, count)
+            with (run.directory / "verification.bin").open("rb") as f:
+                f.seek(entry0[0])
+                frame0 = Frame.parse(f.read(entry0[1]))
+            wrong_motion = run._read_chunk_raw(1)
+            with self.assertRaisesRegex(ProtocolError, "attribution mismatch"):
+                reader.read(frame0, 1, retained=True, motion_frame=wrong_motion)
+            # Corrupted motion_frame CRC32 is refused.
+            bad_motion = bytearray(run._read_chunk_raw(0))
+            bad_motion[-1] ^= 0xFF
+            with self.assertRaises(ProtocolError):
+                reader.read(frame0, 1, retained=True, motion_frame=bytes(bad_motion))
+
+            # Tampered verification.idx flags must fail both verification_records and release scan.
+            v_idx = run.directory / "verification.idx"
+            orig_v_idx = v_idx.read_bytes()
+            try:
+                tampered = bytearray(orig_v_idx)
+                off, length, flags, completed, number, prev_i, prev_m = struct.unpack_from("<QIIQQQQ", tampered, 0)
+                struct.pack_into("<QIIQQQQ", tampered, 0, off, length, flags ^ 1, completed, number, prev_i, prev_m)
+                v_idx.write_bytes(bytes(tampered))
+                with self.assertRaisesRegex(ProtocolError, "flags mismatch"):
+                    list(run.verification_records(0, limit=1))
+                with self.assertRaisesRegex(ProtocolError, "flags mismatch"):
+                    list(run._iter_release_verification_records())
+            finally:
+                v_idx.write_bytes(orig_v_idx)
+
+            # Swapped motions.idx frame must fail both verification_records and release scan.
+            m_idx = run.directory / "motions.idx"
+            orig_m_idx = m_idx.read_bytes()
+            try:
+                m_idx.write_bytes(orig_m_idx[32:64] + orig_m_idx[32:])
+                with self.assertRaisesRegex(ProtocolError, "attribution mismatch"):
+                    list(run.verification_records(0, limit=1))
+                with self.assertRaisesRegex(ProtocolError, "attribution mismatch"):
+                    list(run._iter_release_verification_records())
+            finally:
+                m_idx.write_bytes(orig_m_idx)
+
+            # Restored journal passes cleanly.
+            release_items = list(run._iter_release_verification_records())
+            self.assertEqual([u.completed for u in release_items], [1, 2, 3, 4, 4])
+
+    def test_batched_verification_flushes_publish_consistently_mid_stream(self):
+        import threading
+        from camlib.motion import Line, Motion
+
+        gate = threading.Event()
+        reached = threading.Event()
+
+        def source():
+            pos = (3.0, 5.0, 6.0)
+            for i in range(1, 80):
+                nxt = (15.0, 5.0, 6.0) if i % 2 else (3.0, 5.0, 6.0)
+                # Keep feed within the 500 mm/min limit for clear motion records;
+                # exceed it at move 70 to force immediate issue publication.
+                feed = 900.0 if i == 70 else 400.0
+                yield Motion(i, "batch", "t1", Line(pos, nxt), feed)
+                pos = nxt
+                if i == 70:
+                    reached.set()
+                    gate.wait(5)
+
+        with RecordedRun(
+            StockSpec((0, 0, 0), (20, 20, 10), 0.5),
+            (tool(),),
+            source(),
+            revision="batch-ver-1",
+            initial_position_mm=(3, 5, 6),
+            verification=checks(material=False),
+            batch_size=10,
+            checkpoint_every=128,
+            rapid_mm_min=6000,
+        ) as run:
+            try:
+                self.assertTrue(reached.wait(5))
+                run.wait_available(70, timeout=5)
+                # Every published verification record (including the immediate issue at 70)
+                # must already be flushed and readable with intact motion attribution.
+                status = run.verification_status(70)
+                self.assertEqual(status["records"], 70)
+                self.assertEqual(status["progress"]["clear"], 69)
+                self.assertEqual(status["progress"]["violation"], 1)
+                self.assertEqual(len(list(run.verification_records(0, limit=70))), 70)
+            finally:
+                gate.set()
+            run.wait()
+            self.assertEqual(run._verification_count, 79)
+            release = list(run._iter_release_verification_records())
+            self.assertEqual(len(release), 1)
+            self.assertEqual(release[0].completed, 70)
+            self.assertEqual(release[0].status, "violation")
+
 
 if __name__ == "__main__":
     unittest.main()

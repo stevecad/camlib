@@ -1127,21 +1127,18 @@ impl StreamControlContext {
 /// and the motion check's combined status (violation, uncertain or clear;
 /// None when it is not a motion check or nothing was checked), so callers
 /// need not parse the check for those.
-type RecordParts<'py> = (
+type RecordMeta = (&'static str, Option<&'static str>, u64, bool, bool);
+type RecordParts<'py> = (u64, Bound<'py, PyBytes>, Bound<'py, PyBytes>, RecordMeta);
+type ReleaseRecordParts<'py> = (
     u64,
-    Bound<'py, PyBytes>,
-    Bound<'py, PyBytes>,
-    (&'static str, Option<&'static str>),
+    Option<Bound<'py, PyBytes>>,
+    Option<Bound<'py, PyBytes>>,
+    RecordMeta,
 );
-fn record_parts<'py>(
-    py: Python<'py>,
-    record: &camlib::stream_verification::Record,
-) -> PyResult<RecordParts<'py>> {
-    let progress =
-        serde_json::to_vec(&record.progress).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let check =
-        serde_json::to_vec(&record.check).map_err(|e| PyValueError::new_err(e.to_string()))?;
+fn record_meta(record: &camlib::stream_verification::Record) -> RecordMeta {
+    use camlib::material::Assessment;
     use camlib::stream_verification::Check;
+    use camlib::verification::Status;
     let kind = match &record.check {
         Check::Motion { .. } => "motion",
         Check::MaterialStarted { .. } => "material_started",
@@ -1150,25 +1147,34 @@ fn record_parts<'py>(
     };
     let status = match &record.check {
         Check::Solid { report } => Some(match report.status {
-            camlib::verification::Status::Violation => "violation",
-            camlib::verification::Status::Uncertain => "uncertain",
-            camlib::verification::Status::Clear => "clear",
+            Status::Violation => "violation",
+            Status::Uncertain => "uncertain",
+            Status::Clear => "clear",
         }),
-        camlib::stream_verification::Check::Motion {
+        Check::Motion {
             report,
             stock_contact,
         } => {
-            use camlib::verification::Status;
-            let statuses: Vec<Status> = report
+            let mut has_any = false;
+            let mut has_violation = false;
+            let mut has_uncertain = false;
+            for s in report
                 .iter()
                 .map(|r| r.status)
                 .chain(stock_contact.iter().map(|r| r.status))
-                .collect();
-            if statuses.is_empty() {
+            {
+                has_any = true;
+                match s {
+                    Status::Violation => has_violation = true,
+                    Status::Uncertain => has_uncertain = true,
+                    Status::Clear => {}
+                }
+            }
+            if !has_any {
                 None
-            } else if statuses.contains(&Status::Violation) {
+            } else if has_violation {
                 Some("violation")
-            } else if statuses.contains(&Status::Uncertain) {
+            } else if has_uncertain {
                 Some("uncertain")
             } else {
                 Some("clear")
@@ -1176,11 +1182,34 @@ fn record_parts<'py>(
         }
         _ => None,
     };
+    let material = matches!(
+        record.check,
+        Check::Material { .. } | Check::MaterialStarted { .. }
+    );
+    let issue = match &record.check {
+        Check::Motion { .. } => status != Some("clear"),
+        Check::Material { report, .. } => {
+            report.residual.assessment != Assessment::WithinTolerance
+                || report.gouge.assessment != Assessment::WithinTolerance
+        }
+        Check::Solid { report } => report.status != Status::Clear,
+        Check::MaterialStarted { .. } => false,
+    };
+    (kind, status, record.progress.records, issue, material)
+}
+fn record_parts<'py>(
+    py: Python<'py>,
+    record: &camlib::stream_verification::Record,
+) -> PyResult<RecordParts<'py>> {
+    let progress =
+        serde_json::to_vec(&record.progress).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let check =
+        serde_json::to_vec(&record.check).map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok((
         record.completed,
         PyBytes::new(py, &progress),
         PyBytes::new(py, &check),
-        (kind, status),
+        record_meta(record),
     ))
 }
 fn source_motion(json: Option<&str>) -> PyResult<Option<camlib::motion::Motion>> {
@@ -1285,15 +1314,16 @@ impl StreamVerification {
             .map_err(PyValueError::new_err)?;
         record_parts(py, &record)
     }
-    #[pyo3(signature=(raw,completed,motion_json=None))]
+    #[pyo3(signature=(raw,completed,motion_json=None,motion_frame=None))]
     fn decode<'py>(
         &self,
         py: Python<'py>,
         raw: &[u8],
         completed: u64,
         motion_json: Option<&str>,
+        motion_frame: Option<&[u8]>,
     ) -> PyResult<RecordParts<'py>> {
-        let motion = source_motion(motion_json)?;
+        let motion = self.retained_motion(completed, motion_json, motion_frame)?;
         let record = self
             .tracker
             .binding
@@ -1301,10 +1331,142 @@ impl StreamVerification {
             .map_err(PyValueError::new_err)?;
         record_parts(py, &record)
     }
+    /// Retained release-gate decode: performs every frame, identity, cursor,
+    /// source-motion, and binding check, omitting progress/check JSON bytes
+    /// for clear motion records whose full payload the release gate does not
+    /// inspect.
+    #[pyo3(signature=(raw,completed,motion_json=None,motion_frame=None))]
+    fn decode_release<'py>(
+        &self,
+        py: Python<'py>,
+        raw: &[u8],
+        completed: u64,
+        motion_json: Option<&str>,
+        motion_frame: Option<&[u8]>,
+    ) -> PyResult<ReleaseRecordParts<'py>> {
+        let motion = self.retained_motion(completed, motion_json, motion_frame)?;
+        let record = self
+            .tracker
+            .binding
+            .decode(raw, completed, motion.as_ref())
+            .map_err(PyValueError::new_err)?;
+        let meta = record_meta(&record);
+        if meta.0 == "motion" && meta.1 == Some("clear") && !meta.3 && !meta.4 {
+            return Ok((record.completed, None, None, meta));
+        }
+        let progress = serde_json::to_vec(&record.progress)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let check =
+            serde_json::to_vec(&record.check).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((
+            record.completed,
+            Some(PyBytes::new(py, &progress)),
+            Some(PyBytes::new(py, &check)),
+            meta,
+        ))
+    }
     fn finish(&self, completed: u64) -> PyResult<()> {
         self.tracker
             .finish(completed)
             .map_err(PyValueError::new_err)
+    }
+}
+impl StreamVerification {
+    fn retained_motion(
+        &self,
+        completed: u64,
+        motion_json: Option<&str>,
+        motion_frame: Option<&[u8]>,
+    ) -> PyResult<Option<camlib::motion::Motion>> {
+        match motion_frame {
+            Some(frame) => {
+                let motion = camlib::stream::decode_chunk_motion(
+                    &self.manifest,
+                    &self.identity,
+                    frame,
+                    camlib::stream::DEFAULT_FRAME_LIMIT,
+                )
+                .map_err(PyValueError::new_err)?;
+                let off = 20 + self.identity.len();
+                if completed == 0 || frame.len() < off + 24 {
+                    return Err(PyValueError::new_err(
+                        "verification source motion attribution mismatch",
+                    ));
+                }
+                let seq = u64::from_le_bytes(frame[off..off + 8].try_into().unwrap());
+                let from = u64::from_le_bytes(frame[off + 8..off + 16].try_into().unwrap());
+                let to = u64::from_le_bytes(frame[off + 16..off + 24].try_into().unwrap());
+                if (seq, from, to) != (completed - 1, completed - 1, completed) {
+                    return Err(PyValueError::new_err(
+                        "verification source motion attribution mismatch",
+                    ));
+                }
+                Ok(Some(motion))
+            }
+            None => source_motion(motion_json),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct PostChunkLine {
+    number: u64,
+    text: String,
+}
+#[derive(serde::Deserialize)]
+struct PostChunkChecked {
+    motion: Option<serde::de::IgnoredAny>,
+}
+#[derive(serde::Deserialize)]
+struct PostChunkPayload {
+    identity: serde_json::Value,
+    run_id: String,
+    lines: Vec<PostChunkLine>,
+    checked: Vec<PostChunkChecked>,
+    mappings: Vec<serde::de::IgnoredAny>,
+}
+
+/// Validate a verified post chunk's JSON identity, run ID, layout, line
+/// numbering, and motion count natively, optionally returning its NC lines.
+#[pyfunction]
+#[pyo3(signature=(payload, expected_identity_json, expected_run_id, first_line, last_line, expected_motions, return_lines=false))]
+fn validate_post_chunk_payload(
+    payload: &[u8],
+    expected_identity_json: &str,
+    expected_run_id: &str,
+    first_line: u64,
+    last_line: u64,
+    expected_motions: usize,
+    return_lines: bool,
+) -> PyResult<Option<Vec<String>>> {
+    let expected_identity: serde_json::Value = serde_json::from_str(expected_identity_json)
+        .map_err(|e| PyValueError::new_err(format!("post proof identity/layout mismatch: {e}")))?;
+    let chunk: PostChunkPayload = serde_json::from_slice(payload)
+        .map_err(|e| PyValueError::new_err(format!("foreign/corrupt post frame: {e}")))?;
+    if chunk.identity != expected_identity
+        || chunk.run_id != expected_run_id
+        || chunk.checked.len() != chunk.mappings.len()
+    {
+        return Err(PyValueError::new_err("post proof identity/layout mismatch"));
+    }
+    let expected_line_count = last_line
+        .checked_sub(first_line)
+        .and_then(|d| d.checked_add(1))
+        .ok_or_else(|| PyValueError::new_err("post chunk/index range mismatch"))?;
+    if chunk.lines.len() as u64 != expected_line_count
+        || chunk
+            .lines
+            .iter()
+            .enumerate()
+            .any(|(i, l)| l.number != first_line + i as u64)
+        || chunk.checked.iter().filter(|c| c.motion.is_some()).count() != expected_motions
+    {
+        return Err(PyValueError::new_err("post chunk/index range mismatch"));
+    }
+    if return_lines {
+        Ok(Some(chunk.lines.into_iter().map(|l| l.text).collect()))
+    } else {
+        Ok(None)
     }
 }
 #[pymethods]
@@ -3529,5 +3691,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PostCancellation>()?;
     module.add_class::<StreamVerification>()?;
     module.add_class::<StreamControlContext>()?;
+    module.add_function(wrap_pyfunction!(validate_post_chunk_payload, module)?)?;
     Ok(())
 }
