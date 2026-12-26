@@ -108,9 +108,11 @@ cutters, so narrow gaps overlapping the containment keep both walls), so a
 small feature on a large plate is not paid for by the plate's rim and its other
 features at every level. Inside the containment the level is the same one; its
 polyline can differ within `contour_error_mm` from the one the whole surface
-gives. Every move is still proven against the whole surface and the limits, and
-for flat and bull-nose cutters `unreached_material` reports only gaps
-overlapping the containment. The operation's report says so: `contour_window`
+gives. Every move is proven inside the limits. A ball's moves are also proven
+against the whole surface; a flat or bull-nose level is clear of it by how its
+outline is built, and the window is wide enough for that outline to be the whole
+surface's. For those cutters `unreached_material` reports only gaps overlapping
+the containment. The operation's report says so: `contour_window`
 (`xy_mm`, and `facets` of `surface_facets`). A surface wholly inside the window
 is contoured as before.
 
@@ -3955,7 +3957,11 @@ its contour from the level above, instead of a flat lap and a step down; the
 lowest level is then cut once more flat. Each ramp follows a contour proven
 clear at its own level and stays above that level, so it cannot gouge. For
 ball end mills this is what the linking above already does for every island,
-so `ramp=True` changes nothing there; flat and bull-nose end mills keep it.
+so `ramp=True` changes nothing there; flat and bull-nose end mills keep it. A
+run the containment or an avoid area cuts out of a level is not closed: it ends
+away from where it began, so the next level, and the last flat pass, start with
+a plunge of up to one step into what the ramp before left there, at the plunge
+feed.
 
 In-between levels: between two main levels a ball end mill's plan adds
 sub-levels where the main levels are too far apart along the surface (on a

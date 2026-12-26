@@ -17,8 +17,9 @@
 //! radius plus those bounds also keeps both opposing walls of any narrow gap
 //! overlapping W intact for `band_gaps`. Outside W the cut solid's own
 //! contours close the loops; they stand outside the containment, where no
-//! stretch is kept. Every move is still proven against the whole surface and
-//! the limits.
+//! stretch is kept. Every move is proven inside the limits, and a ball's
+//! against the whole surface too (`path_clear`); a flat or bull-nose level
+//! rests on the window's width as above.
 //!
 //! A facet wholly inside the grown window is kept as it is, one wholly outside
 //! is left out, and one across its edge is cut to it. A cut facet that cannot
