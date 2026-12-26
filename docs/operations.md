@@ -100,18 +100,19 @@ How each operation honours them:
 | Parallel and its patterns, waterline, flat areas | Pass stretches whose cutter is not proven inside the limits are left out; the rest is cut as separate runs. Parallel and its patterns take `contain_by` (below) |
 | Drilling, bore, reaming, tapping, thread milling, slots | A hole or slot whose footprint enters an avoid area or leaves the containment is refused, naming it |
 
-A ball-end waterline under a containment contours its levels on the part of
-the surface the containment can reach (#669): the surface cut to the
-containment's box, grown by more than the ball's inflated radius and the
-contour error, so a small feature on a large plate is not paid for by the
-plate's rim and its other features at every level. Inside the containment
-the level is the same one; its polyline can differ within `contour_error_mm`
-from the one the whole surface gives, because the cell size a level is
-proven at is chosen for the whole level. Every move is still proven against
-the whole surface and the limits. The operation's report says so:
-`contour_window` (`xy_mm`, and `facets` of `surface_facets`). A flat or
-bull-nose waterline, and a surface wholly inside the window, are contoured as
-before.
+A waterline under a containment contours its levels on the part of the surface
+the containment can reach (#669, #784): the surface cut to the containment's
+box, grown by more than the cutter's contour reach and error budget (twice the
+inflated radius plus shadow, envelope and contour error for flat and bull-nose
+cutters, so narrow gaps overlapping the containment keep both walls), so a
+small feature on a large plate is not paid for by the plate's rim and its other
+features at every level. Inside the containment the level is the same one; its
+polyline can differ within `contour_error_mm` from the one the whole surface
+gives. Every move is still proven against the whole surface and the limits, and
+for flat and bull-nose cutters `unreached_material` reports only gaps
+overlapping the containment. The operation's report says so: `contour_window`
+(`xy_mm`, and `facets` of `surface_facets`). A surface wholly inside the window
+is contoured as before.
 
 Every rapid and link is checked against the avoid areas; one that passes
 through an area below its top is refused (raise the clearance or retract

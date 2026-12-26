@@ -109,6 +109,7 @@ modules! {
     waterline_flat_shadow,
     waterline_reach,
     waterline_support,
+    waterline_window,
     wrap,
 }
 

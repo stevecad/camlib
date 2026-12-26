@@ -946,9 +946,9 @@ impl WaterlineOperation {
     }
 }
 /// The part of the surface a contained waterline's levels are contoured on
-/// (#669, `waterline/window.rs`): the containment's box grown by more than
-/// the ball's inflated radius and the contour error, and the facets of the
-/// surface cut to it out of the surface's own.
+/// (#669, #784, `waterline/window.rs`): the containment's box grown by the
+/// cutter's contour reach and error budget, and the facets of the surface cut
+/// to it out of the surface's own.
 #[derive(Clone, Debug, Serialize)]
 pub struct ContourWindow {
     pub xy_mm: [f64; 4],
@@ -1100,8 +1100,8 @@ pub struct WaterlineReport {
     /// over them), one entry per gap, with the levels it was found at. The
     /// toolpath is unchanged; this says what it leaves. Empty when none.
     pub unreached_material: Vec<WaterlineUnreached>,
-    /// A ball end mill under a containment (#669): the levels are contoured
-    /// on the surface cut to this window, not on all of it.
+    /// Under a containment (#669, #784): the levels are contoured on the
+    /// surface cut to this window, not on all of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contour_window: Option<ContourWindow>,
 }
@@ -2378,10 +2378,17 @@ impl WaterlinePlan {
             (None, None)
         };
         let surface = op.surface.prepare(op.floor_z_mm, op.tolerance_mm, cancel)?;
-        // A ball end mill under a containment contours its levels on the
-        // surface cut to the containment's box, grown by more than anything
-        // a contour point inside the box is decided by: the inflated radius,
-        // the contour error and a fiber cell (#669, `window.rs`).
+        // Under a containment, contour levels on the surface cut to the
+        // containment's box grown by more than anything a contour point inside
+        // the box is decided by (#669, #784, `window.rs`).
+        //
+        // Ball: inflated radius, contour error, safety margin and a fiber cell.
+        // Flat and bull-nose: every band's shadow grows horizontally by at most
+        // `inflated` (plus shadow seam-closing/projection error, up to 0.002 mm
+        // from `protective_outer_envelope`, and `contour_error_mm` from
+        // `joined`); growing by `2 * inflated` plus those bounds also keeps
+        // both opposing walls of any narrow gap (`< 2 * inflated`) overlapping
+        // the containment intact for `band_gaps`.
         let contour_window = match (
             &cutter.shape,
             region_limits.as_ref().and_then(|l| l.contain_bounds()),
@@ -2396,14 +2403,34 @@ impl WaterlinePlan {
                 window::cut(&op.surface, xy_mm, op.floor_z_mm, op.tolerance_mm)
                     .map(|mesh| (xy_mm, mesh))
             }
+            (CutterShape::Flat | CutterShape::Bull { .. }, Some([x0, y0, x1, y1])) => {
+                let grow = 2. * inflated
+                    + op.contour_error_mm
+                    + op.safety_margin_mm
+                    + op.surface.surface_error_mm
+                    + 0.002
+                    + 128. * op.tolerance_mm;
+                let xy_mm = [x0 - grow, y0 - grow, x1 + grow, y1 + grow];
+                window::cut(&op.surface, xy_mm, op.floor_z_mm, op.tolerance_mm)
+                    .map(|mesh| (xy_mm, mesh))
+            }
             _ => None,
         };
-        let contour_surface = contour_window
-            .as_ref()
-            .map(|(_, mesh)| mesh.prepare(op.floor_z_mm, op.tolerance_mm, cancel))
+        let contour_surface = matches!(cutter.shape, CutterShape::Ball)
+            .then(|| {
+                contour_window
+                    .as_ref()
+                    .map(|(_, mesh)| mesh.prepare(op.floor_z_mm, op.tolerance_mm, cancel))
+            })
+            .flatten()
             .transpose()?;
         let flat_target = matches!(cutter.shape, CutterShape::Flat | CutterShape::Bull { .. })
-            .then(|| PreparedRoughingTarget::prepare(op.surface.clone(), op.tolerance_mm, cancel))
+            .then(|| {
+                let mesh = contour_window
+                    .as_ref()
+                    .map_or_else(|| op.surface.clone(), |(_, mesh)| mesh.clone());
+                PreparedRoughingTarget::prepare(mesh, op.tolerance_mm, cancel)
+            })
             .transpose()?;
         let flat_corner = match cutter.shape {
             CutterShape::Bull { corner_radius_mm } => {
@@ -2593,7 +2620,16 @@ impl WaterlinePlan {
     /// (its other wall, or it at another level).
     fn add_gaps(&mut self, z: f64, gaps: Vec<LevelGap>) {
         let diameter = 2. * self.radius;
+        let contain = self.region_limits.as_ref().and_then(|l| l.contain_bounds());
         for g in gaps {
+            // Under a containment (#784), report only gaps overlapping the
+            // containment bounds (ignoring distant features and any edge of the
+            // cut window outside it).
+            if let Some([x0, y0, x1, y1]) = contain
+                && (g.max[0] < x0 || g.min[0] > x1 || g.max[1] < y0 || g.min[1] > y1)
+            {
+                continue;
+            }
             let meets = |u: &WaterlineUnreached| {
                 (0..2).all(|k| {
                     g.min[k] <= u.max_mm[k] + diameter && u.min_mm[k] <= g.max[k] + diameter
@@ -2753,6 +2789,9 @@ impl WaterlinePlan {
                     for ring in &mut loops {
                         *ring = ring.iter().rev().map(|s| s.reversed()).collect();
                     }
+                }
+                if let Some(limits) = &self.region_limits {
+                    loops = clip_flat_loops(loops, z, limits, self.op.tolerance_mm)?;
                 }
                 self.report.last_level_z_mm = Some(z);
                 if loops.is_empty() {
@@ -4203,6 +4242,245 @@ impl WaterlinePlan {
     }
 }
 
+/// Minimum margin (`PreparedLimits::allowed_spans` `MIN_STEP`, `limits.rs`)
+/// needed at the start and end of a clipped flat/bull-nose waterline run so
+/// `ProfileMotion`'s vertical plunge and retract stay proven inside the limits.
+const FLAT_LIMIT_ENDPOINT_MARGIN_MM: f64 = 0.005;
+
+/// Sub-stroke of `s` over `[t0, t1]`, preserving exact arc centres and sweeps.
+/// Returns `None` when the sub-stroke is shorter than `MIN_LINE_MM`.
+fn sub_stroke(s: &Stroke, t0: f64, t1: f64, z: f64, tolerance: f64) -> Option<Stroke> {
+    if t0 <= 0. && t1 >= 1. {
+        return Some(*s);
+    }
+    if t1 <= t0 {
+        return None;
+    }
+    let a = crate::profiles::stroke_point(s, t0);
+    let b = crate::profiles::stroke_point(s, t1);
+    let chord = metallic::hypot(b[0] - a[0], b[1] - a[1]);
+    match s.arc {
+        None => (chord >= crate::motion::MIN_LINE_MM).then(|| Stroke::line(a, b)),
+        Some((c, sweep)) => {
+            let sub_sweep = sweep * (t1 - t0);
+            let r = metallic::hypot(s.a[0] - c[0], s.a[1] - c[1]);
+            if r * sub_sweep.abs() < crate::motion::MIN_LINE_MM {
+                return None;
+            }
+            let arc = Stroke {
+                a,
+                b,
+                arc: Some((c, sub_sweep)),
+            };
+            if sub_sweep.abs() > 1e-9 && arc.curve(z).prepare(tolerance).is_ok() {
+                Some(arc)
+            } else {
+                (chord >= crate::motion::MIN_LINE_MM).then(|| Stroke::line(a, b))
+            }
+        }
+    }
+}
+
+/// Trim the start (`from_start == true`) or end (`from_start == false`) of an
+/// open run inward until its endpoint has at least `FLAT_LIMIT_ENDPOINT_MARGIN_MM`
+/// clearance inside `limits` (so `ProfileMotion`'s vertical plunge/retract
+/// passes `limits.allows_curve`). Since signed distance is 1-Lipschitz,
+/// stepping by the margin deficit never skips a valid endpoint.
+fn trim_run_end(
+    run: &mut Vec<Stroke>,
+    z: f64,
+    limits: &crate::limits::PreparedLimits,
+    tolerance: f64,
+    from_start: bool,
+) -> Result<(), String> {
+    let target = FLAT_LIMIT_ENDPOINT_MARGIN_MM + tolerance;
+    while !run.is_empty() {
+        let idx = if from_start { 0 } else { run.len() - 1 };
+        let endpoint = if from_start { run[idx].a } else { run[idx].b };
+        let margin = limits.margin(endpoint, z, true)?;
+        if margin >= FLAT_LIMIT_ENDPOINT_MARGIN_MM {
+            return Ok(());
+        }
+        let s = run[idx];
+        let length = stroke_length(&s);
+        let mut advance = (target - margin).max(tolerance);
+        let mut trimmed = None;
+        for _ in 0..64 {
+            if advance >= length {
+                break;
+            }
+            let frac = advance / length;
+            let (t0, t1) = if from_start {
+                (frac, 1.)
+            } else {
+                (0., 1. - frac)
+            };
+            let pt = crate::profiles::stroke_point(&s, if from_start { t0 } else { t1 });
+            let m = limits.margin(pt, z, true)?;
+            if m >= FLAT_LIMIT_ENDPOINT_MARGIN_MM {
+                trimmed = sub_stroke(&s, t0, t1, z, tolerance);
+                break;
+            }
+            advance += (target - m).max(tolerance);
+        }
+        if let Some(kept) = trimmed {
+            run[idx] = kept;
+            return Ok(());
+        }
+        if from_start {
+            run.remove(0);
+        } else {
+            run.pop();
+        }
+    }
+    Ok(())
+}
+
+/// Verify every stroke of a candidate run against `limits.allows_curve`,
+/// splitting on any unverified stroke and trimming both start and end of every
+/// emitted piece so vertical plunges and retracts stay proven inside `limits`.
+fn verify_and_trim_run(
+    mut run: Vec<Stroke>,
+    z: f64,
+    limits: &crate::limits::PreparedLimits,
+    tolerance: f64,
+    out: &mut Vec<Vec<Stroke>>,
+) -> Result<(), String> {
+    let mut emit = |mut piece: Vec<Stroke>| -> Result<(), String> {
+        trim_run_end(&mut piece, z, limits, tolerance, true)?;
+        trim_run_end(&mut piece, z, limits, tolerance, false)?;
+        if !piece.is_empty() {
+            out.push(piece);
+        }
+        Ok(())
+    };
+    trim_run_end(&mut run, z, limits, tolerance, true)?;
+    trim_run_end(&mut run, z, limits, tolerance, false)?;
+    let mut verified: Vec<Stroke> = Vec::new();
+    for s in run {
+        if limits.allows_curve(&s.curve(z), true)? {
+            verified.push(s);
+        } else if !verified.is_empty() {
+            emit(std::mem::take(&mut verified))?;
+        }
+    }
+    if !verified.is_empty() {
+        emit(verified)?;
+    }
+    Ok(())
+}
+
+/// Stitch per-stroke allowed parameter spans of a closed ring into contiguous
+/// runs, merging a genuine wrap-around across vertex 0 only when both the first
+/// and last emitted strokes actually touch at the seam within `tolerance`.
+fn stitch_clipped_runs(
+    ring: &[Stroke],
+    per_stroke: &[Vec<[f64; 2]>],
+    z: f64,
+    tolerance: f64,
+) -> Vec<Vec<Stroke>> {
+    let mut runs: Vec<Vec<Stroke>> = Vec::new();
+    let mut current: Vec<Stroke> = Vec::new();
+    let mut starts_at_zero = false;
+    let mut ends_at_one = false;
+    for (i, (s, spans)) in ring.iter().zip(per_stroke.iter()).enumerate() {
+        if spans.is_empty() {
+            if !current.is_empty() {
+                runs.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        for &[t0, t1] in spans {
+            if t0 > 0. && !current.is_empty() {
+                runs.push(std::mem::take(&mut current));
+            }
+            match sub_stroke(s, t0, t1, z, tolerance) {
+                Some(sub) => {
+                    if let Some(prev) = current.last()
+                        && metallic::hypot(prev.b[0] - sub.a[0], prev.b[1] - sub.a[1]) > tolerance
+                    {
+                        runs.push(std::mem::take(&mut current));
+                    }
+                    if i == 0 && t0 == 0. && runs.is_empty() && current.is_empty() {
+                        starts_at_zero = true;
+                    }
+                    if i + 1 == ring.len() && t1 == 1. {
+                        ends_at_one = true;
+                    }
+                    current.push(sub);
+                }
+                None => {
+                    if !current.is_empty() {
+                        runs.push(std::mem::take(&mut current));
+                    }
+                }
+            }
+            if t1 < 1. && !current.is_empty() {
+                runs.push(std::mem::take(&mut current));
+            }
+        }
+    }
+    if !current.is_empty() {
+        runs.push(current);
+    }
+    if runs.len() >= 2 && starts_at_zero && ends_at_one {
+        let tail_end = runs.last().unwrap().last().unwrap().b;
+        let head_start = runs[0][0].a;
+        if metallic::hypot(tail_end[0] - head_start[0], tail_end[1] - head_start[1]) <= tolerance {
+            let mut tail = runs.pop().unwrap();
+            tail.extend(runs.remove(0));
+            runs.insert(0, tail);
+        }
+    }
+    runs
+}
+
+/// Clip flat and bull-nose waterline loops to `limits` (`docs/operations.md`):
+/// stretches whose cutter is not proven inside the limits are left out and the
+/// rest is cut as separate runs. Wholly-allowed loops stay closed with their
+/// original strokes and arcs intact.
+fn clip_flat_loops(
+    loops: Vec<Vec<Stroke>>,
+    z: f64,
+    limits: &crate::limits::PreparedLimits,
+    tolerance: f64,
+) -> Result<Vec<Vec<Stroke>>, String> {
+    let mut out = Vec::new();
+    for mut ring in loops {
+        if ring.is_empty() {
+            continue;
+        }
+        let mut all_allowed = true;
+        let mut per_stroke: Vec<Vec<[f64; 2]>> = Vec::with_capacity(ring.len());
+        for s in &ring {
+            let spans = limits.allowed_spans(&s.curve(z), true)?;
+            if spans.as_slice() != [[0., 1.]] {
+                all_allowed = false;
+            }
+            per_stroke.push(spans);
+        }
+        if all_allowed {
+            if limits.margin(ring[0].a, z, true)? >= FLAT_LIMIT_ENDPOINT_MARGIN_MM {
+                out.push(ring);
+                continue;
+            }
+            if let Some(pos) = (1..ring.len()).find(|&i| {
+                limits
+                    .margin(ring[i].a, z, true)
+                    .is_ok_and(|m| m >= FLAT_LIMIT_ENDPOINT_MARGIN_MM)
+            }) {
+                ring.rotate_left(pos);
+                out.push(ring);
+                continue;
+            }
+        }
+        for run in stitch_clipped_runs(&ring, &per_stroke, z, tolerance) {
+            verify_and_trim_run(run, z, limits, tolerance, &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
 /// The region within `reach` of a shadow (`shadow` grown by `reach`), and
 /// how far outward (away from the part) the hull envelope moved its
 /// boundary, if it was used.
@@ -5491,5 +5769,167 @@ mod grow_tests {
             !message.contains("neighbors") && !message.contains("-7.3"),
             "{message}"
         );
+    }
+}
+
+#[cfg(test)]
+mod clip_flat_tests {
+    use super::*;
+    use crate::{
+        limits::{Limits, PreparedLimits},
+        motion::Curve,
+        planar::{Boundary, Component, PlanarRegion},
+    };
+
+    fn rect_limits(x0: f64, y0: f64, x1: f64, y1: f64) -> PreparedLimits {
+        let contain = PlanarRegion {
+            version: 1,
+            units: "mm".into(),
+            name: "box".into(),
+            boundary_error_mm: 0.,
+            source: serde_json::Value::Null,
+            components: vec![Component {
+                outer: Boundary {
+                    vertices: vec![[x0, y0, 0.], [x1, y0, 0.], [x1, y1, 0.], [x0, y1, 0.]],
+                },
+                holes: vec![],
+            }],
+        };
+        PreparedLimits::centred(
+            &Limits {
+                contain: Some(contain),
+                avoid: vec![],
+            },
+            1.0,
+            1e-5,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn stub_dropped_at_ring_seam_does_not_splice_disconnected_runs() {
+        let tol = 1e-5;
+        let ring = vec![
+            Stroke::line([0., 0.], [10., 0.]),
+            Stroke::line([10., 0.], [10., 10.]),
+            Stroke::line([10., 10.], [0., 10.]),
+            Stroke::line([0., 10.], [0., 0.]),
+        ];
+        // Stub dropped at the end of s3 (`10 * 1e-11 = 1e-10 < MIN_LINE_MM`):
+        // runs from s0 and s2 do NOT meet at [0, 0] and must NOT be spliced.
+        assert!(sub_stroke(&ring[3], 1. - 1e-11, 1., 0., tol).is_none());
+        let tail_stub = stitch_clipped_runs(
+            &ring,
+            &[
+                vec![[0., 0.5]],
+                vec![],
+                vec![[0.5, 1.]],
+                vec![[1. - 1e-11, 1.]],
+            ],
+            0.,
+            tol,
+        );
+        assert_eq!(
+            tail_stub.len(),
+            2,
+            "tail stub must not splice: {tail_stub:?}"
+        );
+        for run in &tail_stub {
+            for w in run.windows(2) {
+                let gap = metallic::hypot(w[0].b[0] - w[1].a[0], w[0].b[1] - w[1].a[1]);
+                assert!(gap <= tol, "discontinuous splice gap {gap} in {run:?}");
+            }
+        }
+        // Symmetric case: stub dropped at the start of s0 (`[0, 1e-11]`).
+        assert!(sub_stroke(&ring[0], 0., 1e-11, 0., tol).is_none());
+        let head_stub = stitch_clipped_runs(
+            &ring,
+            &[vec![[0., 1e-11]], vec![[0., 0.5]], vec![], vec![[0.5, 1.]]],
+            0.,
+            tol,
+        );
+        assert_eq!(
+            head_stub.len(),
+            2,
+            "head stub must not splice: {head_stub:?}"
+        );
+        for run in &head_stub {
+            for w in run.windows(2) {
+                let gap = metallic::hypot(w[0].b[0] - w[1].a[0], w[0].b[1] - w[1].a[1]);
+                assert!(gap <= tol, "discontinuous splice gap {gap} in {run:?}");
+            }
+        }
+        // Genuine continuous wrap-around across vertex 0 IS merged into one run.
+        let continuous = stitch_clipped_runs(
+            &ring,
+            &[vec![[0., 0.5]], vec![], vec![], vec![[0.5, 1.]]],
+            0.,
+            tol,
+        );
+        assert_eq!(
+            continuous.len(),
+            1,
+            "continuous wrap should merge: {continuous:?}"
+        );
+        assert_eq!(continuous[0].len(), 2);
+        let seam_gap = metallic::hypot(
+            continuous[0][0].b[0] - continuous[0][1].a[0],
+            continuous[0][0].b[1] - continuous[0][1].a[1],
+        );
+        assert!(seam_gap <= tol, "merged seam gap {seam_gap}");
+    }
+
+    #[test]
+    fn mid_run_split_piece_trims_both_start_and_end_margins() {
+        // Containment x in [0, 10], y in [0, 10].
+        // Build a candidate run [s0_fail, s1_low_margin_start, s2_fail] where:
+        // - s0 crosses outside containment (fails `allows_curve`),
+        // - s1 starts at x = 0.002 (margin ~0.002 < 0.005) and runs inside to x = 8.0
+        //   Wait: for `s1` to pass `allows_curve` while starting at margin 0.002,
+        //   its endpoint at x = 0.002 has margin ~0.002 and it slopes inward so every
+        //   dyadic leaf near x=0.002 has half <= 0.002 <= margin!
+        //   Specifically, a 0.004 mm stroke from [0.0025, 5] -> [0.0065, 5] has
+        //   mid x = 0.0045 (margin 0.0045 >= half 0.002), passing `allows_curve`,
+        //   followed by [0.0065, 5] -> [5.0, 5] (also passing `allows_curve`),
+        //   followed by s2 failing `allows_curve`.
+        let limits = rect_limits(0., 0., 10., 10.);
+        let tol = 1e-5;
+        let s0_fail = Stroke::line([2., 5.], [-1., 5.]);
+        let s1_a = Stroke::line([0.0025, 5.], [0.0065, 5.]);
+        let s1_b = Stroke::line([0.0065, 5.], [5.0, 5.]);
+        let s2_fail = Stroke::line([5.0, 5.], [12.0, 5.]);
+        assert!(!limits.allows_curve(&s0_fail.curve(0.), true).unwrap());
+        assert!(limits.allows_curve(&s1_a.curve(0.), true).unwrap());
+        assert!(limits.margin(s1_a.a, 0., true).unwrap() < FLAT_LIMIT_ENDPOINT_MARGIN_MM);
+        assert!(limits.allows_curve(&s1_b.curve(0.), true).unwrap());
+        assert!(!limits.allows_curve(&s2_fail.curve(0.), true).unwrap());
+
+        let mut out = Vec::new();
+        verify_and_trim_run(
+            vec![s0_fail, s1_a, s1_b, s2_fail],
+            0.,
+            &limits,
+            tol,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1, "expected one trimmed mid-run piece: {out:?}");
+        let piece = &out[0];
+        let start_margin = limits.margin(piece[0].a, 0., true).unwrap();
+        let end_margin = limits.margin(piece.last().unwrap().b, 0., true).unwrap();
+        assert!(
+            start_margin >= FLAT_LIMIT_ENDPOINT_MARGIN_MM,
+            "start margin {start_margin} < {FLAT_LIMIT_ENDPOINT_MARGIN_MM}"
+        );
+        assert!(
+            end_margin >= FLAT_LIMIT_ENDPOINT_MARGIN_MM,
+            "end margin {end_margin} < {FLAT_LIMIT_ENDPOINT_MARGIN_MM}"
+        );
+        // Verify vertical plunge at piece[0].a passes `ProfileMotion`'s check.
+        let plunge = Curve::Line {
+            start: [piece[0].a[0], piece[0].a[1], 10.],
+            end: [piece[0].a[0], piece[0].a[1], 0.],
+        };
+        assert!(limits.allows_curve(&plunge, true).unwrap());
     }
 }
