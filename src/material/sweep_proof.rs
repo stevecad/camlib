@@ -318,6 +318,8 @@ pub(crate) struct SweepProof {
     footprints_complete: bool,
     seen: Vec<u32>,
     stamp: u32,
+    /// Reusable per-chord scratch buffer for grown tool sections.
+    scratch_sections: Vec<Section>,
     /// The walls of swarf operations with what is certified of them, in the
     /// stock's coordinates (`certify`).
     certified: Vec<(CertifiedWalls, WallDeviation)>,
@@ -513,6 +515,7 @@ impl SweepProof {
             footprints_complete: history_complete,
             seen,
             stamp: 0,
+            scratch_sections: Vec::new(),
             certified: Vec::new(),
         })
     }
@@ -860,20 +863,18 @@ impl SweepProof {
                          grow: f64,
                          lift: f64,
                          seen: &mut [u32],
-                         stamp: &mut u32|
+                         stamp: &mut u32,
+                         sections: &mut Vec<Section>|
          -> Result<Option<UnprovenReason>, String> {
             let contact = |clear: bool| (!clear).then_some(UnprovenReason::Contact);
-            let sections = proof
-                .sections
-                .iter()
-                .map(|s| Section {
-                    z0: s.z0,
-                    r0: s.r0 + source_error + grow,
-                    r1: s.r1 + source_error + grow,
-                    rise: s.rise,
-                    arc: s.arc,
-                })
-                .collect::<Vec<_>>();
+            sections.clear();
+            sections.extend(proof.sections.iter().map(|s| Section {
+                z0: s.z0,
+                r0: s.r0 + source_error + grow,
+                r1: s.r1 + source_error + grow,
+                rise: s.rise,
+                arc: s.arc,
+            }));
             // Enclose E ⊕ B_e by growing its radii by e and lowering it
             // by e. Additional growth/lift encloses sub-arc deviation.
             match geometry {
@@ -889,7 +890,7 @@ impl SweepProof {
                         match index.sections_chord_clear_budget(
                             p,
                             q,
-                            &sections,
+                            sections,
                             source_error + lift - a,
                             &mut budget,
                             seen,
@@ -940,7 +941,6 @@ impl SweepProof {
                 } => {
                     // The prism is proven against the end's enclosing flat
                     // (its full radius at its tip), as before.
-                    let mut sections = sections;
                     if let Some([r, _]) = proof.end {
                         sections.push(Section {
                             z0: 0.,
@@ -996,10 +996,16 @@ impl SweepProof {
         };
         let curve = &motion.curve;
         match *curve {
-            Curve::Line { start, end } => {
-                Ok(chord(start, end, 0., 0., &mut self.seen, &mut self.stamp)?
-                    .map(|reason| (reason, start, end)))
-            }
+            Curve::Line { start, end } => Ok(chord(
+                start,
+                end,
+                0.,
+                0.,
+                &mut self.seen,
+                &mut self.stamp,
+                &mut self.scratch_sections,
+            )?
+            .map(|reason| (reason, start, end))),
             Curve::Arc {
                 start,
                 end,
@@ -1062,7 +1068,15 @@ impl SweepProof {
                         grow
                     };
                     let (p, q) = (prepared.position(f0)?, prepared.position(f1)?);
-                    let Some(reason) = chord(p, q, grow, lift, &mut self.seen, &mut self.stamp)?
+                    let Some(reason) = chord(
+                        p,
+                        q,
+                        grow,
+                        lift,
+                        &mut self.seen,
+                        &mut self.stamp,
+                        &mut self.scratch_sections,
+                    )?
                     else {
                         continue;
                     };
