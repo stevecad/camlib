@@ -39,9 +39,12 @@
 //! What a planner would have guaranteed is not assumed here:
 //! * the run must check stock contact (`StreamManifest::validate`): nothing
 //!   else stands behind a supplied rapid, link, shank or holder;
-//! * a cutter that is not center cutting descends only through air: a fed
-//!   descending move is refused unless the stock proves nothing above its
-//!   lowest point under the whole move (camlib has no ramp-angle data);
+//! * a monolithic cutter that is not center cutting descends only through air:
+//!   a fed descending move is refused unless the stock proves nothing above its
+//!   lowest point under the whole move (camlib has no ramp-angle data for it);
+//!   an indexable cutter (`FaceMill` / `HighFeedMill`) is checked by the
+//!   annular sweep against its declared `max_ramp_angle_deg`,
+//!   `helical_hole_diameter_mm`, body recess, and linear-ramp exit/reversal rules;
 //! * spindle speed, coolant, work offset, tool number and length register
 //!   are declared like any operation's, and written the same way.
 use crate::{
@@ -349,7 +352,8 @@ impl SuppliedToolpathPlan {
             machining_scope: "the caller's moves, unchanged, after camlib's travel to the first; no planner guarantee stands behind them: the part, stock, fixtures and machine are protected only through the configured checks",
         };
         Ok(Self {
-            air_descent_radius: (!cutter.center_cutting).then_some(cutter.diameter_mm / 2.),
+            air_descent_radius: (!cutter.center_cutting && cutter.shape.indexable().is_none())
+                .then_some(cutter.diameter_mm / 2.),
             op,
             approach,
             first_id,

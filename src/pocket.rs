@@ -396,7 +396,6 @@ impl PocketOperation {
                     if r.angle_rad.to_degrees() > m.max_ramp_angle_deg {
                         return Err("indexable RampEntry exceeds max_ramp_angle_deg; reduce the entry angle".into());
                     }
-                    return Err("indexable RampEntry reversal/exit transitions are unsupported; use StockEdgeEntry or HelicalEntry".into());
                 }
                 Some(PocketEntry::Helix(h)) => {
                     if h.angle_rad.to_degrees() > m.max_ramp_angle_deg {
@@ -1719,6 +1718,126 @@ pub(crate) type EntrySceneCache = Arc<
     >,
 >;
 
+/// Linear cutting ramp for a non-center-cutting indexable cutter along a
+/// straight stroke `s` from `from` down to `bottom`. Every descending leg is
+/// followed by a level collinear run-out of `d_clear = 2 * center_radius + skin`
+/// in the same direction so the trailing cutting ring sweeps the uncut central
+/// ridge completely flat before any direction reversal (Sandvik Coromant,
+/// "Ramping: two axis linear and circular"). When a leg descends further than
+/// the cutter's body recess `c` above the tip minus the uncut ridge `d_center * s`,
+/// it is split into collinear sub-motions so each motion's before-move body
+/// check clears the stock left by the motion before.
+#[allow(clippy::too_many_arguments)]
+fn indexable_pocket_ramp(
+    ramp: &RampEntry,
+    s: Stroke,
+    from: f64,
+    bottom: f64,
+    center_radius_mm: f64,
+    body_recess_mm: Option<f64>,
+    recess_radial_margin_mm: Option<f64>,
+    tol: f64,
+) -> Result<(Vec<Curve>, f64), String> {
+    if s.arc.is_some() {
+        return Err(
+            "indexable pocket RampEntry requires a straight entry stroke; use HelicalEntry or StockEdgeEntry"
+                .into(),
+        );
+    }
+    let len = crate::profiles::stroke_length(&s);
+    let d_center = 2. * center_radius_mm;
+    let d_clear = if center_radius_mm > 0. {
+        d_center + crate::entry::skin(tol)
+    } else {
+        0.
+    };
+    let avail = len - d_clear;
+    if avail <= 64. * tol {
+        return Err(format!(
+            "the straight entry stroke is {len:.4} mm long, too short to ramp and run out level across the cutter's {:.4} mm noncutting center clearance",
+            d_clear
+        ));
+    }
+    let depth = from - bottom;
+    let (legs, span) = ramp.legs(avail, depth)?;
+    let point_at = |dist: f64, z: f64| -> Vec3 {
+        if dist <= 0. {
+            [s.a[0], s.a[1], z]
+        } else if dist >= len {
+            [s.b[0], s.b[1], z]
+        } else {
+            let u = dist / len;
+            [
+                s.a[0] + u * (s.b[0] - s.a[0]),
+                s.a[1] + u * (s.b[1] - s.a[1]),
+                z,
+            ]
+        }
+    };
+    let mut curves = Vec::with_capacity(legs * 2);
+    let mut max_slope: f64 = 0.;
+    let skin = crate::entry::skin(tol);
+    let mut cur: Option<Vec3> = None;
+    for i in 0..legs {
+        // Last leg runs backwards toward s.a so the following flat pass starts at s.a.
+        let forward = (legs - 1 - i) % 2 == 1;
+        let z0 = from - depth * i as f64 / legs as f64;
+        let z1 = if i + 1 == legs {
+            bottom
+        } else {
+            from - depth * (i + 1) as f64 / legs as f64
+        };
+        let leg_ramp = if legs == 1 { span } else { avail };
+        let leg_drop = z0 - z1;
+        let slope = leg_drop / leg_ramp;
+        max_slope = max_slope.max(slope);
+        let ridge = d_center * slope;
+        let pieces = if let Some(recess) = body_recess_mm {
+            if recess <= ridge + 64. * tol {
+                return Err(format!(
+                    "body recess {recess:.4} mm is not greater than the {ridge:.4} mm uncut center ridge at ramp angle {:.3} degrees; reduce ramp angle or use a cutter with deeper recess",
+                    metallic::atan2(leg_drop, leg_ramp).to_degrees()
+                ));
+            }
+            if leg_drop + ridge + skin >= recess {
+                let max_drop = ((recess - ridge) * 0.5).max(64. * tol);
+                let by_drop = (leg_drop / max_drop).ceil() as usize;
+                let by_radial = recess_radial_margin_mm
+                    .filter(|&m| m > 64. * tol)
+                    .map_or(1, |m| (leg_ramp / (m * 0.5)).ceil() as usize);
+                by_drop.max(by_radial).clamp(2, 1024)
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+        let (d_start, d_end, flat_end) = if forward {
+            (0., leg_ramp, len)
+        } else {
+            (leg_ramp + d_clear, d_clear, 0.)
+        };
+        let mut prev = cur.unwrap_or_else(|| point_at(d_start, z0));
+        for p in 0..pieces {
+            let end = if p + 1 == pieces {
+                point_at(d_end, z1)
+            } else {
+                let f1 = (p + 1) as f64 / pieces as f64;
+                point_at(d_start + f1 * (d_end - d_start), z0 - f1 * leg_drop)
+            };
+            curves.push(Curve::Line { start: prev, end });
+            prev = end;
+        }
+        if d_clear > 0. {
+            let end = point_at(flat_end, z1);
+            curves.push(Curve::Line { start: prev, end });
+            prev = end;
+        }
+        cur = Some(prev);
+    }
+    Ok((curves, max_slope))
+}
+
 pub struct PocketPlan {
     operation: PocketOperation,
     source: PreparedRegion,
@@ -1744,6 +1863,11 @@ pub struct PocketPlan {
     stock_spec: StockSpec,
     expected_stock_generation: Option<u64>,
     rest_tool: Option<ToolAssembly>,
+    /// Conservative noncutting center radius for indexable linear ramp run-out.
+    indexable_center_radius_mm: Option<f64>,
+    /// Lowest noncutting body recess height above tip (`c`) and radial margin.
+    indexable_body_recess_mm: Option<f64>,
+    indexable_recess_radial_margin_mm: Option<f64>,
     air_entry_parts: Vec<(f64, f64)>,
     exterior_link: Option<(f64, f64)>, // authored feed and full assembly radius
     /// The link feed for links at depth the committed stock proves clear (#643).
@@ -2376,11 +2500,20 @@ impl PocketPlan {
             .flat_map(|e| [e.a[0], e.a[1], e.b[0], e.b[1]])
             .map(f64::abs)
             .fold(1., f64::max);
+        let indexable_center_radius_mm =
+            crate::tool::rotational::indexable_center_radius_mm(&prepared_tool);
+        let indexable_body_recess_mm =
+            crate::tool::rotational::indexable_body_recess_mm(&prepared_tool);
+        let indexable_recess_radial_margin_mm =
+            crate::tool::rotational::indexable_recess_radial_margin_mm(&prepared_tool);
         let mut result = Self {
             source_bounds,
             source_magnitude,
             rest_tool: (op.rest_tolerance_mm.is_some() || op.entry.is_some())
                 .then(|| assembly.clone()),
+            indexable_center_radius_mm,
+            indexable_body_recess_mm,
+            indexable_recess_radial_margin_mm,
             entry_scene: EntrySceneCache::default(),
             entry_proof_work: air_entry::ENTRY_PROOF_WORK,
             entry_proofs_unresolved: Default::default(),
@@ -2912,15 +3045,34 @@ impl PocketPlan {
                 ));
             }
         }
-        let from = self
+        let mut from = self
             .cleared_path_start(&chain, z, stock, cancel)?
             .min(self.cell_path_height(stock, &path, pad))
             .clamp(z, o.top_z_mm);
         let skin = crate::entry::skin(o.tolerance_mm);
+        if self.indexable_center_radius_mm.is_some() && from - z > skin {
+            from += skin;
+            if from >= o.feed_z() {
+                return Err("indexable ramp needs feed_z_mm above its stock entry height plus the numerical clearance reserve".into());
+            }
+        }
         let (curves, slope) = if from - z <= skin {
             // The whole path is proven air down to the depth (within the
             // skin every straight entry is allowed): no ramp to make.
             (vec![], None)
+        } else if let Some(center_radius) = self.indexable_center_radius_mm {
+            let (curves, slope) = indexable_pocket_ramp(
+                ramp,
+                s,
+                from,
+                z,
+                center_radius,
+                self.indexable_body_recess_mm,
+                self.indexable_recess_radial_margin_mm,
+                o.tolerance_mm,
+            )
+            .map_err(refuse)?;
+            (curves, Some(slope))
         } else {
             let curves = ramp.zigzag(&chain, from, z).map_err(refuse)?;
             let travel: f64 = curves
@@ -2966,6 +3118,11 @@ impl PocketPlan {
             return Ok(());
         };
         let o = &self.operation;
+        if self.indexable_center_radius_mm.is_some()
+            && o.top_z_mm + crate::entry::skin(o.tolerance_mm) >= o.feed_z()
+        {
+            return Err("indexable ramp needs feed_z_mm above its stock entry height plus the numerical clearance reserve".into());
+        }
         for (i, &s) in self.strokes.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err("ramp entry check cancelled".into());
@@ -2979,10 +3136,29 @@ impl PocketPlan {
             for pass in 0..self.report.depth_passes {
                 let z =
                     (o.top_z_mm - (pass + 1) as f64 * o.stepdown_mm).max(self.report.target_z_mm);
-                let depth = self.ramp_top(pass) - z;
-                let (_, length) = self.ramp_chain(ramp, s, i + 1, depth, cancel)?;
-                ramp.legs(length, depth)
+                if let Some(center_radius) = self.indexable_center_radius_mm {
+                    let from = if pass == 0 {
+                        o.top_z_mm + crate::entry::skin(o.tolerance_mm)
+                    } else {
+                        self.ramp_top(pass)
+                    };
+                    indexable_pocket_ramp(
+                        ramp,
+                        s,
+                        from,
+                        z,
+                        center_radius,
+                        self.indexable_body_recess_mm,
+                        self.indexable_recess_radial_margin_mm,
+                        o.tolerance_mm,
+                    )
                     .map_err(|why| self.ramp_refusal(s, z, &why))?;
+                } else {
+                    let depth = self.ramp_top(pass) - z;
+                    let (_, length) = self.ramp_chain(ramp, s, i + 1, depth, cancel)?;
+                    ramp.legs(length, depth)
+                        .map_err(|why| self.ramp_refusal(s, z, &why))?;
+                }
             }
         }
         Ok(())
@@ -3012,58 +3188,104 @@ impl PocketPlan {
             .and_then(|e| e.ramp())
             .ok_or("missing ramp entry")?;
         let feed = Some(ramp.feed_mm_min.unwrap_or(o.plunge_mm_min));
-        let from = self.ramp_top(pass);
-        let (chain, _) = self.ramp_chain(ramp, s, chain_from, from - z, cancel)?;
         let refuse = |why: String| self.ramp_refusal(s, z, &why);
-        for &stroke in &chain {
-            if !self.guide_tube_fits(stroke, self.radius) {
+        let (curves, slope) = if let Some(center_radius) = self.indexable_center_radius_mm {
+            if !self.guide_tube_fits(s, self.radius) {
                 return Err(refuse(
                     "the cutting path there does not keep the cutter inside the region".into(),
                 ));
             }
-        }
-        let curves = ramp.zigzag(&chain, from, z).map_err(refuse)?;
-        if from < o.top_z_mm {
-            // The straight descent to the ramp's start must be through air.
-            // Below the pocket top that rests on the level above having cut
-            // this path: require the committed stock to show it (the exact
-            // footprint of a committed sweep of this cutter, at or below the
-            // start height), and refuse rather than plunge if it does not.
-            let stock = stock.ok_or_else(|| {
-                format!(
-                    "pocket {}: a ramp entry reads the committed stock; drive it with next_motion_with_stock",
-                    o.id
-                )
-            })?;
+            let skin = crate::entry::skin(o.tolerance_mm);
+            let from = if pass == 0 {
+                o.top_z_mm + skin
+            } else {
+                // Indexable sweeps do not record filled-column clearance; prove
+                // the air approach from the committed whole-cell upper bounds
+                // along the ramp stroke.
+                let stock = stock.ok_or_else(|| {
+                    format!(
+                        "pocket {}: a ramp entry reads the committed stock; drive it with next_motion_with_stock",
+                        o.id
+                    )
+                })?;
+                let pad = 0.005_f64.max(8. * o.tolerance_mm);
+                let cleared = self.cell_path_height(stock, &[(s.a, s.b)], pad);
+                (cleared + skin).min(o.top_z_mm + skin)
+            };
+            if from >= o.feed_z() {
+                return Err("indexable ramp needs feed_z_mm above its stock entry height plus the numerical clearance reserve".into());
+            }
+            indexable_pocket_ramp(
+                ramp,
+                s,
+                from,
+                z,
+                center_radius,
+                self.indexable_body_recess_mm,
+                self.indexable_recess_radial_margin_mm,
+                o.tolerance_mm,
+            )
+            .map_err(refuse)?
+        } else {
+            let from = self.ramp_top(pass);
+            let (chain, _) = self.ramp_chain(ramp, s, chain_from, from - z, cancel)?;
             for &stroke in &chain {
-                let swept = Motion {
-                    id: self.next_id,
-                    operation: o.id.clone(),
-                    tool: o.tool.clone(),
-                    kind: MoveKind::Cut,
-                    curve: stroke.curve(from),
-                    feed_mm_min: Some(o.feed_mm_min),
-                    axis: Default::default(),
-                };
-                let mut work = u64::MAX;
-                if !stock.history_clearance(&swept, self.radius, 0., &mut work, cancel)? {
-                    return Err(format!(
-                        "pocket {}: planner defect: the ramp entry at ({:.4}, {:.4}) for the level at Z{z} starts at Z{from}, but the committed stock does not show the path ({:.4}, {:.4}) -> ({:.4}, {:.4}) cut to that height by the level above; refusing rather than descending straight into material. Please report this",
-                        o.id, s.a[0], s.a[1], stroke.a[0], stroke.a[1], stroke.b[0], stroke.b[1]
+                if !self.guide_tube_fits(stroke, self.radius) {
+                    return Err(refuse(
+                        "the cutting path there does not keep the cutter inside the region".into(),
                     ));
                 }
             }
-        }
+            let curves = ramp.zigzag(&chain, from, z).map_err(refuse)?;
+            if from < o.top_z_mm {
+                // The straight descent to the ramp's start must be through air.
+                // Below the pocket top that rests on the level above having cut
+                // this path: require the committed stock to show it (the exact
+                // footprint of a committed sweep of this cutter, at or below the
+                // start height), and refuse rather than plunge if it does not.
+                let stock = stock.ok_or_else(|| {
+                    format!(
+                        "pocket {}: a ramp entry reads the committed stock; drive it with next_motion_with_stock",
+                        o.id
+                    )
+                })?;
+                for &stroke in &chain {
+                    let swept = Motion {
+                        id: self.next_id,
+                        operation: o.id.clone(),
+                        tool: o.tool.clone(),
+                        kind: MoveKind::Cut,
+                        curve: stroke.curve(from),
+                        feed_mm_min: Some(o.feed_mm_min),
+                        axis: Default::default(),
+                    };
+                    let mut work = u64::MAX;
+                    if !stock.history_clearance(&swept, self.radius, 0., &mut work, cancel)? {
+                        return Err(format!(
+                            "pocket {}: planner defect: the ramp entry at ({:.4}, {:.4}) for the level at Z{z} starts at Z{from}, but the committed stock does not show the path ({:.4}, {:.4}) -> ({:.4}, {:.4}) cut to that height by the level above; refusing rather than descending straight into material. Please report this",
+                            o.id,
+                            s.a[0],
+                            s.a[1],
+                            stroke.a[0],
+                            stroke.a[1],
+                            stroke.b[0],
+                            stroke.b[1]
+                        ));
+                    }
+                }
+            }
+            let travel: f64 = curves
+                .iter()
+                .map(|c| Ok(c.prepare(o.tolerance_mm)?.length_mm()))
+                .collect::<Result<Vec<f64>, String>>()?
+                .iter()
+                .sum();
+            let drop = from - z;
+            // Path length along a constant slope: horizontal = sqrt(l^2 - drop^2).
+            let slope = drop / (travel * travel - drop * drop).max(0.).sqrt();
+            (curves, slope)
+        };
         let first = curves[0].start();
-        let travel: f64 = curves
-            .iter()
-            .map(|c| Ok(c.prepare(o.tolerance_mm)?.length_mm()))
-            .collect::<Result<Vec<f64>, String>>()?
-            .iter()
-            .sum();
-        let drop = from - z;
-        // Path length along a constant slope: horizontal = sqrt(l^2 - drop^2).
-        let slope = drop / (travel * travel - drop * drop).max(0.).sqrt();
         let mut result = vec![];
         let feed_z = o.feed_z().max(self.position[2]);
         let retract_z = o.retract_z().max(feed_z);

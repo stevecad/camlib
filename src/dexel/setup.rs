@@ -24,7 +24,7 @@ pub(crate) struct Setup {
     /// heights.
     passes: Option<Stock>,
     /// The stock's heights in the setup, and the stock generation they are of.
-    heights: Option<(u64, Stock)>,
+    pub(super) heights: Option<(u64, Stock)>,
 }
 
 /// A change to one of a setup's records, and the record to start from when the
@@ -73,6 +73,7 @@ impl DexelStock {
     pub(crate) fn begin_in(&mut self, frame: &WorkFrame) -> Result<(), String> {
         self.keep_setup()?;
         self.begun = None;
+        self.restored_setup_ramp = None;
         // The view, which is along +Z and never begun anew, is told what is
         // new to it.
         let up = WorkFrame::identity();
@@ -305,7 +306,13 @@ impl DexelStock {
             Some(_) => None,
             None => {
                 let spec = self.setup_box(frame, Some(self.spec.cell_size_mm));
-                Some(Arc::new(self.setup_view(&spec, frame, cancel)?))
+                let mut view = self.setup_view(&spec, frame, cancel)?;
+                if let Some((generation, ramp)) = &self.restored_setup_ramp
+                    && *generation == self.generation
+                {
+                    view.set_indexable_ramp(Some(ramp.clone()));
+                }
+                Some(Arc::new(view))
             }
         };
         let heights = held

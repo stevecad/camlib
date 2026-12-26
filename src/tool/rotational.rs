@@ -81,8 +81,10 @@ pub enum MillingFamily {
 }
 
 /// Operating limits of the assembled body/insert combination. Zero ramp angle
-/// forbids cutting descent. None for hole diameters forbids helical entry;
-/// Linear cutting ramps require an exit/reversal model and are refused.
+/// forbids cutting descent. None for hole diameters forbids helical entry.
+/// Linear cutting ramps are admitted within `max_ramp_angle_deg` and tracked
+/// through their Sandvik Coromant reversal/exit transition (level forward
+/// run-out across the noncutting center diameter, or upward clearance lift).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndexableMilling {
@@ -120,10 +122,210 @@ impl IndexableMilling {
     }
 }
 
+/// Pending exit/reversal clearance state left by a descending linear cutting
+/// ramp of a non-center-cutting indexable cutter.
+///
+/// Reference: Sandvik Coromant, "Ramping: two axis linear and circular":
+/// when feeding a non-center-cutting cutter at ramp angle `alpha`, the
+/// noncutting center of diameter `d_center = 2 * r_center` leaves an uncut
+/// ridge up to `h = d_center * tan(alpha)`. Before changing direction or
+/// reversing, the cutter must either advance level in the forward direction
+/// (or along a smoothly tangent level arc with `R >= r_center`, `|sweep| <= pi`)
+/// across `d_center` to sweep the ridge away, or lift to `Z >= Z_end + h`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct IndexableRampExit {
+    pub(crate) tool: String,
+    /// Tool tip position where the descending linear ramp originally ended.
+    pub(crate) ramp_end: crate::motion::Vec3,
+    /// Tool tip position after the most recent move in this exit sequence.
+    pub(crate) end: crate::motion::Vec3,
+    /// Unit XY travel direction of the descending linear ramp.
+    pub(crate) ramp_dir: [f64; 2],
+    /// Current unit XY tangent direction along the level run-out.
+    pub(crate) dir: [f64; 2],
+    pub(crate) center_radius_mm: f64,
+    pub(crate) clear_z_mm: f64,
+    pub(crate) d_center_mm: f64,
+}
+
+/// Conservative upper bound on the inner noncutting radius of an indexable
+/// cutter at the tool tip (`z = 0`).
+pub(crate) fn indexable_center_radius_mm(tool: &super::PreparedAssembly) -> Option<f64> {
+    tool.cutter().indexable().map(|g| {
+        g.cutting()
+            .center_void_radius_upper_mm(tool.cutter().definition().diameter_mm / 2.)
+    })
+}
+
+/// Lowest height above the tool tip (`z = 0`) where the declared noncutting
+/// body, shank or holder begins.
+pub(crate) fn indexable_body_recess_mm(tool: &super::PreparedAssembly) -> Option<f64> {
+    tool.indexable_noncutting().map(|b| b.bounds()[1][0])
+}
+
+/// Radial margin between the cutting profile's outer radius and the noncutting
+/// body radius at the body's lowest height `c`, when the cutting profile extends
+/// radially past the body (`> 0`). Used to bound sub-segment horizontal travel
+/// when splitting a ramp deeper than the body recess.
+pub(crate) fn indexable_recess_radial_margin_mm(tool: &super::PreparedAssembly) -> Option<f64> {
+    let body = tool.indexable_noncutting()?;
+    let cutting = tool.cutter().indexable()?.cutting();
+    let c = body.bounds()[1][0];
+    let body_r = body
+        .radial_intervals_at(c)
+        .ok()
+        .and_then(|s| s.possible.last().map(|iv| iv[1]))
+        .unwrap_or_else(|| body.bounds()[0][1]);
+    let cut_r = cutting
+        .radial_intervals_at(0.)
+        .ok()
+        .and_then(|s| s.certain.last().map(|iv| iv[1]))
+        .or_else(|| cutting.floor_radius())
+        .unwrap_or(0.);
+    (cut_r > body_r).then_some(cut_r - body_r)
+}
+
+/// Verify and advance/clear a pending linear-ramp exit state across `motion`
+/// (swept up to `end`). Enforces the Sandvik Coromant reversal/exit rule on
+/// planned runs, restored checkpoints, and decoded posted-program replay.
+///
+/// Level run-out clearance is measured by straight-line chord distance from
+/// `exit.ramp_end` (`|end - ramp_end| >= d_center`), never by arc length.
+pub(crate) fn check_ramp_exit_transition(
+    exit: &IndexableRampExit,
+    motion: &crate::motion::Motion,
+    end: crate::motion::Vec3,
+    guard: f64,
+) -> Result<Option<IndexableRampExit>, String> {
+    use crate::motion::{Curve, Plane};
+    if motion.tool != exit.tool {
+        return Ok(None);
+    }
+    let a = motion.curve.start();
+    let b = end;
+    if a[2] >= exit.clear_z_mm - guard {
+        return Ok(None);
+    }
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let horizontal = metallic::hypot(dx, dy);
+    let chord_from_ramp = metallic::hypot(b[0] - exit.ramp_end[0], b[1] - exit.ramp_end[1]);
+    let refuse = |why: &str| {
+        Err(format!(
+            "indexable tool {}: linear ramp exit/reversal transition on motion {} is not cleared ({why}); advance level to chord distance {:.4} mm from the ramp end or lift to Z{:.4} before changing direction",
+            motion.tool, motion.id, exit.d_center_mm, exit.clear_z_mm
+        ))
+    };
+    // Cosine threshold for collinear/tangent continuation (allows ~2.5 deg for
+    // 3-decimal G-code rounding of short segments while refusing corners/turns).
+    const TANGENT_DOT_MIN: f64 = 0.999;
+    match motion.curve {
+        Curve::Line { .. } => {
+            if horizontal <= guard {
+                if b[2] >= exit.clear_z_mm - guard {
+                    return Ok(None);
+                }
+                if b[2] >= a[2] - guard {
+                    return Ok(Some(IndexableRampExit {
+                        end: b,
+                        ..exit.clone()
+                    }));
+                }
+                return refuse("vertical descent before clearing the ramp ridge");
+            }
+            let v = [dx / horizontal, dy / horizontal];
+            let dot = v[0] * exit.dir[0] + v[1] * exit.dir[1];
+            let ramp_dot = v[0] * exit.ramp_dir[0] + v[1] * exit.ramp_dir[1];
+            if b[2] >= a[2] - guard {
+                if dot < TANGENT_DOT_MIN || ramp_dot < TANGENT_DOT_MIN {
+                    return refuse("direction change or reversal before clearing the ramp ridge");
+                }
+                if b[2] >= exit.clear_z_mm - guard || chord_from_ramp >= exit.d_center_mm - guard {
+                    return Ok(None);
+                }
+                return Ok(Some(IndexableRampExit {
+                    end: b,
+                    ..exit.clone()
+                }));
+            }
+            // Continuing a descending linear ramp: must remain collinear forward.
+            if dot < TANGENT_DOT_MIN || ramp_dot < TANGENT_DOT_MIN {
+                return refuse("reversing or turning while still descending");
+            }
+            Ok(Some(IndexableRampExit {
+                end: b,
+                ..exit.clone()
+            }))
+        }
+        Curve::Arc {
+            center,
+            plane: Plane::Xy,
+            sweep_rad,
+            ..
+        } => {
+            if (b[2] - a[2]).abs() > guard {
+                return refuse("non-level arc before clearing the ramp ridge");
+            }
+            let r = metallic::hypot(a[0] - center[0], a[1] - center[1]);
+            if r < exit.center_radius_mm - guard {
+                return refuse("arc radius is smaller than the cutter's noncutting center radius");
+            }
+            if sweep_rad.abs() > std::f64::consts::PI + 1e-6 {
+                return refuse("arc sweeps more than 180 degrees before clearing the ramp ridge");
+            }
+            if r <= guard {
+                return refuse("degenerate arc radius");
+            }
+            let sign = if sweep_rad >= 0. { 1. } else { -1. };
+            // For a tangent level arc of radius R >= r_center and |sweep| <= pi,
+            // every point p = (-x, y) in the trailing noncutting semicircle
+            // (x >= 0, |y| <= r_center <= R) satisfies:
+            //   |c(theta) - p|^2 = |p|^2 + 2 R x sin(theta) + 2 R (R - y)(1 - cos(theta)) >= |p|^2,
+            // and every point of the start noncutting disk has left the void
+            // once the straight-line chord from `ramp_end` reaches `d_center`.
+            let v0 = [
+                sign * -(a[1] - center[1]) / r,
+                sign * (a[0] - center[0]) / r,
+            ];
+            let dot = v0[0] * exit.dir[0] + v0[1] * exit.dir[1];
+            if dot < TANGENT_DOT_MIN {
+                return refuse("non-tangent arc turn before clearing the ramp ridge");
+            }
+            // Keep cumulative angular turn from ramp_end within <= pi.
+            let from_ramp = [b[0] - exit.ramp_end[0], b[1] - exit.ramp_end[1]];
+            if from_ramp[0] * exit.ramp_dir[0] + from_ramp[1] * exit.ramp_dir[1] < -guard {
+                return refuse(
+                    "arc turns more than 180 degrees from the ramp direction before reaching chord clearance",
+                );
+            }
+            let rb = metallic::hypot(b[0] - center[0], b[1] - center[1]);
+            let v1 = if rb > guard {
+                [
+                    sign * -(b[1] - center[1]) / rb,
+                    sign * (b[0] - center[0]) / rb,
+                ]
+            } else {
+                v0
+            };
+            if chord_from_ramp >= exit.d_center_mm - guard {
+                Ok(None)
+            } else {
+                Ok(Some(IndexableRampExit {
+                    end: b,
+                    dir: v1,
+                    ..exit.clone()
+                }))
+            }
+        }
+        _ => refuse("unsupported transition curve before clearing the ramp ridge"),
+    }
+}
+
 pub(crate) fn check_cutting_descent(
     tool: &super::PreparedAssembly,
     motion: &crate::motion::Motion,
-) -> Result<(), String> {
+    end: crate::motion::Vec3,
+) -> Result<Option<IndexableRampExit>, String> {
     use crate::motion::{Curve, Plane};
     let limits = tool
         .cutter()
@@ -131,7 +333,8 @@ pub(crate) fn check_cutting_descent(
         .shape
         .indexable()
         .ok_or("missing indexable limits")?;
-    let (a, b) = (motion.curve.start(), motion.curve.end());
+    let a = motion.curve.start();
+    let b = end;
     if !matches!(
         motion.curve,
         Curve::Line { .. }
@@ -147,17 +350,17 @@ pub(crate) fn check_cutting_descent(
         return Err("indexable cutting motion supports lines and XY arcs/helices only".into());
     }
     if b[2] >= a[2] {
-        return Ok(());
+        return Ok(None);
     }
     let horizontal = match motion.curve {
-        Curve::Line { .. } => (b[0] - a[0]).hypot(b[1] - a[1]),
+        Curve::Line { .. } => metallic::hypot(b[0] - a[0], b[1] - a[1]),
         Curve::Helix {
             center,
             plane: Plane::Xy,
             sweep_rad,
             ..
         } => {
-            let radius = (a[0] - center[0]).hypot(a[1] - center[1]);
+            let radius = metallic::hypot(a[0] - center[0], a[1] - center[1]);
             // A shaped cutter does not bore one cylindrical diameter: its
             // tip may cut a narrower hole than its largest section. Check
             // the enclosing diameter RANGE, so the maximum tool diameter
@@ -192,7 +395,8 @@ pub(crate) fn check_cutting_descent(
     if horizontal == 0. {
         return Err("indexable cutter cannot plunge into stock at its noncutting center; use an exterior entry or a declared helical entry".into());
     }
-    let angle = (a[2] - b[2]).atan2(horizontal).to_degrees();
+    let drop = a[2] - b[2];
+    let angle = metallic::atan2(drop, horizontal).to_degrees();
     if angle > limits.max_ramp_angle_deg {
         return Err(format!(
             "indexable entry angle {angle} degrees exceeds max_ramp_angle_deg {}; reduce entry pitch",
@@ -200,9 +404,33 @@ pub(crate) fn check_cutting_descent(
         ));
     }
     if matches!(motion.curve, Curve::Line { .. }) {
-        return Err("indexable linear cutting ramps require a verified reversal/exit transition; use a declared helical entry or exterior entry".into());
+        let center_radius_mm =
+            indexable_center_radius_mm(tool).unwrap_or(tool.cutter().definition().diameter_mm / 2.);
+        if center_radius_mm > 0. {
+            let d_center = 2. * center_radius_mm;
+            let lift_mm = d_center * (drop / horizontal);
+            if let Some(recess_mm) = indexable_body_recess_mm(tool)
+                && recess_mm <= lift_mm
+            {
+                return Err(format!(
+                    "indexable tool {}: body recess {:.4} mm is not greater than the {:.4} mm uncut center ridge at ramp angle {:.3} degrees (center diameter {:.4} mm); reduce ramp angle or use a cutter with deeper recess",
+                    motion.tool, recess_mm, lift_mm, angle, d_center
+                ));
+            }
+            let dir = [(b[0] - a[0]) / horizontal, (b[1] - a[1]) / horizontal];
+            return Ok(Some(IndexableRampExit {
+                tool: motion.tool.clone(),
+                ramp_end: b,
+                end: b,
+                ramp_dir: dir,
+                dir,
+                center_radius_mm,
+                clear_z_mm: b[2] + lift_mm,
+                d_center_mm: d_center,
+            }));
+        }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[derive(Clone, Debug)]
@@ -473,6 +701,19 @@ impl PreparedProfile {
         }
         (radius > 0.).then_some(radius)
     }
+    /// Conservative upper bound on the inner noncutting center void radius at
+    /// the tool tip (`z = 0`). Zero for a center-cutting profile.
+    pub(crate) fn center_void_radius_upper_mm(&self, fallback_radius_mm: f64) -> f64 {
+        if let Ok(sec) = self.radial_intervals_at(0.)
+            && let Some(first) = sec.certain.first()
+        {
+            return first[0];
+        }
+        if let Some(r) = self.floor_radius() {
+            return r;
+        }
+        fallback_radius_mm
+    }
     pub fn definition(&self) -> &RotationalProfile {
         &self.definition
     }
@@ -592,7 +833,7 @@ impl PreparedProfile {
                 }
             }
         }
-        for s in [0., t, 1.] {
+        let mut push_fixed_pose = |s: f64| {
             let d = distance(s);
             let z = a[2] + s * (b[2] - a[2]);
             for h in self.axial_band([(d - pad).max(0.), d + pad], true).certain {
@@ -603,6 +844,49 @@ impl PreparedProfile {
                 };
                 if span[0] <= span[1] {
                     result.certain.push(span);
+                }
+            }
+        };
+        for s in [0., t, 1.] {
+            push_fixed_pose(s);
+        }
+        // On a sloped chord (`a[2] != b[2]`), `s = t` can fall inside the
+        // noncutting center hole (`near < r_inner`) while the cutting ring
+        // crosses the cell at `s = t ± sqrt(r^2 - near^2) / length`. Each
+        // valid `s in [0, 1]` is an exact fixed-pose certificate at `z(s)`,
+        // lowering cleared sloped stock while preserving any uncut center ridge.
+        if a[2] != b[2] && length2 > 0. {
+            let length = length2.sqrt();
+            for region in &self.definition.regions {
+                let samples = match *region {
+                    ProfileRegion::AnnularFrustum {
+                        inner_radius_mm,
+                        outer_radius_mm,
+                        ..
+                    } => {
+                        let lo = inner_radius_mm[0].min(inner_radius_mm[1]);
+                        let hi = outer_radius_mm[0].max(outer_radius_mm[1]);
+                        [lo + pad, 0.5 * (lo + hi), (hi - pad).max(lo)]
+                    }
+                    ProfileRegion::CircularRing {
+                        center_rz_mm,
+                        radius_mm,
+                        ..
+                    } => [
+                        (center_rz_mm[0] - 0.5 * radius_mm).max(0.),
+                        center_rz_mm[0],
+                        center_rz_mm[0] + 0.5 * radius_mm,
+                    ],
+                };
+                for r in samples {
+                    if r > near {
+                        let ds = (r * r - near * near).max(0.).sqrt() / length;
+                        for s in [t - ds, t + ds] {
+                            if (0. ..=1.).contains(&s) {
+                                push_fixed_pose(s);
+                            }
+                        }
+                    }
                 }
             }
         }

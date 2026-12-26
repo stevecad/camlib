@@ -677,14 +677,17 @@ impl DexelStock {
             .map_or(motion, |(local, _)| local)
             .validate_feed(None)?;
         let mut proven = SetupDelta::default();
+        let mut admitted_ramp = None;
         if tool.cutter().indexable().is_some() {
             // Shared mandatory body, actual-depth and entry admission. The
             // height view encloses the tri-dexel stock; uncertainty refuses.
             if let Some((local, frame)) = &setup {
                 proven = self.admit_indexable(tool, local, frame, fraction, options, cancel)?;
             } else {
-                self.view
-                    .preview_sweep(tool, motion, fraction, options, cancel)?;
+                admitted_ramp = self
+                    .view
+                    .preview_sweep(tool, motion, fraction, options, cancel)?
+                    .indexable_ramp;
             }
         }
         if matches!(tool.cutter().definition().shape, CutterShape::Beam) {
@@ -708,13 +711,8 @@ impl DexelStock {
         }
         let mut profile = Profile::new(tool)?;
         let mut stats = DexelSweepStats::default();
-        let empty = |stats: DexelSweepStats, setup: SetupDelta| DexelDelta {
-            base_generation: self.generation,
-            motion_id: motion.id,
-            operation: motion.operation.clone(),
-            fraction,
-            changes: vec![],
-            view: self.view.derived_delta(
+        let empty = |stats: DexelSweepStats, setup: SetupDelta| {
+            let mut view = self.view.derived_delta(
                 tool,
                 motion,
                 fraction,
@@ -723,9 +721,18 @@ impl DexelStock {
                 false,
                 0,
                 options.tolerance_mm,
-            ),
-            stats,
-            setup,
+            );
+            view.indexable_ramp = admitted_ramp.clone();
+            DexelDelta {
+                base_generation: self.generation,
+                motion_id: motion.id,
+                operation: motion.operation.clone(),
+                fraction,
+                changes: vec![],
+                view,
+                stats,
+                setup,
+            }
         };
         if fraction > 0. && motion.kind == crate::motion::MoveKind::Air {
             if let Some((local, frame)) = &setup {
@@ -919,7 +926,7 @@ impl DexelStock {
         // A cutter that narrows toward the spindle leaves material above its
         // widest section in its footprint: never a height-field move.
         let buried = undercut > 0 || axis != Axis::PosZ || tool.cutter().definition().undercuts();
-        let view = self.view.derived_delta(
+        let mut view = self.view.derived_delta(
             tool,
             motion,
             fraction,
@@ -929,6 +936,7 @@ impl DexelStock {
             u64::from(buried).max(undercut),
             options.tolerance_mm,
         );
+        view.indexable_ramp = admitted_ramp;
         if let Some((local, frame)) = &setup
             && fraction == 1.
             && whole

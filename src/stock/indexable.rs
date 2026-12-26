@@ -14,6 +14,7 @@ impl Stock {
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
         if fraction == 0. {
+            delta.indexable_ramp = self.indexable_ramp.clone();
             return Ok(());
         }
         let geometry = tool
@@ -29,6 +30,7 @@ impl Stock {
         // possible-removal intervals at the profile's top boundary.
         let has_edge_above_limit = geometry.cutting().bounds()[1][1] > milling.max_depth_of_cut_mm;
         let prepared = motion.curve.prepare(options.tolerance_mm)?;
+        let end = prepared.position(fraction)?;
         let bounds = prepared.bounds();
         let scale = self
             .spec
@@ -40,6 +42,14 @@ impl Stock {
             .map(|x| x.abs())
             .fold(1., f64::max);
         let guard = options.tolerance_mm.max(512. * f64::EPSILON * scale);
+        // Check and advance any pending linear-ramp reversal/exit clearance
+        // before admitting the move against the stock.
+        let mut ramp_exit = match &self.indexable_ramp {
+            Some(exit) => {
+                crate::tool::rotational::check_ramp_exit_transition(exit, motion, end, guard)?
+            }
+            None => None,
+        };
         let chords = segments(&motion.curve, &prepared, fraction, options, guard, cancel)?;
         let reach = geometry.cutting().bounds()[0][1].max(body.bounds()[0][1]);
         let half = [self.step[0] / 2., self.step[1] / 2.];
@@ -157,9 +167,27 @@ impl Stock {
                 }
             }
         }
-        if contact && motion.kind.cuts() {
-            crate::tool::rotational::check_cutting_descent(tool, motion)?;
+        if contact
+            && motion.kind.cuts()
+            && let Some(mut new_exit) =
+                crate::tool::rotational::check_cutting_descent(tool, motion, end)?
+        {
+            // A shorter collinear ramp at a shallower slope must not weaken
+            // the lift height or center-void span required to clear an earlier
+            // steeper ramp's still-unpassed ridge.
+            if let Some(prev) = &ramp_exit
+                && metallic::hypot(
+                    new_exit.ramp_end[0] - prev.ramp_end[0],
+                    new_exit.ramp_end[1] - prev.ramp_end[1],
+                ) < prev.d_center_mm + guard
+            {
+                new_exit.clear_z_mm = new_exit.clear_z_mm.max(prev.clear_z_mm);
+                new_exit.center_radius_mm = new_exit.center_radius_mm.max(prev.center_radius_mm);
+                new_exit.d_center_mm = new_exit.d_center_mm.max(prev.d_center_mm);
+            }
+            ramp_exit = Some(new_exit);
         }
+        delta.indexable_ramp = ramp_exit;
         stats.scratch_cells = scratch.len();
         // Finite annular sections can leave material above a cut. Their
         // height bounds remain valid, but they do not establish the global

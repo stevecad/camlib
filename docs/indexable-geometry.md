@@ -109,16 +109,35 @@ does not prove clearance: stock and the body are checked along the entry.
 Facing uses the floor-cutting width for its row spacing and the full assembly
 envelope for clearance. Pocket and raster/offset Roughing protect the target
 using the maximum cutting envelope; their stock result retains the actual
-shoulder and curved floor. Contour supports exterior air entry without tabs.
-Supplied toolpaths undergo the same stock/body/depth/entry admission checks.
+shoulder and curved floor. Pocket supports exterior air entry, a permitted
+helix, or a verified linear `RampEntry` within `max_ramp_angle_deg`. Contour
+supports exterior air entry or a verified `RampEntry` without tabs. Supplied
+toolpaths undergo the same stock/body/depth/entry admission checks.
 
 Straight plunges into material, excessive layer depths, steep entries and
 helices outside the declared hole range are refused. Linear cutting ramps
-are currently refused even within the angle limit: their reversal/exit
-transition needs a model of the cutter's required lift. Use exterior air
-entry or a permitted helix. Adaptive clearing, contour tabs/ramped contour
-entries and other generators that have not been adapted explicitly refuse
-these tools.
+within `max_ramp_angle_deg` are admitted with an enforced reversal/exit
+transition derived conservatively from the declared mounted cutting profile's
+noncutting center diameter $d_{\text{center}} = 2 r_{\text{center}}$ at the
+tip: after a descending linear cut of slope $s = \Delta z / L_{xy}$, the
+cutter must either continue collinearly, sweep the uncut central ridge away by
+advancing level to straight-line chord distance $\ge d_{\text{center}}$ from
+where the ramp ended (collinearly or along a smooth tangent level arc of radius
+$\ge r_{\text{center}}$ and sweep $\le \pi$, measured by chord rather than arc
+length), or lift to $Z \ge Z_{\text{end}} + d_{\text{center}} \cdot s$ before
+reversing or changing direction (following Sandvik Coromant's ramping guide).
+The pending exit state is preserved across saved stream checkpoints so a
+restored run enforces the same transition. Body clearance remains conservative
+against stock before each motion; when a ramp leg descends further than the
+body's recess $c$ above the tip minus the uncut ridge $d_{\text{center}} \cdot
+s$, planners split the leg into collinear sub-motions, and a tool whose recess
+satisfies $c \le d_{\text{center}} \cdot s$ is refused explicitly. `Pocket`
+linear ramps include a level collinear run-out across $d_{\text{center}}$
+before every reversal; `Contour` linear ramps descend on straight segments and
+keep corner arcs level (reserving a level run-out wherever a corner is not a
+clearing tangent arc). Unlifted or uncleared reversals/turns, zero
+`max_ramp_angle_deg`, adaptive clearing, contour tabs and other generators
+that have not been adapted explicitly refuse these tools.
 
 Clearance proofs may use an enclosing cylinder to prove separation. They do
 not use that cylinder to erase stock. Body admission is conservative against

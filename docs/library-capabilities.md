@@ -79,9 +79,12 @@ instead of refusing the part.
 
 [Indexable mills](indexable-geometry.md) use mounted annular cutting profiles,
 separate noncutting bodies and declared depth/entry limits. They support Facing,
-Pocket, raster/offset Roughing, exterior-entry Contour without tabs and supplied
-paths. Their actual shoulder and curved-floor residual reaches the stock and
-material checks. Adaptive clearing and linear cutting ramps refuse these tools.
+Pocket (exterior, helical, or verified linear `RampEntry`), raster/offset
+Roughing, Contour without tabs (exterior air entry or verified linear
+`RampEntry`) and supplied paths (including linear cutting ramps with verified
+reversal/exit clearance). Their actual shoulder and curved-floor residual
+reaches the stock and material checks. Adaptive clearing and contour tabs
+refuse these tools.
 
 A machine may have up to two rotary joints, in the table, the head or one in
 each ([how to write such jobs](multi-axis-guide.md)). What that does not
