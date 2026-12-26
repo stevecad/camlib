@@ -1613,9 +1613,8 @@ fn receivers_checkpoint_tracks_steep_then_shallow_runout_and_air_descents() {
             )
             .unwrap();
 
-        // 3. Descending cutting line with no stock changes (in air): receiver
-        // conservatively keeps a pending exit at checkpoint, yet still accepts
-        // a valid in-air reversal emitted by the producer without breaking.
+        // 3. Descending cutting line in air: the receiver sees on its own stock
+        // that nothing was met, so a run resumed there goes on as the producer.
         let mut prod_air = StreamProducer::new(manifest.clone()).unwrap();
         let mut recv_air = StreamReceiver::new(manifest.clone()).unwrap();
         let air_ramp = step(1, MoveKind::Cut, [-10., 0., 12.], [6., 0., 11.6]);
@@ -1628,15 +1627,76 @@ fn receivers_checkpoint_tracks_steep_then_shallow_runout_and_air_descents() {
         let mut restored_air =
             StreamProducer::from_checkpoint(manifest.clone(), &air_cp, DEFAULT_FRAME_LIMIT)
                 .unwrap();
-        assert!(
-            restored_air
-                .push_motion(air_rev.clone(), DEFAULT_FRAME_LIMIT, &NEVER)
-                .is_err(),
-            "conservative receiver checkpoint should refuse immediate reversal dexel={use_dexel}"
-        );
+        restored_air
+            .push_motion(air_rev.clone(), DEFAULT_FRAME_LIMIT, &NEVER)
+            .unwrap();
         let f2 = prod_air
             .push_motion(air_rev, DEFAULT_FRAME_LIMIT, &NEVER)
             .unwrap();
         recv_air.accept(&f2, DEFAULT_FRAME_LIMIT).unwrap();
     }
+}
+
+/// Random runs, in the stock and off its edge: a run restored from a receiver that only followed the frames answers the
+/// next move as one restored from the producer does. It neither forgets a pending ramp nor holds one made in air.
+#[test]
+fn a_receiver_answers_a_ramps_next_move_as_the_producer_does() {
+    use camlib::stream::{DEFAULT_FRAME_LIMIT, RunStockSpec, StreamProducer, StreamReceiver};
+    let mut state = 0x9e3779b97f4a7c15u64;
+    let mut rnd = move || { state ^= state << 13; state ^= state >> 7; state ^= state << 17; (state >> 11) as f64 / (1u64 << 53) as f64 };
+    let height_spec = StockSpec { version: 1, units: "mm".into(), min_mm: [-25., -20., 0.], max_mm: [25., 20., 6.], cell_size_mm: 1., max_cells: 100_000 };
+    let base: StreamManifest = serde_json::from_str(include_str!("../fixtures/operations/facing.json")).unwrap();
+    let (mut asked, mut both, mut stricter, mut taken, mut pending) = (0, 0, 0, 0, 0);
+    let mut lost = vec![];
+    let runs = std::env::var("PROBE_N").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+    for run in 0..runs {
+        let use_dexel = run % 4 == 3;
+        let mut m = base.clone();
+        m.stock = if use_dexel { RunStockSpec::Dexel(dexel_spec(height_spec.min_mm, height_spec.max_mm, 1.)) } else { RunStockSpec::Height(height_spec.clone()) };
+        m.initial_stock = None; m.tools = vec![tool(false)]; m.operations = vec![];
+        let th = rnd() * std::f64::consts::TAU;
+        let near_edge = run % 2 == 0;
+        let start = if near_edge { [12. * th.cos(), 12. * th.sin()] } else { [-6. * th.cos(), -6. * th.sin()] };
+        m.initial_position_mm = [start[0], start[1], 12.];
+        m.tool_change = None; m.end_position = None; m.sweep = SweepOptions::default(); m.verification = None; m.indexed = None;
+        let step = |id: u64, kind: MoveKind, start: Vec3, end: Vec3| Motion { id, operation: "ramp".into(), tool: "mill".into(), kind, curve: Curve::Line { start, end }, feed_mm_min: Some(100.), axis: Default::default() };
+        let mut p = StreamProducer::new(m.clone()).unwrap();
+        let mut r = StreamReceiver::new(m.clone()).unwrap();
+        let mut at = [start[0], start[1], 12.];
+        let mut id = 1;
+        let mut go = |p: &mut StreamProducer, r: &mut StreamReceiver, at: &mut Vec3, kind, to: Vec3| -> Result<(), String> {
+            let frame = p.push_motion(step(id, kind, *at, to), DEFAULT_FRAME_LIMIT, &NEVER)?;
+            r.accept(&frame, DEFAULT_FRAME_LIMIT).expect("the receiver takes what the producer made");
+            id += 1; *at = to; Ok(())
+        };
+        go(&mut p, &mut r, &mut at, MoveKind::Plunge, [start[0], start[1], 6.02]).unwrap();
+        for _ in 0..6 {
+            // Mostly on in the same direction, a little to either side, down, level or up; sometimes anything.
+            let turn = if rnd() < 0.8 { (rnd() - 0.5) * 0.085 } else { rnd() * 6.28 };
+            let len = [0.3, 1., 3., 12., 30.][(rnd() * 5.) as usize];
+            let dz = match (rnd() * 4.) as usize { 0 | 1 => -len * 0.05 * rnd(), 2 => 0., _ => 0.3 * rnd() };
+            let to = [at[0] + len * (th + turn).cos(), at[1] + len * (th + turn).sin(), (at[2] + dz).max(0.5)];
+            if to[0].abs() > 200. || to[1].abs() > 200. || go(&mut p, &mut r, &mut at, MoveKind::Cut, to).is_err() { continue; }
+            taken += 1;
+            let own = p.checkpoint(DEFAULT_FRAME_LIMIT).unwrap();
+            let got = r.checkpoint(DEFAULT_FRAME_LIMIT).unwrap();
+            for k in 0..6 {
+                let a = th + k as f64 * std::f64::consts::PI / 3. + 0.02;
+                let next = step(900 + k, MoveKind::Cut, at, [at[0] + 2. * a.cos(), at[1] + 2. * a.sin(), at[2]]);
+                let mut one = StreamProducer::from_checkpoint(m.clone(), &own, DEFAULT_FRAME_LIMIT).unwrap();
+                let mut two = StreamProducer::from_checkpoint(m.clone(), &got, DEFAULT_FRAME_LIMIT).unwrap();
+                let (x, y) = (one.push_motion(next.clone(), DEFAULT_FRAME_LIMIT, &NEVER), two.push_motion(next, DEFAULT_FRAME_LIMIT, &NEVER));
+                asked += 1;
+                match (x, y) {
+                    (Err(e), Ok(_)) if e.contains("exit/reversal") => lost.push(format!("run {run} dexel={use_dexel} at {at:?} k={k}: {}", &e[..90])),
+                    (Err(e), Err(_)) if e.contains("exit/reversal") => { both += 1; pending += 1 }
+                    (Ok(_), Err(e)) => { stricter += 1; lost.push(format!("run {run} dexel={use_dexel} at {at:?} k={k}, only the receiver refuses: {}", &e[..90.min(e.len())])) }
+                    _ => {}
+                }
+            }
+        }
+    }
+    println!("PROBE3 moves {taken}, asked {asked}, refused by both {both} (pending {pending}), only the restored receiver refuses {stricter}, forgotten {}", lost.len());
+    for l in lost.iter().take(6) { println!("PROBE3 FORGOT {l}"); }
+    assert!(both > 0 && lost.is_empty(), "{:?}", lost.first());
 }

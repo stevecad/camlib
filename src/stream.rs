@@ -1300,11 +1300,22 @@ fn prepare_indexable_tools(
     Ok(std::sync::Arc::new(tools))
 }
 
-/// Advance or derive a receiver's pending indexable linear-ramp exit state from
-/// a received motion frame. Because wire frames do not report stock contact
-/// when no stored cell/ray bound changes, any descending cutting line of an
-/// indexable tool is conservatively treated as a ramp; after a checkpoint
-/// restore this can only refuse more, never less.
+/// Whether a received move can start or change a pending ramp exit: one is
+/// pending, or an indexable tool cuts down along a line. Only then is the move
+/// swept again on the receiver's stock.
+fn may_ramp(pending: bool, tool: Option<&PreparedAssembly>, motion: &Motion) -> bool {
+    tool.is_some()
+        && (pending
+            || motion.kind.cuts()
+                && matches!(motion.curve, crate::motion::Curve::Line { start, end } if end[2] < start[2]))
+}
+
+/// A receiver's pending ramp exit after a move its own sweep of the stock could
+/// not admit, so that whether the move met stock is not known. Any descending
+/// cutting line of an indexable tool is then taken as a ramp; after a
+/// checkpoint restore that refuses more. The usual case is the producer's own
+/// answer: the same sweep of the same stock (`commit_chunk`,
+/// `commit_dexel_chunk`).
 fn advance_received_indexable_ramp(
     prev: Option<&crate::tool::rotational::IndexableRampExit>,
     tool: Option<&PreparedAssembly>,
@@ -2791,8 +2802,25 @@ impl StreamReceiver {
             let stock = self.stock.dexel()?;
             let prev = stock.pending_indexable_ramp();
             let tool = self.indexable_tools.get(&chunk.motion.tool);
-            if prev.is_none() && tool.is_none() {
+            // A move is in its setup's own coordinates, with the tool along Z
+            // unless its axis is given or turns.
+            let tilted =
+                tool.is_some() && chunk.motion.kind.cuts() && !chunk.motion.axis.is_fixed();
+            if !may_ramp(prev.is_some(), tool, &chunk.motion) && !tilted {
                 None
+            } else if let Some(Ok(own)) = tool.map(|t| {
+                let (setup, options) = (self.manifest.indexed.as_ref(), self.manifest.sweep);
+                crate::indexed::sweep(
+                    setup,
+                    stock,
+                    t,
+                    &chunk.motion,
+                    1.,
+                    options,
+                    &crate::stock::NEVER,
+                )
+            }) {
+                own.pending_indexable_ramp().cloned()
             } else {
                 self.manifest
                     .tools
@@ -3035,8 +3063,13 @@ impl StreamReceiver {
             } else {
                 let prev = stock.indexable_ramp();
                 let tool = self.indexable_tools.get(&chunk.motion.tool);
-                if prev.is_none() && tool.is_none() {
+                if !may_ramp(prev.is_some(), tool, &chunk.motion) {
                     None
+                } else if let Some(Ok(own)) = tool.map(|t| {
+                    let options = self.manifest.sweep;
+                    stock.preview_sweep(t, &chunk.motion, 1., options, &crate::stock::NEVER)
+                }) {
+                    own.indexable_ramp
                 } else {
                     let spec = stock.spec();
                     advance_received_indexable_ramp(
