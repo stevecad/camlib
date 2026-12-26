@@ -48,6 +48,14 @@ def _nurbs_filleted_box():
     return spline_solids.nurbs(box)
 
 
+def _nurbs_filleted_turn():
+    """A full turn with its top edge filleted: the fillet closes on itself without being periodic, so its seam has two
+    trims a whole turn apart in UV, and the kernel's mesh gives each the other's nodes."""
+    profile = cq.Workplane("XZ").lineTo(8, 0).spline([(10, 5), (7, 10), (6, 15)], includeCurrent=True).lineTo(0, 15)
+    turned = profile.close().revolve(360, (0, 0, 0), (0, 1, 0))
+    return spline_solids.nurbs(turned.faces(">Z").edges().fillet(0.4).val())
+
+
 # name: (solid, requested error, exact volume where one is known: the
 # kernel's own integral of a rational spline solid is off by up to a percent).
 SHAPES = {
@@ -57,6 +65,7 @@ SHAPES = {
     "nurbs sphere": (lambda: spline_solids.nurbs(cq.Solid.makeSphere(4)), 0.01, 2 / 3 * math.pi * 4**3),
     "nurbs torus": (lambda: spline_solids.nurbs(cq.Solid.makeTorus(5, 1)), 0.01, 2 * math.pi**2 * 5),
     "nurbs filleted box": (_nurbs_filleted_box, 0.005, None),
+    "nurbs filleted turn": (_nurbs_filleted_turn, 0.02, None),
     "saddle block": (spline_solids.saddle_block, 0.01, 20 * 16 * 9),
     "bored saddle": (spline_solids.bored_saddle, 0.005, None),
     "ruled loft": (spline_solids.ruled_loft, 0.01, None),
@@ -378,7 +387,8 @@ class SplineSolidMeshTest(unittest.TestCase):
                         + source["cad_topology_error_mm"]
                         + source["numerical_guard_mm"]
                     )
-                    self.assertLessEqual(bound, declared)
+                    # The same terms added in another order: they agree but for the sum's rounding.
+                    self.assertLessEqual(bound, declared + 4 * math.ulp(declared))
                 self.assertEqual(sum(f["facets"] for f in source["face_bounds"]), len(surface.triangles))
 
     def test_the_proven_mesh_costs_no_more_than_three_times_the_kernels_unproven_one(self):

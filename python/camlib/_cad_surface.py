@@ -888,6 +888,30 @@ def _is_point(ids):
     return all(i == ids[0] for i in ids)
 
 
+def _trim_polygon(face, edge, curve, mesh, location, uv):
+    """The mesh's node chain of one trim (`BRep_Tool.PolygonOnTriangulation`).
+
+    A seam has two trims in its face and two chains. On a surface that closes
+    without being periodic (the fillet of a full turn, as a B-spline), the
+    kernel can give each trim the chain of the other, the whole surface away
+    in UV: the chain whose ends lie at this trim's is the one."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopoDS import TopoDS
+
+    chain = BRep_Tool.PolygonOnTriangulation_s(edge, mesh, location)
+    if chain is None or not BRep_Tool.IsClosed_s(edge, face.wrapped):
+        return chain
+    other = BRep_Tool.PolygonOnTriangulation_s(TopoDS.Edge(edge.Reversed()), mesh, location)
+    if other is None:
+        return chain
+    ends = [tuple(curve.Value(t).Coord()) for t in (curve.FirstParameter(), curve.LastParameter())]
+
+    def apart(polygon):
+        return sum(math.dist(uv[polygon.Node(i)], end) for i, end in zip((1, polygon.NbNodes()), ends))
+
+    return other if apart(other) < apart(chain) else chain
+
+
 def _face_data(face, cancel, spline=None):
     """Check UV mesh orientation/incidence and every trim's parameter chain."""
     from OCP.BRep import BRep_Tool
@@ -989,7 +1013,7 @@ def _face_data(face, cancel, spline=None):
             _check_cancel(cancel)
             edge = explorer.Current()
             curve = BRepAdaptor_Curve2d(edge, face.wrapped)
-            polygon = BRep_Tool.PolygonOnTriangulation_s(edge, mesh, location)
+            polygon = _trim_polygon(face, edge, curve, mesh, location, uv)
             if polygon is None or not polygon.HasParameters():
                 raise _MesherMismatch('CAD trim has no mesh parameter correspondence')
             count = polygon.NbNodes()
