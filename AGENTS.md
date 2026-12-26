@@ -143,6 +143,8 @@ cargo fmt --check
 
 # Python tests (need CadQuery/OCP for the CAD-adapter tests).
 PYTHONPATH=python python -m unittest discover -s python/tests
+# The same tests, one file on each core (as CI runs them).
+PYTHONPATH=python python python/tests/run_all.py
 
 # Python lint and formatting.
 ruff check python examples bench
