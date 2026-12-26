@@ -1209,7 +1209,11 @@ impl Tri {
             .fold(f64::NEG_INFINITY, f64::max)
     }
     fn distance_xy(&self, x: [f64; 2]) -> f64 {
-        if let Some(w) = self.bary(x)
+        // An upright facet turned about Z is upright only to rounding: along
+        // its line the weights are rounding noise over rounding noise. So a
+        // point is inside only within the facet's own box as well (#778).
+        if (0..2).all(|k| self.min[k] <= x[k] && x[k] <= self.max[k])
+            && let Some(w) = self.bary(x)
             && w.iter().all(|w| *w >= 0.)
         {
             return 0.;
@@ -8733,5 +8737,61 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("cancelled"));
         assert_eq!(polls.get(), 300);
+    }
+
+    /// An upright facet turned about Z has an XY area of rounding noise, and a
+    /// point on its line can then have weights of 0 to 1 many millimetres
+    /// away (#778). It is not inside, and a chord along that line which cuts
+    /// into the facet is a contact.
+    #[test]
+    fn a_point_far_along_an_upright_facets_line_is_not_inside_it() {
+        let corners = [
+            [-10.526728053891787, 43.490357738739434, 1.6661215528297333],
+            [-11.200001633319937, 44.19570687778066, 1.2402386653193955],
+            [-10.901051655616978, 43.88251456512779, 2.9632627459423047],
+        ];
+        let p = [-10.13438360758947, 43.079321533157156];
+        let q = [-30.84842684744475, 64.78020659937982];
+        let t = tri(corners);
+        for i in 0..=2000 {
+            let u = i as f64 / 2000.;
+            let x = [p[0] + u * (q[0] - p[0]), p[1] + u * (q[1] - p[1])];
+            // The first two corners are the facet's ends along its line.
+            let apart = dist2_to_segment(
+                x,
+                [corners[0][0], corners[0][1]],
+                [corners[1][0], corners[1][1]],
+            )
+            .sqrt();
+            let d = t.distance_xy(x);
+            assert!((d - apart).abs() < 1e-9, "at {u}: {d}, not {apart}");
+        }
+        let mesh = SurfaceMesh {
+            version: 1,
+            units: "mm".into(),
+            triangles: std::sync::Arc::new(vec![corners]),
+            surface_error_mm: 0.,
+            source: serde_json::json!({}),
+        };
+        let index = Index::new(&mesh, -10., 1., &crate::stock::NEVER).unwrap();
+        let mut seen = vec![0; index.len()];
+        let mut stamp = 0;
+        for (z, expected) in [(2.9, false), (3., true)] {
+            let mut budget = index.proof_budget(0, true);
+            let clear = index
+                .bull_chord_bound_clear_budget(
+                    [p[0], p[1], z],
+                    [q[0], q[1], z],
+                    0.5,
+                    0.125,
+                    0.,
+                    &mut budget,
+                    &mut seen,
+                    &mut stamp,
+                    &crate::stock::NEVER,
+                )
+                .unwrap();
+            assert_eq!(clear, expected, "tip at Z{z}, facet top at Z2.963");
+        }
     }
 }
