@@ -156,7 +156,7 @@ jobs:
           PYO3_PYTHON: python
       - name: Tests
         if: needs.changes.outputs.code == 'true'
-        run: python -m unittest discover -s python/tests
+        run: python python/tests/run_all.py
         env:
           PYTHONPATH: python
       - name: Benchmark platform tests
@@ -191,7 +191,7 @@ jobs:
         env:
           PYO3_PYTHON: python
       - name: Tests
-        run: python -m unittest discover -s python/tests
+        run: python python/tests/run_all.py
         env:
           PYTHONPATH: python
 
@@ -300,7 +300,7 @@ jobs:
         shell: pwsh
         run: |
           Rename-Item target target-hidden
-          & '.\wheel environment\Scripts\python.exe' -m unittest discover -s python/tests
+          & '.\wheel environment\Scripts\python.exe' python/tests/run_all.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
