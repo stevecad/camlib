@@ -755,6 +755,7 @@ fn golden_max_bound(f: impl FnMut(f64) -> f64, lo: f64, hi: f64, lipschitz: f64)
 
 /// Where along a chord of XY length `length` the convex distance `dist` is
 /// least, and that distance. An end inside the triangle needs no search.
+#[cfg(test)]
 fn closest_approach(dist: impl Fn(f64) -> f64, length: f64) -> (f64, f64) {
     let start = dist(0.);
     if start == 0. || length == 0. {
@@ -856,7 +857,7 @@ fn concave_max_upper_above(mut f: impl FnMut(f64) -> f64, lo: f64, hi: f64, floo
         {
             return upper;
         }
-        if f1 < f2 {
+        if f1 < f2 || (f1 == f64::NEG_INFINITY && f2 == f64::NEG_INFINITY && fb > fa) {
             (a, fa) = (x1, f1);
             (x1, f1) = (x2, f2);
             x2 = a + phi * (b - a);
@@ -917,7 +918,7 @@ fn concave_max_below(mut f: impl FnMut(f64) -> f64, lo: f64, hi: f64, limit: f64
         if upper > f64::NEG_INFINITY && below(upper) {
             return true;
         }
-        let new = if f1 < f2 {
+        let new = if f1 < f2 || (f1 == f64::NEG_INFINITY && f2 == f64::NEG_INFINITY && fb > fa) {
             (a, fa) = (x1, f1);
             (x1, f1) = (x2, f2);
             x2 = a + phi * (b - a);
@@ -1138,6 +1139,111 @@ impl Tri {
             if t0 > t1 {
                 continue;
             }
+            if bound {
+                // Coordinate-scaled outward rounding guard for distances and heights.
+                let xy_scale = 1. + r + w[0].abs() + w[1].abs() + e[0].abs() + e[1].abs();
+                let z_scale = 1. + a[2].abs().max(b[2].abs()) + r;
+                let dist_err = 64. * f64::EPSILON * xy_scale;
+                // Minimum XY distance along the clipped edge [t0, t1]: the profile
+                // does not decrease outward, so an edge whose top minus the
+                // profile at its closest point cannot beat `cutoff` is skipped.
+                let tc = (-qb / (2. * qa)).clamp(t0, t1);
+                let d_min = (w[0] + tc * e[0]).hypot(w[1] + tc * e[1]);
+                let d_min_lo = (d_min - dist_err).max(0.);
+                let vert_upper =
+                    a[2].max(b[2]) - bull_profile(d_min_lo, r, rc) + 16. * f64::EPSILON * z_scale;
+                if vert_upper <= cutoff {
+                    continue;
+                }
+                let dz = b[2] - a[2];
+                if rc == 0. {
+                    // Flat end: bull_profile is 0 everywhere on [t0, t1], so the
+                    // contact height is linear and peaks at t0 or t1.
+                    let z_max = (a[2] + t0 * dz).max(a[2] + t1 * dz);
+                    let guard = 16. * f64::EPSILON * z_scale;
+                    take(&mut best, (z_max + guard).min(vert_upper));
+                    continue;
+                }
+                if rc == r && r > 0. {
+                    // Ball end: f(t) = a_z + t*dz - r + sqrt(r^2 - |w + t*e|^2)
+                    // is concave on [t0, t1]. When E = qa is tiny relative to
+                    // dz, dz^2/E would overflow or cancel catastrophically, so
+                    // bound the edge as vertical at its higher end.
+                    let len_e = qa.sqrt();
+                    if len_e <= 1e-9 * (1. + r + dz.abs()) {
+                        take(&mut best, vert_upper);
+                        continue;
+                    }
+                    // Re-centering at t0 keeps |w0| <= r. By Cauchy-Schwarz,
+                    // on the infinite line
+                    //   f(t) <= z(t_inf) - r + R_perp * sqrt(1 + dz^2 / qa)
+                    // with equality at t* = t_inf + dz * R_perp / (|e| * |b-a|_3d).
+                    let w0 = [w[0] + t0 * e[0], w[1] + t0 * e[1]];
+                    let z0 = a[2] + t0 * dz;
+                    let dt_inf = -(e[0] * w0[0] + e[1] * w0[1]) / qa;
+                    let t_inf = t0 + dt_inf;
+                    let px = w0[0] + dt_inf * e[0];
+                    let py = w0[1] + dt_inf * e[1];
+                    let h_cross = (w0[0] * e[1] - w0[1] * e[0]).abs() / len_e;
+                    let h = px.hypot(py).min(h_cross);
+                    let h_lo = (h - dist_err).max(0.);
+                    let h_hi = (h + dist_err).min(r);
+                    let r_perp_hi = ((r - h_lo).max(0.) * (r + h_lo)).sqrt();
+                    let r_perp_lo = ((r - h_hi).max(0.) * (r + h_hi)).sqrt();
+                    let len3 = len_e.hypot(dz);
+                    let z_inf = z0 + dt_inf * dz;
+                    let line_peak = z_inf - r + r_perp_hi * (len3 / len_e);
+                    let guard = 64. * f64::EPSILON * (z_scale + z_inf.abs());
+                    let line_upper = (line_peak + guard).min(vert_upper);
+                    if !line_upper.is_finite() {
+                        take(&mut best, vert_upper);
+                        continue;
+                    }
+                    if line_upper <= cutoff {
+                        continue;
+                    }
+                    // Only take an endpoint shortcut at an actual triangle vertex
+                    // (t0 == 0 or t1 == 1), bracketing the true critical point
+                    // `t_star_lo <= t* <= t_star_hi` with `r_perp_lo`/`r_perp_hi`
+                    // so outward widening can never falsely trigger a shortcut
+                    // (and rim roots t0 > 0 / t1 < 1 always use `line_upper`).
+                    let t_star_hi = t_inf
+                        + (if dz >= 0. {
+                            dz * r_perp_hi
+                        } else {
+                            dz * r_perp_lo
+                        }) / (len_e * len3);
+                    let t_star_lo = t_inf
+                        + (if dz >= 0. {
+                            dz * r_perp_lo
+                        } else {
+                            dz * r_perp_hi
+                        }) / (len_e * len3);
+                    let t_tol = 1e-9 * (1. + t0.abs() + t1.abs()) + 2. * dist_err / len_e + 1e-12;
+                    let edge_upper = if t0 == 0. && t_star_hi < -t_tol {
+                        let d0_lo = (w[0].hypot(w[1]) - dist_err).clamp(0., r);
+                        (a[2] - bull_profile(d0_lo, r, rc) + guard).min(line_upper)
+                    } else if t1 == 1. && t_star_lo > 1. + t_tol {
+                        let d1_lo = ((w[0] + e[0]).hypot(w[1] + e[1]) - dist_err).clamp(0., r);
+                        (b[2] - bull_profile(d1_lo, r, rc) + guard).min(line_upper)
+                    } else {
+                        line_upper
+                    };
+                    take(&mut best, edge_upper);
+                    continue;
+                } else {
+                    // Bull-nose: if the clipped edge stays strictly inside the
+                    // flat inner disk (d <= r - rc), bull_profile is identically 0.
+                    let d0 = (w[0] + t0 * e[0]).hypot(w[1] + t0 * e[1]);
+                    let d1 = (w[0] + t1 * e[0]).hypot(w[1] + t1 * e[1]);
+                    if d0.max(d1) + dist_err <= r - rc {
+                        let z_max = (a[2] + t0 * dz).max(a[2] + t1 * dz);
+                        let guard = 16. * f64::EPSILON * z_scale;
+                        take(&mut best, (z_max + guard).min(vert_upper));
+                        continue;
+                    }
+                }
+            }
             let at = |t: f64| {
                 let q: Vec3 = std::array::from_fn(|i| a[i] + t * (b[i] - a[i]));
                 let d = (q[0] - p[0]).hypot(q[1] - p[1]).min(r);
@@ -1225,6 +1331,177 @@ impl Tri {
             })
             .fold(f64::INFINITY, f64::min)
             .sqrt()
+    }
+    /// Exact closest approach `(u, dist)` between 2D segment `p + u*(q - p)`
+    /// (`u in [0, 1]`) and this triangle's XY projection (including vertical /
+    /// degenerate triangles). Closed form: endpoints, segment-edge crossings,
+    /// and triangle vertices projected onto the segment.
+    fn segment_closest_xy(&self, p: [f64; 2], q: [f64; 2]) -> (f64, f64) {
+        let d0 = self.distance_xy(p);
+        let d = [q[0] - p[0], q[1] - p[1]];
+        let dd = d[0] * d[0] + d[1] * d[1];
+        if d0 == 0. || dd == 0. {
+            return (0., d0);
+        }
+        let d1 = self.distance_xy(q);
+        if d1 == 0. {
+            return (1., 0.);
+        }
+        let r_err = 128.
+            * f64::EPSILON
+            * [p[0], p[1], q[0], q[1]]
+                .into_iter()
+                .chain(self.p.iter().flat_map(|v| [v[0], v[1]]))
+                .map(f64::abs)
+                .fold(1., f64::max);
+        for k in 0..3 {
+            let a = self.p[k];
+            let b = self.p[(k + 1) % 3];
+            let e = [b[0] - a[0], b[1] - a[1]];
+            let cross = d[0] * e[1] - d[1] * e[0];
+            if cross.abs() > 1e-300 {
+                let r = [a[0] - p[0], a[1] - p[1]];
+                let u = (r[0] * e[1] - r[1] * e[0]) / cross;
+                let v = (r[0] * d[1] - r[1] * d[0]) / cross;
+                // Along the edge's own line both are rounding noise over rounding
+                // noise: the crossing must lie on the edge as well.
+                let x = [p[0] + u * d[0], p[1] + u * d[1]];
+                if (0.0..=1.0).contains(&u)
+                    && (0.0..=1.0).contains(&v)
+                    && dist2_to_segment(x, [a[0], a[1]], [b[0], b[1]]) <= r_err * r_err
+                {
+                    return (u, 0.);
+                }
+            }
+        }
+        let (mut best_u, mut best_d) = if d0 <= d1 { (0., d0) } else { (1., d1) };
+        for v in self.p {
+            let u = (((v[0] - p[0]) * d[0] + (v[1] - p[1]) * d[1]) / dd).clamp(0., 1.);
+            let dist = (p[0] + u * d[0] - v[0]).hypot(p[1] + u * d[1] - v[1]);
+            if dist < best_d {
+                best_d = dist;
+                best_u = u;
+            }
+        }
+        (best_u, best_d)
+    }
+    /// Closed-form parameter interval `[u0, u1] <= [0, 1]` enclosing every
+    /// parameter where 2D segment `p + u*(q - p)` stays within radius `r` of
+    /// this triangle's XY projection (`T ⊕ B_r`: triangle interior, 3 vertex
+    /// disks, 3 edge slabs; works for vertical/degenerate triangles too),
+    /// conservatively widened outward for binary64 rounding. `near` is a known
+    /// point on `[0, 1]` with `distance_xy(at(near)) <= r` (or within guard).
+    fn segment_disk_span_xy(&self, p: [f64; 2], q: [f64; 2], r: f64, near: f64) -> (f64, f64) {
+        let coord_scale = [p[0], p[1], q[0], q[1]]
+            .into_iter()
+            .chain(self.p.iter().flat_map(|v| [v[0], v[1]]))
+            .map(f64::abs)
+            .fold(1.0_f64.max(r), f64::max);
+        let r_err = 128. * f64::EPSILON * coord_scale;
+        let r_hi = r + r_err;
+        let mut lo = if self.distance_xy(p) <= r_hi {
+            0.
+        } else {
+            near
+        };
+        let mut hi = if self.distance_xy(q) <= r_hi {
+            1.
+        } else {
+            near
+        };
+        if lo == 0. && hi == 1. {
+            return (0., 1.);
+        }
+        let d = [q[0] - p[0], q[1] - p[1]];
+        let dd = d[0] * d[0] + d[1] * d[1];
+        if dd == 0. {
+            return (lo, hi);
+        }
+        let len_d = dd.sqrt();
+        // 1. Vertex disks |p + u*d - v| <= r_hi via orthogonal projection
+        //    (avoids b^2 - dd*c catastrophic cancellation on long chords).
+        for v in self.p {
+            let w = [p[0] - v[0], p[1] - v[1]];
+            let u_proj = -(w[0] * d[0] + w[1] * d[1]) / dd;
+            let h = (p[0] + u_proj * d[0] - v[0]).hypot(p[1] + u_proj * d[1] - v[1]);
+            let h_lo = (h - r_err).max(0.);
+            if h_lo <= r_hi {
+                let half = ((r_hi - h_lo) * (r_hi + h_lo)).sqrt() / len_d;
+                let a = (u_proj - half).max(0.);
+                let z = (u_proj + half).min(1.);
+                if a <= z {
+                    lo = lo.min(a);
+                    hi = hi.max(z);
+                }
+            }
+        }
+        let clip = |sl: &mut f64, sh: &mut f64, slope: f64, val0: f64| -> bool {
+            if slope == 0. {
+                return val0 <= 0.;
+            }
+            let root = -val0 / slope;
+            if slope > 0. {
+                *sh = sh.min(root);
+            } else {
+                *sl = sl.max(root);
+            }
+            *sl <= *sh
+        };
+        // 2. Edge rectangular slabs with coordinate-scaled outward widening:
+        //    0 <= (x - a).e <= |e|^2 and |(x - a) x e| <= r_hi * |e|.
+        for k in 0..3 {
+            let a = self.p[k];
+            let b = self.p[(k + 1) % 3];
+            let e = [b[0] - a[0], b[1] - a[1]];
+            let ee = e[0] * e[0] + e[1] * e[1];
+            if ee <= 0. {
+                continue;
+            }
+            let elen = ee.sqrt();
+            let w = [p[0] - a[0], p[1] - a[1]];
+            let w_dot = w[0] * e[0] + w[1] * e[1];
+            let d_dot = d[0] * e[0] + d[1] * e[1];
+            let w_cross = w[0] * e[1] - w[1] * e[0];
+            let d_cross = d[0] * e[1] - d[1] * e[0];
+            let slab_eps = r_err * elen;
+            let band = r_hi * elen + slab_eps;
+            let (mut sl, mut sh) = (0., 1.);
+            if clip(&mut sl, &mut sh, -d_dot, -w_dot - slab_eps)
+                && clip(&mut sl, &mut sh, d_dot, w_dot - ee - slab_eps)
+                && clip(&mut sl, &mut sh, d_cross, w_cross - band)
+                && clip(&mut sl, &mut sh, -d_cross, -w_cross - band)
+            {
+                lo = lo.min(sl);
+                hi = hi.max(sh);
+            }
+        }
+        // 3. Triangle interior (non-degenerate XY projection) with outward guard.
+        let [v0, v1, v2] = self.p;
+        let det = (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v2[0] - v0[0]) * (v1[1] - v0[1]);
+        if det.abs() > 1e-300 {
+            let sign = if det > 0. { 1. } else { -1. };
+            let (mut sl, mut sh) = (0., 1.);
+            let mut ok = true;
+            for k in 0..3 {
+                let a = self.p[k];
+                let b = self.p[(k + 1) % 3];
+                let e = [b[0] - a[0], b[1] - a[1]];
+                let elen = e[0].hypot(e[1]);
+                let w = [p[0] - a[0], p[1] - a[1]];
+                let val0 = sign * (w[0] * e[1] - w[1] * e[0]) - r_err * elen;
+                let slope = sign * (d[0] * e[1] - d[1] * e[0]);
+                if !clip(&mut sl, &mut sh, slope, val0) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                lo = lo.min(sl);
+                hi = hi.max(sh);
+            }
+        }
+        let u_pad = (r_err / len_d).min(1e-9);
+        ((lo - u_pad).max(0.), (hi + u_pad).min(1.))
     }
     /// Barycentric coordinates of an XY point, if the triangle is not vertical.
     fn bary(&self, x: [f64; 2]) -> Option<[f64; 3]> {
@@ -1667,15 +1944,37 @@ impl Index {
         }
         // A section above the whole mesh meets none of it. Left out before
         // the radius is chosen, a holder over the part does not widen the
-        // search to its own reach.
-        let mut active = Vec::with_capacity(sections.len());
+        // search to its own reach. Avoid heap allocation for typical holders.
+        let mut active_stack = [Section {
+            z0: 0.,
+            r0: 0.,
+            r1: 0.,
+            rise: 0.,
+            arc: 0.,
+        }; 32];
+        let mut active_len = 0usize;
+        let mut active_heap = Vec::new();
         for &s in sections {
             budget.charge_visit(cancel)?;
             if self.max_z - s.z0 + lift <= low {
                 continue;
             }
-            active.push(s);
+            if active_heap.is_empty() && active_len < active_stack.len() {
+                active_stack[active_len] = s;
+                active_len += 1;
+            } else {
+                if active_heap.is_empty() {
+                    active_heap.reserve(sections.len());
+                    active_heap.extend_from_slice(&active_stack[..active_len]);
+                }
+                active_heap.push(s);
+            }
         }
+        let active: &[Section] = if active_heap.is_empty() {
+            &active_stack[..active_len]
+        } else {
+            &active_heap
+        };
         if active.is_empty() {
             return Ok(true);
         }
@@ -1695,7 +1994,7 @@ impl Index {
             stamp,
             cancel,
             |t, budget| {
-                for s in &active {
+                for s in active {
                     // Pays for every dismissal before the contact search.
                     budget.charge_visit(cancel)?;
                     // The section's contact height is at most the triangle's
@@ -1729,9 +2028,12 @@ impl Index {
                         }
                     }
                     budget.charge_contact(cancel)?;
-                    let dist = |u: f64| t.distance_xy(at(u));
-                    let (near, closest) = closest_approach(dist, length);
-                    if closest > s.r1 {
+                    let (p, q) = ([a[0], a[1]], [b[0], b[1]]);
+                    let (near, closest) = t.segment_closest_xy(p, q);
+                    let close_eps = 128.
+                        * f64::EPSILON
+                        * (1. + s.r1 + length + a[0].abs() + a[1].abs() + b[0].abs() + b[1].abs());
+                    if closest > s.r1 + close_eps {
                         continue;
                     }
                     if QUICK
@@ -1750,23 +2052,20 @@ impl Index {
                         }
                         continue;
                     }
-                    let edge = |inside: f64, outside: f64| {
-                        if dist(outside) <= s.r1 {
-                            return outside;
-                        }
-                        let (mut i, mut o) = (inside, outside);
-                        for _ in 0..60 {
-                            let m = (i + o) / 2.;
-                            if dist(m) <= s.r1 { i = m } else { o = m }
-                        }
-                        i
-                    };
-                    let (u0, u1) = (edge(near, 0.), edge(near, 1.));
+                    let (u0, u1) = t.segment_disk_span_xy(p, q, s.r1, near);
                     let gap = |u: f64| {
                         t.section_contact(at(u), s)
                             .map_or(f64::NEG_INFINITY, |c| c + lift - tip(u))
                     };
-                    if !concave_max_below(gap, u0, u1, 0.) {
+                    let ok = if t.distance_xy(at(u0)) <= s.r1 && t.distance_xy(at(u1)) <= s.r1 {
+                        concave_max_below(gap, u0, u1, 0.)
+                    } else {
+                        // Outward-widened grazing ends may sit just outside r1:
+                        // anchor at `near` so concave_max_below never sees an
+                        // all-(-inf) bracket over a tiny contact sub-interval.
+                        concave_max_below(gap, u0, near, 0.) && concave_max_below(gap, near, u1, 0.)
+                    };
+                    if !ok {
                         clear = false;
                         return Ok(false);
                     }
@@ -1888,20 +2187,20 @@ impl Index {
                 {
                     return Ok(true);
                 }
-                let dist = |u: f64| t.distance_xy(at(u));
-                let (near, closest) = closest_approach(dist, length);
-                if closest > r {
+                let (p, q) = ([a[0], a[1]], [b[0], b[1]]);
+                let (near, closest) = t.segment_closest_xy(p, q);
+                let close_eps = 128.
+                    * f64::EPSILON
+                    * (1. + r + length + a[0].abs() + a[1].abs() + b[0].abs() + b[1].abs());
+                if closest > r + close_eps {
                     return Ok(true);
                 }
                 // No contact along the chord is higher than the triangle's top
                 // less the profile at the least horizontal distance (the profile
-                // does not decrease outward). The distance is convex along the
-                // chord, so its minimum lies in the final golden bracket around
-                // `near`; the distance is 1-Lipschitz, so it is at least
-                // `closest` less the chord's length times that bracket (bounded
-                // generously here). Most triangles of a fine mesh that a
-                // tangent pass reaches are dismissed by this alone, without the
-                // contact search.
+                // does not decrease outward). Keep a conservative lower-bound
+                // guard for binary64 rounding. Most triangles of a fine mesh
+                // that a tangent pass reaches are dismissed by this alone,
+                // without the contact search.
                 let least = (closest - 1e-9 * (1. + length)).max(0.);
                 if t.max[2] - bull_profile(least, r, rc) + lift <= low {
                     return Ok(true);
@@ -1913,23 +2212,20 @@ impl Index {
                         .is_none_or(|c| c + lift - low <= 0.);
                     return Ok(clear);
                 }
-                let edge = |inside: f64, outside: f64| {
-                    if dist(outside) <= r {
-                        return outside;
-                    }
-                    let (mut i, mut o) = (inside, outside);
-                    for _ in 0..60 {
-                        let m = (i + o) / 2.;
-                        if dist(m) <= r { i = m } else { o = m }
-                    }
-                    i
-                };
-                let (u0, u1) = (edge(near, 0.), edge(near, 1.));
+                let (u0, u1) = t.segment_disk_span_xy(p, q, r, near);
                 let gap = |u: f64| {
                     t.bull_contact_bound(at(u), r, rc)
                         .map_or(f64::NEG_INFINITY, |c| c + lift - tip(u))
                 };
-                if !concave_max_below(gap, u0, u1, 0.) {
+                let ok = if t.distance_xy(at(u0)) <= r && t.distance_xy(at(u1)) <= r {
+                    concave_max_below(gap, u0, u1, 0.)
+                } else {
+                    // Outward-widened grazing ends may sit just outside r:
+                    // anchor at `near` so concave_max_below never sees an
+                    // all-(-inf) bracket over a tiny contact sub-interval.
+                    concave_max_below(gap, u0, near, 0.) && concave_max_below(gap, near, u1, 0.)
+                };
+                if !ok {
                     clear = false;
                     return Ok(false);
                 }
@@ -8793,5 +9089,586 @@ mod tests {
                 .unwrap();
             assert_eq!(clear, expected, "tip at Z{z}, facet top at Z2.963");
         }
+    }
+
+    #[test]
+    fn closed_form_bull_contact_bound_never_underestimates_adversarial_edges() {
+        // Exercise flat (rc == 0), bull-nose (inner flat disk + toroidal corner),
+        // and ball (rc == r: interior peak, endpoint-monotone peak, rim-grazing,
+        // vertical wall, near-vertical edge, and large coordinates).
+        let cases = [
+            // Tilted edge whose unconstrained ball peak lies strictly inside [t0, t1].
+            ([[0., 0., 0.], [4., 0., 3.], [0., 4., 0.]], [2., 0.5]),
+            // Edge where unconstrained peak lies past t1 = 1 (monotone increasing).
+            ([[0., 0., 0.], [1., 0., 12.], [0., 1., 0.]], [0.5, 0.2]),
+            // Edge where unconstrained peak lies before t0 = 0 (monotone decreasing).
+            ([[0., 0., 12.], [1., 0., 0.], [0., 1., 0.]], [0.5, 0.2]),
+            // Rim-grazing edge (perpendicular distance nearly equal to r = 2).
+            ([[0., 1.999, 1.], [4., 1.999, 6.], [2., 3.5, 2.]], [2., 0.]),
+            // Vertical wall (degenerate XY projection).
+            ([[3., 0., 0.], [3., 6., 0.], [3., 3., 9.]], [1.2, 3.]),
+            // Near-vertical steep sliver (tiny XY span, huge dZ).
+            ([[1., 0., 0.], [1. + 1e-6, 0., 8.], [1., 4., 1.]], [1.5, 2.]),
+            // Bull-nose inner flat disk (entire clipped edge inside r - rc).
+            ([[0.2, 0.1, 2.], [0.8, 0.2, 5.], [0.5, 0.7, 3.]], [0.5, 0.3]),
+            // Large work coordinates (cancellation check).
+            (
+                [
+                    [10_000., 20_000., 50.],
+                    [10_004., 20_001., 54.],
+                    [10_001., 20_005., 51.],
+                ],
+                [10_002., 20_002.],
+            ),
+        ];
+        for (corners, p) in cases {
+            let t = tri(corners);
+            for (r, rc) in [(2., 0.), (2., 0.4), (2., 1.0), (2., 1.8), (2., 2.)] {
+                let bound = t.bull_contact_bound(p, r, rc);
+                let mut sampled = f64::NEG_INFINITY;
+                // Sample both the triangle interior and dense points along every edge.
+                let n = 400;
+                for i in 0..=n {
+                    for j in 0..=n - i {
+                        let (u, v) = (i as f64 / n as f64, j as f64 / n as f64);
+                        let w = [1. - u - v, u, v];
+                        let q: Vec3 = std::array::from_fn(|k| {
+                            w[0] * corners[0][k] + w[1] * corners[1][k] + w[2] * corners[2][k]
+                        });
+                        let d = (q[0] - p[0]).hypot(q[1] - p[1]);
+                        if d <= r {
+                            sampled = sampled.max(q[2] - bull_profile(d, r, rc));
+                        }
+                    }
+                }
+                for k in 0..3 {
+                    let (a, b) = (corners[k], corners[(k + 1) % 3]);
+                    for s in 0..=1000 {
+                        let u = s as f64 / 1000.;
+                        let q: Vec3 = std::array::from_fn(|i| a[i] + u * (b[i] - a[i]));
+                        let d = (q[0] - p[0]).hypot(q[1] - p[1]);
+                        if d <= r {
+                            sampled = sampled.max(q[2] - bull_profile(d, r, rc));
+                        }
+                    }
+                }
+                match bound {
+                    None => assert!(sampled == f64::NEG_INFINITY, "{corners:?} {p:?} {r} {rc}"),
+                    Some(z) => assert!(
+                        z >= sampled - 1e-11 && z - sampled < 0.05,
+                        "{corners:?} {p:?} {r} {rc}: bound {z}, sampled {sampled}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn closed_form_segment_closest_and_disk_span_match_iterative_reference() {
+        let tris = [
+            tri([[0., 0., 0.], [4., 0., 1.], [1., 3., 2.]]),
+            // Degenerate / vertical triangle.
+            tri([[2., 0., 0.], [2., 5., 0.], [2., 2.5, 7.]]),
+            // Thin sliver.
+            tri([[0., 0., 0.], [6., 0., 0.], [3., 1e-4, 3.]]),
+        ];
+        let segments: [([f64; 2], [f64; 2]); 8] = [
+            ([-2., -2.], [6., 5.]),     // crosses triangle
+            ([-3., 1.], [-1., 1.]),     // disjoint outside
+            ([0.5, 0.5], [2., 1.]),     // fully inside
+            ([-5., 2.], [10., 2.]),     // passes through and exits both sides
+            ([1., -1.5], [5., -1.5]),   // parallel to bottom edge
+            ([2., 2.], [2., 2.]),       // zero-length plunge
+            ([0., 4.999], [4., 4.999]), // grazing near top vertex
+            ([-4., 3.5], [0., -2.]),    // diagonal near left edge
+        ];
+        for t in &tris {
+            for &(p, q) in &segments {
+                let length = (q[0] - p[0]).hypot(q[1] - p[1]);
+                let at = |u: f64| [p[0] + u * (q[0] - p[0]), p[1] + u * (q[1] - p[1])];
+                let dist = |u: f64| t.distance_xy(at(u));
+                let (ref_near, ref_closest) = closest_approach(dist, length);
+                let (got_near, got_closest) = t.segment_closest_xy(p, q);
+                assert!(
+                    (got_closest - ref_closest).abs() < 1e-9,
+                    "closest mismatch on {p:?}->{q:?}: got {got_closest} vs ref {ref_closest}"
+                );
+                assert!(
+                    (dist(got_near) - got_closest).abs() < 1e-9,
+                    "distance at got_near disagrees on {p:?}->{q:?}"
+                );
+                if length == 0. {
+                    continue;
+                }
+                for r in [0.25, 1.0, 2.5, 5.0] {
+                    if got_closest > r {
+                        assert!(ref_closest > r - 1e-9);
+                        continue;
+                    }
+                    let edge = |inside: f64, outside: f64| {
+                        if dist(outside) <= r {
+                            return outside;
+                        }
+                        let (mut i, mut o) = (inside, outside);
+                        for _ in 0..60 {
+                            let m = (i + o) / 2.;
+                            if dist(m) <= r { i = m } else { o = m }
+                        }
+                        i
+                    };
+                    let (ref_u0, ref_u1) = (edge(ref_near, 0.), edge(ref_near, 1.));
+                    let (got_u0, got_u1) = t.segment_disk_span_xy(p, q, r, got_near);
+                    assert!(
+                        got_u0 <= ref_u0 + 1e-9 && got_u1 >= ref_u1 - 1e-9,
+                        "span [{got_u0}, {got_u1}] missed ref [{ref_u0}, {ref_u1}] on {p:?}->{q:?} r={r}"
+                    );
+                    assert!(
+                        (got_u0 - ref_u0).abs() < 1e-7 && (got_u1 - ref_u1).abs() < 1e-7,
+                        "span [{got_u0}, {got_u1}] drifted from ref [{ref_u0}, {ref_u1}] on {p:?}->{q:?} r={r}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sections_chord_clear_handles_over_32_sections_and_respects_budget_and_cancel() {
+        let mesh = SurfaceMesh {
+            version: 1,
+            units: "mm".into(),
+            triangles: std::sync::Arc::new(vec![
+                [[0., 0., 0.], [10., 0., 0.], [0., 10., 0.]],
+                [[10., 0., 0.], [10., 10., 0.], [0., 10., 0.]],
+            ]),
+            surface_error_mm: 0.,
+            source: serde_json::json!({}),
+        };
+        let index = Index::new(&mesh, -1., 2., &crate::stock::NEVER).unwrap();
+        // 40 sections (> 32 stack fast-path) all below mesh max_z = 0 when tip is at -5
+        // except cleared at tip = 2.
+        let sections: Vec<Section> = (0..40)
+            .map(|i| Section {
+                z0: i as f64 * 0.1,
+                r0: 1. + i as f64 * 0.05,
+                r1: 1.05 + i as f64 * 0.05,
+                rise: 2.,
+                arc: 0.,
+            })
+            .collect();
+        let mut seen = vec![0; index.len()];
+        let mut stamp = 0;
+        let mut budget = index.proof_budget(sections.len(), false);
+        // Clear above the mesh.
+        assert_eq!(
+            index.sections_chord_clear_budget(
+                [2., 2., 1.],
+                [8., 8., 1.],
+                &sections,
+                0.,
+                &mut budget,
+                &mut seen,
+                &mut stamp,
+                &crate::stock::NEVER,
+            ),
+            Ok(true)
+        );
+        // Contact into the mesh.
+        let mut budget = index.proof_budget(sections.len(), false);
+        assert_eq!(
+            index.sections_chord_clear_budget(
+                [2., 2., -0.5],
+                [8., 8., -0.5],
+                &sections,
+                0.,
+                &mut budget,
+                &mut seen,
+                &mut stamp,
+                &crate::stock::NEVER,
+            ),
+            Ok(false)
+        );
+        // WorkLimit when visit budget is exhausted during active-section scan.
+        let mut tiny = ProofBudget::new(10, 100);
+        assert_eq!(
+            index.sections_chord_clear_budget(
+                [2., 2., -0.5],
+                [8., 8., -0.5],
+                &sections,
+                0.,
+                &mut tiny,
+                &mut seen,
+                &mut stamp,
+                &crate::stock::NEVER,
+            ),
+            Err(VisitStop::WorkLimit)
+        );
+        // Cancellation stops with VisitStop::Cancelled.
+        let cancel = || true;
+        let mut budget = index.proof_budget(sections.len(), false);
+        assert_eq!(
+            index.sections_chord_clear_budget(
+                [2., 2., 1.],
+                [8., 8., 1.],
+                &sections,
+                0.,
+                &mut budget,
+                &mut seen,
+                &mut stamp,
+                &cancel,
+            ),
+            Err(VisitStop::Cancelled)
+        );
+    }
+
+    #[test]
+    fn ball_rim_grazing_and_near_vertical_edges_never_underestimate_contact() {
+        // Exact rim-grazing counterexamples where t0 > 0 / t1 < 1 and widening
+        // r_perp must never trigger an endpoint shortcut that underestimates
+        // the interior critical point.
+        let t1 = tri([[-1., 2. - 1e-14, 0.], [1., 2. - 1e-14, 2.], [0., 4., 0.]]);
+        let b1 = t1.bull_contact_bound([0., 0.], 2., 2.).unwrap();
+        assert!(
+            b1 >= -0.999999715872437,
+            "r=2 rim-grazing ball bound {b1} underestimated exact peak -0.999999715872437"
+        );
+        assert!(b1 < -0.999999, "r=2 rim-grazing ball bound {b1} too loose");
+
+        let t2 = tri([
+            [-5., 50. - 1e-12, 0.],
+            [5., 50. - 1e-12, 10.],
+            [0., 60., 0.],
+        ]);
+        let b2 = t2.bull_contact_bound([0., 0.], 50., 50.).unwrap();
+        assert!(
+            b2 >= -44.999985815496125,
+            "r=50 rim-grazing ball bound {b2} underestimated exact peak -44.999985815496125"
+        );
+        assert!(b2 < -44.9999, "r=50 rim-grazing ball bound {b2} too loose");
+
+        // Edge starting past t_inf (t0 == 0, dz > 0, t_star < 0): must take the
+        // tight vertex-a bound rather than the distant unconstrained line peak.
+        let t_out = tri([[1.5, 0., 5.0], [2.5, 0., 5.2], [2.0, 1.5, 4.0]]);
+        let b_out = t_out.bull_contact_bound([0., 0.], 3., 3.).unwrap();
+        let exact_out = t_out.bull_contact([0., 0.], 3., 3.).unwrap();
+        assert!(
+            b_out >= exact_out - 1e-11 && b_out - exact_out < 1e-5,
+            "outward-sloping ball edge bound {b_out} drifted from exact {exact_out}"
+        );
+
+        // Edges with E = qa at or near 0 (0, 1e-310, 1e-24, 1e-12): dz^2/E would
+        // overflow or cancel catastrophically; must stay finite and bound the
+        // vertical higher end tightly.
+        for dx in [0.0_f64, 1e-155, 1e-12, 1e-6] {
+            let t = tri([[1., 0., 0.], [1. + dx, 0., 10.], [1., 3., 0.]]);
+            for (r, rc) in [(2., 0.), (2., 1.), (2., 2.)] {
+                let got = t.bull_contact_bound([0., 0.], r, rc).unwrap();
+                let expected_top = 10. - bull_profile(1. + dx, r, rc);
+                assert!(
+                    got.is_finite(),
+                    "non-finite bound for dx={dx:e}, r={r}, rc={rc}"
+                );
+                assert!(
+                    got >= expected_top - 1e-11 && got <= expected_top + 1e-4,
+                    "dx={dx:e} r={r} rc={rc}: got {got}, expected vertical top ~{expected_top}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn segment_disk_span_encloses_long_chord_vertex_and_rotated_parallel_edge() {
+        // 1. Long chord grazing a vertex (b^2 - dd*c cancels if not projected).
+        let t_vert = tri([[5000., 2. - 1e-10, 0.], [5005., 8., 0.], [4995., 8., 0.]]);
+        let (p1, q1) = ([0., 0.], [10_000., 0.]);
+        let (near1, closest1) = t_vert.segment_closest_xy(p1, q1);
+        assert!(closest1 <= 2.);
+        let (u0, u1) = t_vert.segment_disk_span_xy(p1, q1, 2., near1);
+        let half_exact = (4. * 1e-10 - 1e-20_f64).sqrt() / 10_000.;
+        assert!(
+            u0 <= 0.5 - half_exact && u1 >= 0.5 + half_exact,
+            "long-chord vertex span [{u0}, {u1}] missed exact [{}, {}]",
+            0.5 - half_exact,
+            0.5 + half_exact
+        );
+        assert!(
+            u1 - u0 >= 4e-9,
+            "long-chord vertex span collapsed: {u0}..{u1}"
+        );
+
+        // 2. 30-degree rotated chord running parallel to an edge at r - 1e-14.
+        let angle = std::f64::consts::FRAC_PI_6;
+        let (s, c) = angle.sin_cos();
+        let rot = |x: f64, y: f64| [c * x - s * y, s * x + c * y];
+        let a = rot(1000., 0.);
+        let b = rot(1010., 0.);
+        let c3 = rot(1005., -10.);
+        let t_rot = tri([[a[0], a[1], 0.], [b[0], b[1], 0.], [c3[0], c3[1], 0.]]);
+        let p2 = rot(0., 2. - 1e-14);
+        let q2 = rot(2000., 2. - 1e-14);
+        let (near2, closest2) = t_rot.segment_closest_xy(p2, q2);
+        assert!(closest2 <= 2. + 1e-10);
+        let (ru0, ru1) = t_rot.segment_disk_span_xy(p2, q2, 2., near2);
+        assert!(
+            ru0 <= 0.5 && ru1 >= 0.505,
+            "30-deg rotated parallel edge span [{ru0}, {ru1}] truncated [0.5, 0.505]"
+        );
+    }
+
+    #[test]
+    fn tighter_closed_form_bound_never_turns_dense_contact_into_clear() {
+        // Pin #774 acceptance: whenever dense sampling finds contact along a
+        // chord (including rim-grazing and vertical edges), bull_chord_bound_clear_budget
+        // must never report Clear.
+        let meshes = [
+            // Rim-grazing tilted edge + vertical wall + sloped roof.
+            vec![
+                [[-1., 2. - 1e-12, 0.], [1., 2. - 1e-12, 2.], [0., 4., 0.]],
+                [[3., 0., 0.], [3., 6., 0.], [3. + 1e-12, 3., 5.]],
+                [[0., 0., 1.], [6., 0., 4.], [2., 5., 2.]],
+            ],
+        ];
+        for tris in meshes {
+            let mesh = SurfaceMesh {
+                version: 1,
+                units: "mm".into(),
+                triangles: std::sync::Arc::new(tris.clone()),
+                surface_error_mm: 0.,
+                source: serde_json::json!({}),
+            };
+            let index = Index::new(&mesh, -10., 1., &crate::stock::NEVER).unwrap();
+            let mut seen = vec![0; index.len()];
+            let mut stamp = 0;
+            let chords = [
+                ([-2., 0., 0.], [2., 0., 0.]),
+                ([1.1, 1., 0.], [1.1, 5., 0.]),
+                ([0.5, 0.5, 0.], [5.5, 3.5, 0.]),
+            ];
+            for (r, rc) in [(2., 0.), (2., 0.8), (2., 2.)] {
+                for &(a_xy, b_xy) in &chords {
+                    // Dense sample of true maximum contact height along the chord.
+                    let mut dense_max = f64::NEG_INFINITY;
+                    for i in 0..=400 {
+                        let u = i as f64 / 400.;
+                        let p = [
+                            a_xy[0] + u * (b_xy[0] - a_xy[0]),
+                            a_xy[1] + u * (b_xy[1] - a_xy[1]),
+                        ];
+                        for corners in &tris {
+                            let t = tri(*corners);
+                            if let Some(z) = t.bull_contact(p, r, rc) {
+                                dense_max = dense_max.max(z);
+                            }
+                        }
+                    }
+                    assert!(dense_max.is_finite());
+                    // Slightly below dense_max: definite contact -> MUST NOT be Clear.
+                    let a_hit = [a_xy[0], a_xy[1], dense_max - 1e-4];
+                    let b_hit = [b_xy[0], b_xy[1], dense_max - 1e-4];
+                    let mut budget = index.proof_budget(0, true);
+                    let clear_hit = index
+                        .bull_chord_bound_clear_budget(
+                            a_hit,
+                            b_hit,
+                            r,
+                            rc,
+                            0.,
+                            &mut budget,
+                            &mut seen,
+                            &mut stamp,
+                            &crate::stock::NEVER,
+                        )
+                        .unwrap();
+                    assert!(
+                        !clear_hit,
+                        "chord {a_hit:?}->{b_hit:?} r={r} rc={rc} hit dense_max={dense_max} but proved Clear"
+                    );
+                    // Comfortably above dense_max: MUST prove Clear.
+                    let a_ok = [a_xy[0], a_xy[1], dense_max + 0.05];
+                    let b_ok = [b_xy[0], b_xy[1], dense_max + 0.05];
+                    let mut budget = index.proof_budget(0, true);
+                    let clear_ok = index
+                        .bull_chord_bound_clear_budget(
+                            a_ok,
+                            b_ok,
+                            r,
+                            rc,
+                            0.,
+                            &mut budget,
+                            &mut seen,
+                            &mut stamp,
+                            &crate::stock::NEVER,
+                        )
+                        .unwrap();
+                    assert!(
+                        clear_ok,
+                        "chord {a_ok:?}->{b_ok:?} r={r} rc={rc} above dense_max={dense_max} failed to prove Clear"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn concave_max_below_tracks_finite_endpoint_across_widened_grazing_brackets() {
+        // When a grazing span is widened slightly outside the finite support of
+        // f, both interior golden points (x1, x2) can initially evaluate to
+        // -infinity while the anchored endpoint `near` is finite <= 0 and a
+        // positive gouge sits inside the narrow finite strip.
+        let left_gouge = |u: f64| {
+            if (u - 0.5).abs() <= 1e-11 {
+                0.05 - 2.4e21 * (u - (0.5 - 5e-12)).powi(2)
+            } else {
+                f64::NEG_INFINITY
+            }
+        };
+        assert!(left_gouge(0.5) <= 0.);
+        assert!(left_gouge(0.5 - 5e-12) > 0.);
+        assert!(
+            !concave_max_below(left_gouge, 0.5 - 1e-9, 0.5, 0.),
+            "left-widened grazing bracket falsely reported Clear over a narrow contact gouge"
+        );
+        // Symmetric right-widened bracket [near, u1].
+        let right_gouge = |u: f64| {
+            if (u - 0.5).abs() <= 1e-11 {
+                0.05 - 2.4e21 * (u - (0.5 + 5e-12)).powi(2)
+            } else {
+                f64::NEG_INFINITY
+            }
+        };
+        assert!(right_gouge(0.5) <= 0.);
+        assert!(right_gouge(0.5 + 5e-12) > 0.);
+        assert!(
+            !concave_max_below(right_gouge, 0.5, 0.5 + 1e-9, 0.),
+            "right-widened grazing bracket falsely reported Clear over a narrow contact gouge"
+        );
+        // Verify concave_max_upper_above also tracks the finite endpoint on both sides.
+        assert!(concave_max_upper_above(left_gouge, 0.5 - 1e-9, 0.5, 0.) > 0.);
+        assert!(concave_max_upper_above(right_gouge, 0.5, 0.5 + 1e-9, 0.) > 0.);
+    }
+
+    /// Independent probe: chords along, across and beside a triangle's edges on rotated parts. Whenever a sampled
+    /// position of the chord is in contact by more than `deep`, the chord must not be proven clear.
+    #[test]
+    fn zz_probe_chords_on_rotated_edges() {
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut rnd = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let deep = 1e-3;
+        let mut wrong = std::collections::BTreeMap::<(usize, usize), (usize, String)>::new();
+        let mut contacts = [0usize; 5];
+        let mut refused_clear = [0usize; 5];
+        let n: usize = std::env::var("PROBE_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5_000);
+        for case in 0..n {
+            let kind = case % 5;
+            let th = rnd() * std::f64::consts::TAU;
+            let (c, s) = (th.cos(), th.sin());
+            let off = [rnd() * 200. - 100., rnd() * 200. - 100.];
+            let place =
+                |x: f64, y: f64, z: f64| [off[0] + c * x - s * y, off[1] + s * x + c * y, z];
+            let len = [5., 30., 150.][case / 5 % 3];
+            let r = [0.5, 3., 10.][case / 15 % 3];
+            let rc = [0., 0.25 * r, r][case / 45 % 3];
+            let x0 = rnd() * len;
+            let e = 0.05 + rnd() * 2.;
+            let w = 0.05 + rnd() * 3.;
+            let (z0, z1, z2) = (rnd() * 2., rnd() * 2., rnd() * 2.);
+            // The triangle's edge lies on the chord's line (0), at the tool's rim beside it (1), or anywhere (2);
+            // an upright facet on the line (3) or at the rim (4).
+            let y0 = match kind {
+                0 | 3 => 0.,
+                1 | 4 => r - [0.01, 0.001][case / 135 % 2],
+                _ => rnd() * 1.2 * r,
+            };
+            let t = match kind {
+                3 | 4 => [
+                    place(x0, y0, z0),
+                    place(x0 + e, y0, z1),
+                    place(x0 + e * rnd(), y0, 2. + z2),
+                ],
+                _ => [
+                    place(x0, y0, z0),
+                    place(x0 + e, y0, z1),
+                    place(x0 + e * rnd(), y0 + w, z2),
+                ],
+            };
+            let one = tri(t);
+            let (p, q) = (place(0., 0., 0.), place(len, 0., 0.));
+            let at = |u: f64| [p[0] + u * (q[0] - p[0]), p[1] + u * (q[1] - p[1])];
+            let mut top = f64::NEG_INFINITY;
+            for i in 0..=400 {
+                let u = (x0 - r - 0.1 + (e + 2. * r + 0.2) * i as f64 / 400.) / len;
+                if (0. ..=1.).contains(&u)
+                    && let Some(z) = one.bull_contact(at(u), r, rc)
+                {
+                    top = top.max(z);
+                }
+            }
+            if !top.is_finite() {
+                continue;
+            }
+            contacts[kind] += 1;
+            let mesh = SurfaceMesh {
+                version: 1,
+                units: "mm".into(),
+                triangles: std::sync::Arc::new(vec![t]),
+                surface_error_mm: 0.,
+                source: serde_json::json!({}),
+            };
+            let index = Index::new(&mesh, -50., 1., &crate::stock::NEVER).unwrap();
+            let mut seen = vec![0; index.len()];
+            let mut stamp = 0;
+            for (which, dz) in [(0, -deep), (1, -0.05), (2, 0.05)] {
+                let z = top + dz;
+                let mut budget = index.proof_budget(0, true);
+                let clear = index
+                    .bull_chord_bound_clear_budget(
+                        [p[0], p[1], z],
+                        [q[0], q[1], z],
+                        r,
+                        rc,
+                        0.,
+                        &mut budget,
+                        &mut seen,
+                        &mut stamp,
+                        &crate::stock::NEVER,
+                    )
+                    .unwrap();
+                if which == 2 {
+                    if !clear {
+                        refused_clear[kind] += 1;
+                    }
+                } else if clear {
+                    let entry = wrong.entry((kind, which)).or_insert((0, String::new()));
+                    entry.0 += 1;
+                    if entry.1.is_empty() {
+                        let (near, closest) = one.segment_closest_xy([p[0], p[1]], [q[0], q[1]]);
+                        entry.1 = format!(
+                            "len={len} r={r} rc={rc} x0={x0} e={e} dz={dz} near={near} closest={closest} true distance there={} tri={t:?} p={p:?} q={q:?}",
+                            one.distance_xy(at(near))
+                        );
+                    }
+                }
+            }
+        }
+        println!(
+            "PROBE contacts by kind {contacts:?}; clear by 0.05 yet not proven {refused_clear:?}"
+        );
+        for (k, v) in &wrong {
+            println!(
+                "PROBE FALSE CLEAR kind={} depth={} count={} first: {}",
+                k.0,
+                [deep, 0.05][k.1],
+                v.0,
+                v.1
+            );
+        }
+        assert!(wrong.is_empty());
     }
 }
