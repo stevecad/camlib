@@ -122,6 +122,64 @@ impl Axis {
     }
 }
 
+/// Resolve the local motion and frame in which `DexelStock` checks an indexable
+/// cutter's ramp state (`Stock::indexable_sweep` / `DexelStock::admit_indexable`),
+/// mirroring `indexed::sweep` and `DexelStock::preview_sweep_pose`. Returns
+/// `None` when the tool axis turns during the move.
+pub(super) fn indexable_local_motion(
+    setup: Option<&crate::indexed::IndexedSetup>,
+    tool: &crate::tool::ToolAssembly,
+    motion: &Motion,
+    tolerance_mm: f64,
+) -> Option<(Motion, WorkFrame)> {
+    let plain = WorkFrame::identity();
+    let frame = setup.map_or(&plain, |s| &s.frame);
+    if motion.axis.is_fixed() {
+        if *frame == plain {
+            return Some((motion.clone(), plain));
+        }
+        if let Some((placed, axis)) = crate::indexed::on_stock_axes(motion, frame) {
+            return if axis == Axis::PosZ {
+                Some((placed, plain))
+            } else {
+                axis.setup(&placed).ok()
+            };
+        }
+        if let Some(axis) = Axis::of(frame)
+            && let Some(curve) = placed_curve(&motion.curve, frame)
+        {
+            let placed = Motion {
+                curve,
+                ..motion.clone()
+            };
+            return if axis == Axis::PosZ {
+                Some((placed, plain))
+            } else {
+                axis.setup(&placed).ok()
+            };
+        }
+        return Some((motion.clone(), frame.clone()));
+    }
+    let pose = crate::indexed::stock_pose(setup, tool, motion, tolerance_mm).ok()?;
+    let (curve, upright_frame) = pose.upright()?;
+    let local = Motion {
+        curve: curve.curve().clone(),
+        axis: crate::motion::AxisLaw::Fixed,
+        ..motion.clone()
+    };
+    if let Some(axis) = Axis::of(upright_frame)
+        && let Some(curve) = placed_curve(&local.curve, upright_frame)
+    {
+        let placed = Motion { curve, ..local };
+        return if axis == Axis::PosZ {
+            Some((placed, plain))
+        } else {
+            axis.setup(&placed).ok()
+        };
+    }
+    Some((local, upright_frame.clone()))
+}
+
 /// A curve in the coordinates `frame` places its own in. None: an arc or
 /// helix whose plane is none of the three there.
 pub(super) fn placed_curve(curve: &Curve, frame: &WorkFrame) -> Option<Curve> {
@@ -677,14 +735,17 @@ impl DexelStock {
             .map_or(motion, |(local, _)| local)
             .validate_feed(None)?;
         let mut proven = SetupDelta::default();
+        let mut admitted_ramp = None;
         if tool.cutter().indexable().is_some() {
             // Shared mandatory body, actual-depth and entry admission. The
             // height view encloses the tri-dexel stock; uncertainty refuses.
             if let Some((local, frame)) = &setup {
                 proven = self.admit_indexable(tool, local, frame, fraction, options, cancel)?;
             } else {
-                self.view
-                    .preview_sweep(tool, motion, fraction, options, cancel)?;
+                admitted_ramp = self
+                    .view
+                    .preview_sweep(tool, motion, fraction, options, cancel)?
+                    .indexable_ramp;
             }
         }
         if matches!(tool.cutter().definition().shape, CutterShape::Beam) {
@@ -708,13 +769,8 @@ impl DexelStock {
         }
         let mut profile = Profile::new(tool)?;
         let mut stats = DexelSweepStats::default();
-        let empty = |stats: DexelSweepStats, setup: SetupDelta| DexelDelta {
-            base_generation: self.generation,
-            motion_id: motion.id,
-            operation: motion.operation.clone(),
-            fraction,
-            changes: vec![],
-            view: self.view.derived_delta(
+        let empty = |stats: DexelSweepStats, setup: SetupDelta| {
+            let mut view = self.view.derived_delta(
                 tool,
                 motion,
                 fraction,
@@ -723,9 +779,18 @@ impl DexelStock {
                 false,
                 0,
                 options.tolerance_mm,
-            ),
-            stats,
-            setup,
+            );
+            view.indexable_ramp = admitted_ramp.clone();
+            DexelDelta {
+                base_generation: self.generation,
+                motion_id: motion.id,
+                operation: motion.operation.clone(),
+                fraction,
+                changes: vec![],
+                view,
+                stats,
+                setup,
+            }
         };
         if fraction > 0. && motion.kind == crate::motion::MoveKind::Air {
             if let Some((local, frame)) = &setup {
@@ -919,7 +984,7 @@ impl DexelStock {
         // A cutter that narrows toward the spindle leaves material above its
         // widest section in its footprint: never a height-field move.
         let buried = undercut > 0 || axis != Axis::PosZ || tool.cutter().definition().undercuts();
-        let view = self.view.derived_delta(
+        let mut view = self.view.derived_delta(
             tool,
             motion,
             fraction,
@@ -929,6 +994,7 @@ impl DexelStock {
             u64::from(buried).max(undercut),
             options.tolerance_mm,
         );
+        view.indexable_ramp = admitted_ramp;
         if let Some((local, frame)) = &setup
             && fraction == 1.
             && whole

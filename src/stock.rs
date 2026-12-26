@@ -362,6 +362,9 @@ pub struct StockDelta {
     /// This motion is an oriented-spindle shift (keeps the bore record).
     #[serde(skip)]
     pub(crate) shift: bool,
+    /// Pending indexable linear-ramp exit/reversal clearance state: native authority.
+    #[serde(skip)]
+    pub(crate) indexable_ramp: Option<crate::tool::rotational::IndexableRampExit>,
 }
 impl StockDelta {
     /// This move emptied everything within `radius` of `line`, from
@@ -1027,6 +1030,8 @@ pub struct Stock {
     /// During oriented-spindle shifts: the tool and the bottom pose of the
     /// plunge they started from (the bore axis).
     bore: Option<(String, Vec3)>,
+    /// Pending exit/reversal clearance after an indexable linear cutting ramp.
+    indexable_ramp: Option<crate::tool::rotational::IndexableRampExit>,
 }
 
 impl StockSpec {
@@ -1121,6 +1126,7 @@ impl Stock {
             holds_all: false,
             departure: None,
             bore: None,
+            indexable_ramp: None,
         })
     }
     /// A run's starting stock given cell by cell (a mesh stock converted to
@@ -1473,6 +1479,15 @@ impl Stock {
                 .departure
                 .as_ref()
                 .is_some_and(|(t, p)| t == tool && *p == start)
+    }
+    pub(crate) fn indexable_ramp(&self) -> Option<&crate::tool::rotational::IndexableRampExit> {
+        self.indexable_ramp.as_ref()
+    }
+    pub(crate) fn set_indexable_ramp(
+        &mut self,
+        ramp: Option<crate::tool::rotational::IndexableRampExit>,
+    ) {
+        self.indexable_ramp = ramp;
     }
     /// Whether no whole-cell upper bound stands above the tool posed with
     /// its tip at `tip` (#430). `sections` are the tool's sections as
@@ -1999,6 +2014,7 @@ impl Stock {
             holds_all: false,
             departure: None,
             bore: None,
+            indexable_ramp: None,
         })
     }
     /// The height view of a solid stock (tri-dexel): `cells` whose upper
@@ -2535,6 +2551,7 @@ impl Stock {
             axial_column: None,
             departure: None,
             shift: motion.kind == MoveKind::Shift,
+            indexable_ramp: None,
             receipt: self.receipt_requested.load(Ordering::Relaxed).then(|| {
                 Arc::new(SweepReceipt {
                     base_identity: self.identity,
@@ -3044,6 +3061,7 @@ impl Stock {
             axial_column: None,
             departure: None,
             shift: motion.kind == MoveKind::Shift,
+            indexable_ramp: None,
             receipt: self.receipt_requested.load(Ordering::Relaxed).then(|| {
                 // The dexel kernel swept exactly this motion prefix with this
                 // tool from this view's stock state.
@@ -3103,6 +3121,7 @@ impl Stock {
             axial_column: None,
             departure: None,
             shift: false,
+            indexable_ramp: None,
             receipt: None,
         }
     }
@@ -3182,6 +3201,7 @@ impl Stock {
                 None
             };
             self.departure = delta.departure.clone();
+            self.indexable_ramp = delta.indexable_ramp.clone();
             if let Some(a) = &delta.axial_column
                 && self.axial_columns.len() < MAX_AXIAL_COLUMNS
             {
@@ -3200,6 +3220,7 @@ impl Stock {
             self.axial_columns.clear();
             self.departure = None;
             self.bore = None;
+            self.indexable_ramp = None;
             if !reverse {
                 self.heightfield_unproven = true;
             }

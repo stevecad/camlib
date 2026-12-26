@@ -124,6 +124,13 @@ pub(crate) struct ProfileMotion {
     /// always at the ramp's top, where nothing stands: the way in is cut at no
     /// level, and a plunge there to the one before would be into solid stock.
     pub ramp_by_level: bool,
+    /// Conservative noncutting center radius for indexable linear-ramp loops.
+    pub indexable_center_radius_mm: Option<f64>,
+    /// Lowest noncutting body recess height above tip (`c`) and radial margin.
+    pub indexable_body_recess_mm: Option<f64>,
+    pub indexable_recess_radial_margin_mm: Option<f64>,
+    /// Air clearance added above stock top for indexable ramp approach.
+    pub entry_top_clearance_mm: f64,
     /// Per loop, an XY point the tool plunges at instead of the tangent
     /// lead point (None for a loop: the tangent lead). Set by an operation
     /// that has proven the horizontal lead from it to the loop start clear.
@@ -530,6 +537,126 @@ pub(crate) fn tabbed_loop(
     }
     Ok(moves)
 }
+/// Per-stroke rampable straight length around a closed loop for a
+/// non-center-cutting indexable cutter. Arc strokes stay level (0 rampable
+/// length). A straight stroke followed by a smooth tangent arc with radius
+/// `>= r_center`, `|sweep| <= pi`, and chord `>= d_clear` can ramp over its
+/// full length (the arc sweeps the uncut center ridge away); otherwise `d_clear`
+/// is reserved at the end of the stroke as a level collinear run-out.
+pub(crate) fn indexable_ramp_plan(ring: &[Stroke], r_center: f64, tol: f64) -> Vec<f64> {
+    let d_clear = if r_center > 0. {
+        2. * r_center + crate::entry::skin(tol)
+    } else {
+        0.
+    };
+    let n = ring.len();
+    (0..n)
+        .map(|i| {
+            let s = ring[i];
+            if s.arc.is_some() {
+                return 0.;
+            }
+            let len = stroke_length(&s);
+            if d_clear == 0. {
+                return len;
+            }
+            let next = ring[(i + 1) % n];
+            let t0 = s.tangent(true);
+            let t1 = next.tangent(false);
+            let tangent_ok = t0[0] * t1[0] + t0[1] * t1[1] >= 0.999;
+            if tangent_ok && let Some((center, sweep)) = next.arc {
+                let r = metallic::hypot(next.a[0] - center[0], next.a[1] - center[1]);
+                let chord = metallic::hypot(next.b[0] - next.a[0], next.b[1] - next.a[1]);
+                if r >= r_center + tol && sweep.abs() <= std::f64::consts::PI && chord >= d_clear {
+                    return len;
+                }
+            }
+            let avail = len - d_clear;
+            if avail > 64. * tol { avail } else { 0. }
+        })
+        .collect()
+}
+
+/// One descending lap around `ring` for an indexable cutter, descending linearly
+/// across each stroke's planned rampable portion and running level on arcs and
+/// reserved run-outs. Splits long descending segments into collinear sub-motions
+/// when the segment drop exceeds `recess - d_center * slope`.
+fn indexable_ramped_lap(
+    ring: &[Stroke],
+    z_range: [f64; 2],
+    plan: &[f64],
+    r_center: f64,
+    body_recess_mm: Option<f64>,
+    recess_radial_margin_mm: Option<f64>,
+    tol: f64,
+) -> Vec<CutMove> {
+    use crate::motion::MoveKind;
+    let [from, to] = z_range;
+    let total: f64 = plan.iter().sum();
+    let mut moves = Vec::with_capacity(ring.len() * 2);
+    let mut z_cur = from;
+    let mut done = 0.;
+    let skin = crate::entry::skin(tol);
+    let slope = if total > 0. { (from - to) / total } else { 0. };
+    let ridge = 2. * r_center * slope;
+    for (stroke, &r_len) in ring.iter().zip(plan) {
+        let s_len = stroke_length(stroke);
+        if r_len <= 0. || total <= 0. {
+            moves.push((stroke.curve(z_cur), MoveKind::Plunge));
+            continue;
+        }
+        done += r_len;
+        let z_next = if (total - done).abs() <= 1e-12 {
+            to
+        } else {
+            from - (from - to) * (done / total)
+        };
+        let seg_drop = z_cur - z_next;
+        let pieces = if let Some(recess) = body_recess_mm
+            && seg_drop + ridge + skin >= recess
+            && recess > ridge + 64. * tol
+        {
+            let max_drop = ((recess - ridge) * 0.5).max(64. * tol);
+            let by_drop = (seg_drop / max_drop).ceil() as usize;
+            let by_radial = recess_radial_margin_mm
+                .filter(|&m| m > 64. * tol)
+                .map_or(1, |m| (r_len / (m * 0.5)).ceil() as usize);
+            by_drop.max(by_radial).clamp(2, 1024)
+        } else {
+            1
+        };
+        let t_end = if r_len >= s_len - 1e-12 {
+            1.
+        } else {
+            (r_len / s_len).clamp(0., 1.)
+        };
+        let mut t_p = 0.;
+        let mut z_p = z_cur;
+        for p in 0..pieces {
+            let (t_next, z_p_next) = if p + 1 == pieces {
+                (t_end, z_next)
+            } else {
+                let f1 = (p + 1) as f64 / pieces as f64;
+                (f1 * t_end, z_cur - f1 * seg_drop)
+            };
+            moves.push((
+                sub_curve(stroke, t_p, t_next, z_p, z_p_next),
+                MoveKind::Plunge,
+            ));
+            t_p = t_next;
+            z_p = z_p_next;
+        }
+        if t_end < 1. {
+            moves.push((
+                sub_curve(stroke, t_end, 1., z_next, z_next),
+                MoveKind::Plunge,
+            ));
+        }
+        z_cur = z_next;
+    }
+    moves
+}
+
 pub(crate) fn lead_point(edges: &[Stroke], z: f64, length: f64, end: bool) -> crate::motion::Vec3 {
     let stroke = if end {
         *edges.last().unwrap()
@@ -814,6 +941,10 @@ impl ProfileMotion {
             ramp_feed: 0.,
             ramp_levels: vec![],
             ramp_by_level: false,
+            indexable_center_radius_mm: None,
+            indexable_body_recess_mm: None,
+            indexable_recess_radial_margin_mm: None,
+            entry_top_clearance_mm: 0.,
             entry_points: vec![],
             lift_split: None,
             arc_leads: [None, None],
@@ -1040,10 +1171,10 @@ impl ProfileMotion {
             // to each level.
             let (z, entry_z, ramp_step) = match (&self.entry_ramp, &self.depths) {
                 (Some(_), ProfileDepths::Linear { top, step, .. }) if self.ramp_by_level => {
-                    (z, *top, *step)
+                    (z, *top + self.entry_top_clearance_mm, *step)
                 }
                 (Some(_), ProfileDepths::Linear { top, target, step }) if self.passes == 1 => {
-                    (*target, *top, *step)
+                    (*target, *top + self.entry_top_clearance_mm, *step)
                 }
                 (Some(_), _) => {
                     return Err("a ramp entry needs linear depths, planned as one pass".into());
@@ -1185,7 +1316,13 @@ impl ProfileMotion {
                                 ));
                             }
                             let ring = &self.loops[self.ring];
-                            let length: f64 = ring.iter().map(stroke_length).sum();
+                            let indexable_plan = self
+                                .indexable_center_radius_mm
+                                .map(|r_center| indexable_ramp_plan(ring, r_center, s.tolerance));
+                            let length: f64 = match &indexable_plan {
+                                Some(plan) => plan.iter().sum(),
+                                None => ring.iter().map(stroke_length).sum(),
+                            };
                             let mut moves = vec![];
                             let mut above = entry_z;
                             let levels = if self.ramp_by_level || self.ramp_levels.is_empty() {
@@ -1233,11 +1370,23 @@ impl ProfileMotion {
                                         } else {
                                             above - depth * (lap + 1) as f64 / laps as f64
                                         };
-                                        moves.extend(
-                                            tabbed_loop(ring, to, from, None, &[])?
-                                                .into_iter()
-                                                .map(|(curve, _)| (curve, MoveKind::Plunge)),
-                                        );
+                                        if let Some(plan) = &indexable_plan {
+                                            moves.extend(indexable_ramped_lap(
+                                                ring,
+                                                [from, to],
+                                                plan,
+                                                self.indexable_center_radius_mm.unwrap_or(0.),
+                                                self.indexable_body_recess_mm,
+                                                self.indexable_recess_radial_margin_mm,
+                                                s.tolerance,
+                                            ));
+                                        } else {
+                                            moves.extend(
+                                                tabbed_loop(ring, to, from, None, &[])?
+                                                    .into_iter()
+                                                    .map(|(curve, _)| (curve, MoveKind::Plunge)),
+                                            );
+                                        }
                                     }
                                 }
                                 moves.extend(tabbed_loop(ring, z, z, None, &[])?);

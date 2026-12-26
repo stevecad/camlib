@@ -387,6 +387,10 @@ pub struct DexelStock {
     generation: u64,
     view: Stock,
     setup: Option<setup::Setup>,
+    /// One-shot pending indexable linear-ramp exit restored from a checkpoint
+    /// at the restored generation, consumed by `admit_indexable` for off-+Z /
+    /// 3+2 indexed setups whose `setup.heights` is rebuilt on demand.
+    restored_setup_ramp: Option<(u64, crate::tool::rotational::IndexableRampExit)>,
     /// What earlier setups of a job emptied, each in its frame.
     known: std::sync::Arc<Vec<(crate::motion::WorkFrame, std::sync::Arc<Stock>)>>,
     /// How many columns and passes of each of `known` the view was told.
@@ -447,6 +451,7 @@ impl DexelStock {
             generation: 0,
             view,
             setup: None,
+            restored_setup_ramp: None,
             known: Default::default(),
             view_told: vec![],
             begun: None,
@@ -475,6 +480,53 @@ impl DexelStock {
     }
     pub(crate) fn view_mut(&mut self) -> &mut Stock {
         &mut self.view
+    }
+    /// Pending indexable linear-ramp exit state across both +Z (`view`) and
+    /// off-+Z / 3+2 indexed setups (`setup.heights` or a freshly restored
+    /// checkpoint at this generation).
+    pub(crate) fn pending_indexable_ramp(
+        &self,
+    ) -> Option<&crate::tool::rotational::IndexableRampExit> {
+        self.setup
+            .as_ref()
+            .and_then(|s| s.heights.as_ref())
+            .filter(|(g, _)| *g == self.generation)
+            .and_then(|(_, h)| h.indexable_ramp())
+            .or_else(|| {
+                self.restored_setup_ramp
+                    .as_ref()
+                    .filter(|(g, _)| *g == self.generation)
+                    .map(|(_, r)| r)
+            })
+            .or_else(|| self.view.indexable_ramp())
+    }
+    /// Restore a checkpointed pending indexable linear-ramp exit onto both the
+    /// +Z height view and the one-shot off-+Z setup seed for this generation.
+    pub(crate) fn restore_indexable_ramp(
+        &mut self,
+        ramp: Option<crate::tool::rotational::IndexableRampExit>,
+    ) {
+        self.view.set_indexable_ramp(ramp.clone());
+        self.restored_setup_ramp = ramp.map(|r| (self.generation, r));
+    }
+    /// Resolve the local motion and stock-box bounds in which `DexelStock`
+    /// evaluates an indexable cutter's pending ramp state. Returns `None` when
+    /// the tool axis turns during the move.
+    pub(crate) fn indexable_ramp_motion(
+        &self,
+        setup: Option<&crate::indexed::IndexedSetup>,
+        tool: &crate::tool::ToolAssembly,
+        motion: &Motion,
+        tolerance_mm: f64,
+    ) -> Option<(Motion, Vec3, Vec3)> {
+        let (local, frame) = sweep::indexable_local_motion(setup, tool, motion, tolerance_mm)?;
+        let (min_mm, max_mm) = if frame == crate::motion::WorkFrame::identity() {
+            (self.spec.min_mm, self.spec.max_mm)
+        } else {
+            let spec = self.setup_box(&frame, None);
+            (spec.min_mm, spec.max_mm)
+        };
+        Some((local, min_mm, max_mm))
     }
     /// The centre of a ray's cross-section: its coordinates on the two
     /// cross axes (`DexelGrid::cross`).
@@ -574,6 +626,7 @@ impl DexelStock {
             self.setup = None;
             self.round = None;
         }
+        self.restored_setup_ramp = None;
         Ok(())
     }
     /// Commit received ray changes (a decoded frame): the view follows from
@@ -591,6 +644,7 @@ impl DexelStock {
         let delta = self.view.wire_delta(motion, fraction, view);
         self.view.apply_delta(&delta)?;
         self.setup = None;
+        self.restored_setup_ramp = None;
         self.commit_rays(changes, intervals)
     }
     fn commit_rays(&mut self, changes: &[RayChange], intervals: usize) -> Result<(), String> {
@@ -667,6 +721,7 @@ impl DexelStock {
             generation,
             view,
             setup: None,
+            restored_setup_ramp: None,
             known: Default::default(),
             view_told: vec![],
             begun: None,
