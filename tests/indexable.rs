@@ -1292,3 +1292,351 @@ fn indexed_off_z_dexel_checkpoint_preserves_pending_indexable_ramp_exit() {
         .push_motion(rev_after_lift, DEFAULT_FRAME_LIMIT, &NEVER)
         .unwrap();
 }
+
+/// A checkpoint saved by a receiver that only followed the frames must hold the
+/// pending ramp too: a run continued from it refuses the reversal the producer
+/// itself would refuse.
+#[test]
+fn a_receivers_checkpoint_keeps_the_pending_ramp() {
+    use camlib::stream::{DEFAULT_FRAME_LIMIT, RunStockSpec, StreamProducer, StreamReceiver};
+    let height_spec = StockSpec {
+        version: 1,
+        units: "mm".into(),
+        min_mm: [-25., -20., 0.],
+        max_mm: [25., 20., 6.],
+        cell_size_mm: 0.5,
+        max_cells: 100_000,
+    };
+    let base: StreamManifest =
+        serde_json::from_str(include_str!("../fixtures/operations/facing.json")).unwrap();
+    let mut lost = vec![];
+    for use_dexel in [false, true] {
+        let mut manifest = base.clone();
+        manifest.stock = if use_dexel {
+            RunStockSpec::Dexel(dexel_spec(height_spec.min_mm, height_spec.max_mm, 0.5))
+        } else {
+            RunStockSpec::Height(height_spec.clone())
+        };
+        manifest.initial_stock = None;
+        manifest.tools = vec![tool(false)];
+        manifest.operations = vec![];
+        manifest.initial_position_mm = [-8., 0., 12.];
+        manifest.tool_change = None;
+        manifest.end_position = None;
+        manifest.sweep = SweepOptions::default();
+        manifest.verification = None;
+        manifest.indexed = None;
+        let step = |id: u64, kind: MoveKind, start: Vec3, end: Vec3| Motion {
+            id,
+            operation: "ramp".into(),
+            tool: "mill".into(),
+            kind,
+            curve: Curve::Line { start, end },
+            feed_mm_min: Some(100.),
+            axis: Default::default(),
+        };
+        let mut producer = StreamProducer::new(manifest.clone()).unwrap();
+        let mut receiver = StreamReceiver::new(manifest.clone()).unwrap();
+        for motion in [
+            step(1, MoveKind::Plunge, [-8., 0., 12.], [-8., 0., 6.02]),
+            step(2, MoveKind::Cut, [-8., 0., 6.02], [8., 0., 5.62]),
+        ] {
+            let frame = producer
+                .push_motion(motion, DEFAULT_FRAME_LIMIT, &NEVER)
+                .unwrap();
+            receiver.accept(&frame, DEFAULT_FRAME_LIMIT).unwrap();
+        }
+        let back = step(3, MoveKind::Cut, [8., 0., 5.62], [-8., 0., 5.62]);
+        assert!(
+            producer
+                .push_motion(back.clone(), DEFAULT_FRAME_LIMIT, &NEVER)
+                .is_err()
+        );
+        let saved = receiver.checkpoint(DEFAULT_FRAME_LIMIT).unwrap();
+        let mut restored =
+            StreamProducer::from_checkpoint(manifest, &saved, DEFAULT_FRAME_LIMIT).unwrap();
+        let after = restored.push_motion(back, DEFAULT_FRAME_LIMIT, &NEVER);
+        if after.is_ok() {
+            lost.push(use_dexel);
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "the reversal was admitted after a receiver's checkpoint (dexel: {lost:?})"
+    );
+}
+
+#[test]
+fn receivers_checkpoint_keeps_pending_ramp_on_indexed_off_z_setups() {
+    use camlib::{
+        indexed::IndexedSetup,
+        motion::WorkFrame,
+        stream::{DEFAULT_FRAME_LIMIT, RunStockSpec, StreamProducer, StreamReceiver},
+    };
+    let view_spec = StockSpec {
+        version: 1,
+        units: "mm".into(),
+        min_mm: [-25., -20., -15.],
+        max_mm: [25., 20., 10.],
+        cell_size_mm: 0.5,
+        max_cells: 100_000,
+    };
+    let base: StreamManifest =
+        serde_json::from_str(include_str!("../fixtures/operations/facing.json")).unwrap();
+    // Test both a stock-axis flipped (-Z) setup (routed via Axis::NegZ.setup)
+    // and a tilted (20 deg) setup (routed via preview_sweep_pose / admit_indexable).
+    let tilt = [20f64.to_radians().sin(), 0., 20f64.to_radians().cos()];
+    let setups = [
+        (
+            "neg-z",
+            [-25., -20., 0.],
+            [25., 20., 6.],
+            WorkFrame {
+                origin_mm: [0., 0., 6.],
+                x: [1., 0., 0.],
+                y: [0., -1., 0.],
+                z: [0., 0., -1.],
+            },
+            [-8., 0., 12.],
+            [-8., 0., 6.02],
+            [8., 0., 5.62],
+            [8., 0., 5.75],
+            [-8., 0., 5.75],
+            [-8., 0., 5.62],
+        ),
+        (
+            "tilt-20",
+            [-10., -8., 0.],
+            [10., 8., 6.],
+            WorkFrame {
+                origin_mm: [10., 0., 6.],
+                x: [tilt[2], 0., -tilt[0]],
+                y: [0., 1., 0.],
+                z: tilt,
+            },
+            [-1., -9., 4.],
+            [-1., -9., 0.1],
+            [-1., 0., -0.2],
+            [-1., 0., -0.04],
+            [-1., -9., -0.04],
+            [-1., -9., -0.2],
+        ),
+    ];
+    for (
+        label,
+        box_min,
+        box_max,
+        frame,
+        start,
+        ramp_a,
+        ramp_b,
+        lift_end,
+        rev_after_lift_end,
+        bad_rev_end,
+    ) in setups
+    {
+        let mut manifest = base.clone();
+        manifest.stock = RunStockSpec::Dexel(dexel_spec(box_min, box_max, 0.5));
+        manifest.initial_stock = None;
+        manifest.tools = vec![tool(false)];
+        manifest.operations = vec![];
+        manifest.initial_position_mm = start;
+        manifest.tool_change = None;
+        manifest.end_position = None;
+        manifest.sweep = SweepOptions::default();
+        manifest.verification = None;
+        manifest.indexed = Some(IndexedSetup {
+            frame,
+            view: view_spec.clone(),
+            stock_before: None,
+            machine: None,
+            next: None,
+            start_axis: None,
+            mill_turn: None,
+        });
+        let step = |id: u64, kind: MoveKind, a: Vec3, b: Vec3| Motion {
+            id,
+            operation: "ramp".into(),
+            tool: "mill".into(),
+            kind,
+            curve: Curve::Line { start: a, end: b },
+            feed_mm_min: Some(200.),
+            axis: Default::default(),
+        };
+        let mut producer = StreamProducer::new(manifest.clone()).unwrap();
+        let mut receiver = StreamReceiver::new(manifest.clone()).unwrap();
+        for m in [
+            step(1, MoveKind::Plunge, start, ramp_a),
+            step(2, MoveKind::Cut, ramp_a, ramp_b),
+        ] {
+            let frame = producer
+                .push_motion(m, DEFAULT_FRAME_LIMIT, &NEVER)
+                .unwrap();
+            receiver.accept(&frame, DEFAULT_FRAME_LIMIT).unwrap();
+        }
+        let saved = receiver.checkpoint(DEFAULT_FRAME_LIMIT).unwrap();
+        let bad_rev = step(3, MoveKind::Cut, ramp_b, bad_rev_end);
+
+        let mut restored =
+            StreamProducer::from_checkpoint(manifest.clone(), &saved, DEFAULT_FRAME_LIMIT).unwrap();
+        let err = restored
+            .push_motion(bad_rev.clone(), DEFAULT_FRAME_LIMIT, &NEVER)
+            .unwrap_err();
+        assert!(
+            err.contains("exit/reversal"),
+            "{label} from_checkpoint: {err}"
+        );
+
+        let mut cursor = std::io::Cursor::new(&saved);
+        let mut restored_reader = StreamProducer::from_checkpoint_reader(
+            manifest.clone(),
+            &mut cursor,
+            DEFAULT_FRAME_LIMIT,
+        )
+        .unwrap();
+        let err = restored_reader
+            .push_motion(bad_rev, DEFAULT_FRAME_LIMIT, &NEVER)
+            .unwrap_err();
+        assert!(
+            err.contains("exit/reversal"),
+            "{label} from_checkpoint_reader: {err}"
+        );
+
+        let mut restored_ok =
+            StreamProducer::from_checkpoint(manifest, &saved, DEFAULT_FRAME_LIMIT).unwrap();
+        restored_ok
+            .push_motion(
+                step(3, MoveKind::Retract, ramp_b, lift_end),
+                DEFAULT_FRAME_LIMIT,
+                &NEVER,
+            )
+            .unwrap();
+        restored_ok
+            .push_motion(
+                step(4, MoveKind::Cut, lift_end, rev_after_lift_end),
+                DEFAULT_FRAME_LIMIT,
+                &NEVER,
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn receivers_checkpoint_tracks_steep_then_shallow_runout_and_air_descents() {
+    use camlib::stream::{DEFAULT_FRAME_LIMIT, RunStockSpec, StreamProducer, StreamReceiver};
+    let height_spec = StockSpec {
+        version: 1,
+        units: "mm".into(),
+        min_mm: [-25., -20., 0.],
+        max_mm: [25., 20., 6.],
+        cell_size_mm: 0.5,
+        max_cells: 100_000,
+    };
+    let base: StreamManifest =
+        serde_json::from_str(include_str!("../fixtures/operations/facing.json")).unwrap();
+    let step = |id: u64, kind: MoveKind, start: Vec3, end: Vec3| Motion {
+        id,
+        operation: "ramp".into(),
+        tool: "mill".into(),
+        kind,
+        curve: Curve::Line { start, end },
+        feed_mm_min: Some(300.),
+        axis: Default::default(),
+    };
+    for use_dexel in [false, true] {
+        let mut manifest = base.clone();
+        manifest.stock = if use_dexel {
+            RunStockSpec::Dexel(dexel_spec(height_spec.min_mm, height_spec.max_mm, 0.5))
+        } else {
+            RunStockSpec::Height(height_spec.clone())
+        };
+        manifest.initial_stock = None;
+        manifest.tools = vec![tool(false)];
+        manifest.operations = vec![];
+        manifest.initial_position_mm = [-10., 0., 12.];
+        manifest.tool_change = None;
+        manifest.end_position = None;
+        manifest.sweep = SweepOptions::default();
+        manifest.verification = None;
+        manifest.indexed = None;
+
+        // 1. Steep ramp followed by short collinear shallow ramp: receiver must
+        // preserve the steeper ramp's higher clear_z_mm across checkpoint.
+        let mut prod = StreamProducer::new(manifest.clone()).unwrap();
+        let mut recv = StreamReceiver::new(manifest.clone()).unwrap();
+        for m in [
+            step(1, MoveKind::Plunge, [-10., 0., 12.], [-10., 0., 6.02]),
+            step(2, MoveKind::Cut, [-10., 0., 6.02], [0., 0., 5.60]),
+            step(3, MoveKind::Cut, [0., 0., 5.60], [0.5, 0., 5.598]),
+        ] {
+            let f = prod.push_motion(m, DEFAULT_FRAME_LIMIT, &NEVER).unwrap();
+            recv.accept(&f, DEFAULT_FRAME_LIMIT).unwrap();
+        }
+        let saved = recv.checkpoint(DEFAULT_FRAME_LIMIT).unwrap();
+        let mut restored =
+            StreamProducer::from_checkpoint(manifest.clone(), &saved, DEFAULT_FRAME_LIMIT).unwrap();
+        restored
+            .push_motion(
+                step(4, MoveKind::Retract, [0.5, 0., 5.598], [0.5, 0., 5.65]),
+                DEFAULT_FRAME_LIMIT,
+                &NEVER,
+            )
+            .unwrap();
+        let err = restored
+            .push_motion(
+                step(5, MoveKind::Cut, [0.5, 0., 5.65], [-8., 0., 5.65]),
+                DEFAULT_FRAME_LIMIT,
+                &NEVER,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("exit/reversal"),
+            "steep+shallow receiver checkpoint dexel={use_dexel}: {err}"
+        );
+
+        // 2. Level forward run-out reaching d_center clears the receiver's
+        // pending exit so a checkpoint after run-out admits immediate reversal.
+        let runout = step(4, MoveKind::Cut, [0.5, 0., 5.598], [5.0, 0., 5.598]);
+        let f = prod
+            .push_motion(runout, DEFAULT_FRAME_LIMIT, &NEVER)
+            .unwrap();
+        recv.accept(&f, DEFAULT_FRAME_LIMIT).unwrap();
+        let cleared = recv.checkpoint(DEFAULT_FRAME_LIMIT).unwrap();
+        let mut restored_ok =
+            StreamProducer::from_checkpoint(manifest.clone(), &cleared, DEFAULT_FRAME_LIMIT)
+                .unwrap();
+        restored_ok
+            .push_motion(
+                step(5, MoveKind::Cut, [5.0, 0., 5.598], [-8., 0., 5.598]),
+                DEFAULT_FRAME_LIMIT,
+                &NEVER,
+            )
+            .unwrap();
+
+        // 3. Descending cutting line with no stock changes (in air): receiver
+        // conservatively keeps a pending exit at checkpoint, yet still accepts
+        // a valid in-air reversal emitted by the producer without breaking.
+        let mut prod_air = StreamProducer::new(manifest.clone()).unwrap();
+        let mut recv_air = StreamReceiver::new(manifest.clone()).unwrap();
+        let air_ramp = step(1, MoveKind::Cut, [-10., 0., 12.], [6., 0., 11.6]);
+        let f1 = prod_air
+            .push_motion(air_ramp, DEFAULT_FRAME_LIMIT, &NEVER)
+            .unwrap();
+        recv_air.accept(&f1, DEFAULT_FRAME_LIMIT).unwrap();
+        let air_cp = recv_air.checkpoint(DEFAULT_FRAME_LIMIT).unwrap();
+        let air_rev = step(2, MoveKind::Cut, [6., 0., 11.6], [-10., 0., 11.6]);
+        let mut restored_air =
+            StreamProducer::from_checkpoint(manifest.clone(), &air_cp, DEFAULT_FRAME_LIMIT)
+                .unwrap();
+        assert!(
+            restored_air
+                .push_motion(air_rev.clone(), DEFAULT_FRAME_LIMIT, &NEVER)
+                .is_err(),
+            "conservative receiver checkpoint should refuse immediate reversal dexel={use_dexel}"
+        );
+        let f2 = prod_air
+            .push_motion(air_rev, DEFAULT_FRAME_LIMIT, &NEVER)
+            .unwrap();
+        recv_air.accept(&f2, DEFAULT_FRAME_LIMIT).unwrap();
+    }
+}

@@ -509,6 +509,25 @@ impl DexelStock {
         self.view.set_indexable_ramp(ramp.clone());
         self.restored_setup_ramp = ramp.map(|r| (self.generation, r));
     }
+    /// Resolve the local motion and stock-box bounds in which `DexelStock`
+    /// evaluates an indexable cutter's pending ramp state. Returns `None` when
+    /// the tool axis turns during the move.
+    pub(crate) fn indexable_ramp_motion(
+        &self,
+        setup: Option<&crate::indexed::IndexedSetup>,
+        tool: &crate::tool::ToolAssembly,
+        motion: &Motion,
+        tolerance_mm: f64,
+    ) -> Option<(Motion, Vec3, Vec3)> {
+        let (local, frame) = sweep::indexable_local_motion(setup, tool, motion, tolerance_mm)?;
+        let (min_mm, max_mm) = if frame == crate::motion::WorkFrame::identity() {
+            (self.spec.min_mm, self.spec.max_mm)
+        } else {
+            let spec = self.setup_box(&frame, None);
+            (spec.min_mm, spec.max_mm)
+        };
+        Some((local, min_mm, max_mm))
+    }
     /// The centre of a ray's cross-section: its coordinates on the two
     /// cross axes (`DexelGrid::cross`).
     pub fn ray_center(&self, axis: usize, index: usize) -> [f64; 2] {

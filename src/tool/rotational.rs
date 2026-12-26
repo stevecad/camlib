@@ -433,6 +433,27 @@ pub(crate) fn check_cutting_descent(
     Ok(None)
 }
 
+/// Merge a newly started collinear linear-ramp exit with an earlier still-active
+/// one so a shorter shallower ramp cannot weaken the lift height or center-void
+/// span required to clear an earlier steeper ramp's unpassed ridge.
+pub(crate) fn merge_ramp_exit(
+    prev: Option<&IndexableRampExit>,
+    mut new_exit: IndexableRampExit,
+    guard: f64,
+) -> IndexableRampExit {
+    if let Some(prev) = prev
+        && metallic::hypot(
+            new_exit.ramp_end[0] - prev.ramp_end[0],
+            new_exit.ramp_end[1] - prev.ramp_end[1],
+        ) < prev.d_center_mm + guard
+    {
+        new_exit.clear_z_mm = new_exit.clear_z_mm.max(prev.clear_z_mm);
+        new_exit.center_radius_mm = new_exit.center_radius_mm.max(prev.center_radius_mm);
+        new_exit.d_center_mm = new_exit.d_center_mm.max(prev.d_center_mm);
+    }
+    new_exit
+}
+
 #[derive(Clone, Debug)]
 pub struct PreparedProfile {
     definition: RotationalProfile,

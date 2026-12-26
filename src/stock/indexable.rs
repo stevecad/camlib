@@ -169,23 +169,14 @@ impl Stock {
         }
         if contact
             && motion.kind.cuts()
-            && let Some(mut new_exit) =
+            && let Some(new_exit) =
                 crate::tool::rotational::check_cutting_descent(tool, motion, end)?
         {
-            // A shorter collinear ramp at a shallower slope must not weaken
-            // the lift height or center-void span required to clear an earlier
-            // steeper ramp's still-unpassed ridge.
-            if let Some(prev) = &ramp_exit
-                && metallic::hypot(
-                    new_exit.ramp_end[0] - prev.ramp_end[0],
-                    new_exit.ramp_end[1] - prev.ramp_end[1],
-                ) < prev.d_center_mm + guard
-            {
-                new_exit.clear_z_mm = new_exit.clear_z_mm.max(prev.clear_z_mm);
-                new_exit.center_radius_mm = new_exit.center_radius_mm.max(prev.center_radius_mm);
-                new_exit.d_center_mm = new_exit.d_center_mm.max(prev.d_center_mm);
-            }
-            ramp_exit = Some(new_exit);
+            ramp_exit = Some(crate::tool::rotational::merge_ramp_exit(
+                ramp_exit.as_ref(),
+                new_exit,
+                guard,
+            ));
         }
         delta.indexable_ramp = ramp_exit;
         stats.scratch_cells = scratch.len();

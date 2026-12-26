@@ -122,6 +122,64 @@ impl Axis {
     }
 }
 
+/// Resolve the local motion and frame in which `DexelStock` checks an indexable
+/// cutter's ramp state (`Stock::indexable_sweep` / `DexelStock::admit_indexable`),
+/// mirroring `indexed::sweep` and `DexelStock::preview_sweep_pose`. Returns
+/// `None` when the tool axis turns during the move.
+pub(super) fn indexable_local_motion(
+    setup: Option<&crate::indexed::IndexedSetup>,
+    tool: &crate::tool::ToolAssembly,
+    motion: &Motion,
+    tolerance_mm: f64,
+) -> Option<(Motion, WorkFrame)> {
+    let plain = WorkFrame::identity();
+    let frame = setup.map_or(&plain, |s| &s.frame);
+    if motion.axis.is_fixed() {
+        if *frame == plain {
+            return Some((motion.clone(), plain));
+        }
+        if let Some((placed, axis)) = crate::indexed::on_stock_axes(motion, frame) {
+            return if axis == Axis::PosZ {
+                Some((placed, plain))
+            } else {
+                axis.setup(&placed).ok()
+            };
+        }
+        if let Some(axis) = Axis::of(frame)
+            && let Some(curve) = placed_curve(&motion.curve, frame)
+        {
+            let placed = Motion {
+                curve,
+                ..motion.clone()
+            };
+            return if axis == Axis::PosZ {
+                Some((placed, plain))
+            } else {
+                axis.setup(&placed).ok()
+            };
+        }
+        return Some((motion.clone(), frame.clone()));
+    }
+    let pose = crate::indexed::stock_pose(setup, tool, motion, tolerance_mm).ok()?;
+    let (curve, upright_frame) = pose.upright()?;
+    let local = Motion {
+        curve: curve.curve().clone(),
+        axis: crate::motion::AxisLaw::Fixed,
+        ..motion.clone()
+    };
+    if let Some(axis) = Axis::of(upright_frame)
+        && let Some(curve) = placed_curve(&local.curve, upright_frame)
+    {
+        let placed = Motion { curve, ..local };
+        return if axis == Axis::PosZ {
+            Some((placed, plain))
+        } else {
+            axis.setup(&placed).ok()
+        };
+    }
+    Some((local, upright_frame.clone()))
+}
+
 /// A curve in the coordinates `frame` places its own in. None: an arc or
 /// helix whose plane is none of the three there.
 pub(super) fn placed_curve(curve: &Curve, frame: &WorkFrame) -> Option<Curve> {

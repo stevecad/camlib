@@ -1009,10 +1009,21 @@ fn an_indexable_cutter_keeps_its_ring_and_its_limits_at_any_axis() {
     };
     let error = refuse(&pass(-1.3, 3.), &f);
     assert!(error.contains("max_depth_of_cut_mm"), "{error}");
-    // Fed down its own axis, fixed or turning.
+    // Fed down its own axis, fixed or turning: off +Z a 0.3 mm / 9 mm (1.9 deg)
+    // descent is within the 3 deg ramp limit, so it is admitted and an immediate
+    // reversal is refused, while a steeper 0.6 mm / 9 mm (3.8 deg) descent is
+    // refused for max_ramp_angle_deg.
     let down = cut(line([-1., -9., -0.2], [-1., 0., -0.5]), AxisLaw::Fixed);
-    let error = refuse(&down, &f);
-    assert!(error.contains("linear cutting ramps"), "{error}");
+    let mut ramped = base.clone();
+    sweep(&mut ramped, &t, &down, &pose(&down, &f), options);
+    let rev = cut(line([-1., 0., -0.5], [-1., -9., -0.5]), AxisLaw::Fixed);
+    let error = ramped
+        .preview_sweep_pose(&t, &rev, &pose(&rev, &f), 1., options, &NEVER)
+        .unwrap_err();
+    assert!(error.contains("exit/reversal"), "{error}");
+    let steep = cut(line([-1., -9., -0.2], [-1., 0., -0.8]), AxisLaw::Fixed);
+    let error = refuse(&steep, &f);
+    assert!(error.contains("max_ramp_angle_deg"), "{error}");
     let down = cut(
         line([4., 0., 9.], [4., 0.1, 5.5]),
         turn_between([0., 0., 1.], unit([0.01, 0., 1.])).unwrap(),
