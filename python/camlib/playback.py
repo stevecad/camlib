@@ -244,19 +244,21 @@ class RecordedRun:
             raise ProtocolError("invalid retained motion index entry")
         return offset, length, start, end
 
-    def read_chunk(self, index, files=None):
+    def _read_chunk_raw(self, index, files=None):
         offset, length, _, _ = self._entry(index, files)
         if files is not None:
             if offset + length > files.size("motions.bin"):
                 raise ProtocolError("retained frame extent is missing")
-            return Frame.parse(files.read("motions.bin", offset, length))
+            return files.read("motions.bin", offset, length)
         path = self.directory / "motions.bin"
         if offset + length > path.stat().st_size:
             raise ProtocolError("retained frame extent is missing")
         with path.open("rb") as f:
             f.seek(offset)
-            raw = f.read(length)
-        return Frame.parse(raw)
+            return f.read(length)
+
+    def read_chunk(self, index, files=None):
+        return Frame.parse(self._read_chunk_raw(index, files))
 
     def operation_controls(self):
         """Read published operation metadata; a live writer may add records later."""
@@ -389,24 +391,36 @@ class RecordedRun:
                     last_checkpoint, changed_since = 0, 0
                     joints = rotary_joints(simulation.state._manifest)
                     previous_issue = previous_material = 0
-                    # Motion frames are written as they arrive and published
-                    # (flushed, then made available to readers) in groups,
-                    # before any other record and at the end.
+                    # Motion frames and clear motion verification records are
+                    # written as they arrive and published (flushed in strict
+                    # dependency order: motions -> motion index -> checks ->
+                    # check index, then made available to readers) in groups,
+                    # before control/material/solid/issue records, checkpoints,
+                    # and at the end.
                     pending = []
+                    pending_ver = 0
                     published_at = [time.perf_counter()]
 
                     def publish():
+                        nonlocal pending_ver
                         published_at[0] = time.perf_counter()
-                        if not pending:
+                        if not pending and not pending_ver:
                             return
-                        frames.flush()
-                        index.flush()
+                        if pending:
+                            frames.flush()
+                            index.flush()
+                        if pending_ver:
+                            checks.flush()
+                            check_index.flush()
                         with self._condition:
                             for completed, end_time, size, changed in pending:
                                 self._available, self._elapsed = completed, end_time
                                 self._largest_frame = max(self._largest_frame, size)
                                 if changed and self._first_stock is None:
                                     self._first_stock = time.perf_counter() - self._started
+                            if pending_ver:
+                                self._verification_count += pending_ver
+                                pending_ver = 0
                             self._condition.notify_all()
                         pending.clear()
 
@@ -426,9 +440,8 @@ class RecordedRun:
                             with self._condition:
                                 self._planning_progress = update
                             continue
-                        if not hasattr(update, "motion"):
-                            publish()
                         if isinstance(update, OperationUpdate):
+                            publish()
                             self._quota(len(update.frame.raw))
                             controls.write(update.frame.raw)
                             controls.flush()
@@ -440,19 +453,9 @@ class RecordedRun:
                                 )
                             continue
                         if isinstance(update, VerificationUpdate):
-                            data = update.check
-                            material = data["kind"] in ("material", "material_started")
-                            report = data.get("report") or {}
-                            issue = (
-                                data["kind"] == "motion"
-                                and update.status != "clear"
-                                or data["kind"] == "material"
-                                and any(report[k]["assessment"] != "within_tolerance" for k in ("residual", "gouge"))
-                                or data["kind"] == "solid"
-                                and report["status"] != "clear"
-                            )
+                            _, issue, material = update._record_summary()
                             self._quota(len(update.frame.raw) + 48)
-                            number = self._verification_count
+                            number = self._verification_count + pending_ver
                             check_index.write(
                                 struct.pack(
                                     "<QIIQQQQ",
@@ -466,17 +469,24 @@ class RecordedRun:
                                 )
                             )
                             checks.write(update.frame.raw)
-                            checks.flush()
-                            check_index.flush()
                             self._bytes += len(update.frame.raw) + 48
                             if issue:
                                 previous_issue = number + 1
                             if material:
                                 previous_material = number + 1
-                            with self._condition:
-                                self._verification_count = number + 1
-                                self._condition.notify_all()
+                            pending_ver += 1
+                            if (
+                                issue
+                                or material
+                                or update.kind != "motion"
+                                or pending_ver >= 64
+                                or len(pending) >= 64
+                                or time.perf_counter() - published_at[0] > 0.025
+                            ):
+                                publish()
                             continue
+                        if not hasattr(update, "motion"):
+                            publish()
                         rate = update.motion["feed_mm_min"]
                         if rate is None:
                             rate = self.rapid_mm_min
@@ -596,33 +606,41 @@ class RecordedRun:
             with path.open("rb") as f:
                 f.seek(offset)
                 frame = Frame.parse(f.read(length))
-        motion = None
-        if completed:
-            source = self.read_chunk(completed - 1, files)
-            decoder = _Decoder(source.payload)
-            if (
-                source.kind not in (1, 11)
-                or (decoder.string(128), decoder.string(512), decoder.take(32).tobytes()) != self._verification_identity
-                or decoder.unpack("<3Q") != (completed - 1, completed - 1, completed)
-            ):
-                raise ProtocolError("verification source motion attribution mismatch")
-            motion = decoder.motion()
-        update = self._verification_reader.read(frame, completed, motion, retained=True)
-        if update.progress["records"] != number:
+        motion_frame = self._read_chunk_raw(completed - 1, files) if completed else None
+        update = self._verification_reader.read(frame, completed, retained=True, motion_frame=motion_frame)
+        records, issue, material = update._record_summary()
+        if records != number:
             raise ProtocolError("verification index/record mismatch")
-        data, report = update.check, (update.check.get("report") or {})
-        material = data["kind"] in ("material", "material_started")
-        issue = (
-            data["kind"] == "motion"
-            and update.status != "clear"
-            or data["kind"] == "material"
-            and any(report[k]["assessment"] != "within_tolerance" for k in ("residual", "gouge"))
-            or data["kind"] == "solid"
-            and report["status"] != "clear"
-        )
         if entry[2] != int(issue) + 2 * int(material):
             raise ProtocolError("verification index/result flags mismatch")
         return update, entry
+
+    def _iter_release_verification_records(self):
+        """Verify every retained verification record in one kept-open pass and
+        yield non-clear or material records for release-gate evaluation."""
+        self.wait_ready()
+        with self._condition:
+            count = self._verification_count
+        if not count:
+            return
+        with _JournalFiles(self.directory) as files:
+            ver_size = files.size("verification.bin")
+            for index in range(count):
+                entry = self._verification_entry(index, count, files)
+                offset, length, flags, completed, number, _, _ = entry
+                if offset + length > ver_size:
+                    raise ProtocolError("retained verification extent is missing")
+                raw_ver = files.read("verification.bin", offset, length)
+                motion_frame = self._read_chunk_raw(completed - 1, files) if completed else None
+                update, (_, _, records, issue, material) = self._verification_reader.read_release(
+                    raw_ver, completed, motion_frame=motion_frame
+                )
+                if records != number:
+                    raise ProtocolError("verification index/record mismatch")
+                if flags != int(issue) + 2 * int(material):
+                    raise ProtocolError("verification index/result flags mismatch")
+                if update is not None:
+                    yield update
 
     def _verification_config(self):
         return getattr(self, "_verification", None)

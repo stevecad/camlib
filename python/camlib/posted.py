@@ -1093,8 +1093,9 @@ class PostedRun(RecordedRun):
             raise ProtocolError('invalid post chunk index')
         return row
 
-    def _read_post(self, index, files=None):
-        self._verify_manifest()
+    def _read_post_raw(self, index, files=None, *, verify_manifest=True):
+        if verify_manifest:
+            self._verify_manifest()
         offset, length, _, first, last, ordinal, count, digest = self._post_entry(index, files)
         if files is not None:
             if offset + length > files.size('post-chunks.bin'):
@@ -1109,13 +1110,9 @@ class PostedRun(RecordedRun):
                 raw = f.read(length)
         if len(raw) != length or _sha(raw) != digest:
             raise ProtocolError('post chunk integrity mismatch')
-        # Every read verifies the bytes on disk; only the parse of bytes with
-        # this exact verified digest is reused (sequential NC paging reads
-        # each chunk several times).
-        cache = self.__dict__.setdefault('_post_cache', {})
-        cached = cache.get((index, digest))
-        if cached is not None:
-            return cached
+        return raw, first, last, ordinal, count, digest
+
+    def _unpack_post_payload(self, index, raw):
         magic, seq, size, binding, checksum = _FRAME.unpack_from(raw)
         payload = raw[_FRAME.size :]
         if (
@@ -1126,6 +1123,18 @@ class PostedRun(RecordedRun):
             or _sha(payload) != checksum
         ):
             raise ProtocolError('foreign/corrupt post frame')
+        return payload
+
+    def _read_post(self, index, files=None, *, verify_manifest=True):
+        raw, first, last, ordinal, count, digest = self._read_post_raw(index, files, verify_manifest=verify_manifest)
+        # Every read verifies the bytes on disk; only the parse of bytes with
+        # this exact verified digest is reused (sequential NC paging reads
+        # each chunk several times).
+        cache = self.__dict__.setdefault('_post_cache', {})
+        cached = cache.get((index, digest))
+        if cached is not None:
+            return cached
+        payload = self._unpack_post_payload(index, raw)
         data = json.loads(payload)
         if (
             data['identity'] != self._post_identity
@@ -1288,6 +1297,7 @@ class PostedRun(RecordedRun):
         and controller routes, not the physical setup on a real machine.
         """
         from ._buffers import native
+        from .playback import _JournalFiles
 
         self.wait(timeout)
         if not self.posting_status()["finished"]:
@@ -1304,15 +1314,24 @@ class PostedRun(RecordedRun):
             self.wait_ready().payload.tobytes().decode(),
             _encode(manifest["definition"]).decode(),
         )
-        try:
-            for index in range(self._post_chunks):
-                data, _, _ = self._read_post(index)
-                session.push(_encode(data).decode(), getattr(self, "_post_cancel", None))
-            return json.loads(
-                session.finish(self.posting_status()["checked_motions"], getattr(self, "_post_cancel", None))
-            )
-        except ValueError as error:
-            return json.loads(session.incomplete(str(error)))
+        identity_json = _encode(self._post_identity).decode()
+        cancel = getattr(self, "_post_cancel", None)
+        with _JournalFiles(self.directory) as files:
+            try:
+                for index in range(self._post_chunks):
+                    raw, first, last, _, count, _ = self._read_post_raw(index, files, verify_manifest=False)
+                    payload = self._unpack_post_payload(index, raw)
+                    try:
+                        native.validate_post_chunk_payload(
+                            payload, identity_json, self._post_run_id, first, last, count, False
+                        )
+                        chunk_text = payload.decode("utf-8")
+                    except (ValueError, UnicodeDecodeError) as error:
+                        raise ProtocolError(str(error)) from error
+                    session.push(chunk_text, cancel)
+                return json.loads(session.finish(self.posting_status()["checked_motions"], cancel))
+            except ValueError as error:
+                return json.loads(session.incomplete(str(error)))
 
     def check_release(self, *, accept=(), timeout=300):
         """Run the export gate without collecting text or writing an NC file.
@@ -1327,25 +1346,25 @@ class PostedRun(RecordedRun):
         if not self.posting_status()["finished"]:
             raise ValueError("export needs the finished, checked program")
         findings = []
-        start = 0
-        while page := list(self.verification_records(start, limit=256)):
-            for update in page:
-                status = update.status
+        for update in self._iter_release_verification_records():
+            status = update.status
+            if update.kind == "material":
+                # The material report itself is the finding (as for a lathe).
+                report, proof = update.check["report"], update.check.get("sweep_proof")
+                status = material_status(report, proof)
+                detail = [
+                    {
+                        **report,
+                        **({} if proof is None else {"sweep_proof": proof}),
+                        "posted_words": self._posted_words,
+                    }
+                ]
+            elif status not in (None, "clear"):
                 detail = list(update.findings())
-                if update.kind == "material":
-                    # The material report itself is the finding (as for a lathe).
-                    report, proof = update.check["report"], update.check.get("sweep_proof")
-                    status = material_status(report, proof)
-                    detail = [
-                        {
-                            **report,
-                            **({} if proof is None else {"sweep_proof": proof}),
-                            "posted_words": self._posted_words,
-                        }
-                    ]
-                if status not in (None, "clear"):
-                    findings.append(dict(completed=update.completed, status=status, findings=detail))
-            start += len(page)
+            else:
+                continue
+            if status not in (None, "clear"):
+                findings.append(dict(completed=update.completed, status=status, findings=detail))
         material = None
         if self._config.get("turning") is not None:
             # A lathe program: its replayed stock compared with the part.
@@ -1374,6 +1393,34 @@ class PostedRun(RecordedRun):
             material=material,
         )
 
+    def _iter_export_line_chunks(self):
+        """Yield verified NC line lists in chunk order over one kept-open handle set."""
+        from ._buffers import native
+        from .playback import _JournalFiles
+
+        with self._condition:
+            count = self._post_chunks
+            expected_lines = self._post_lines
+        self._verify_manifest()
+        identity_json = _encode(self._post_identity).decode()
+        seen = 0
+        with _JournalFiles(self.directory) as files:
+            for index in range(count):
+                raw, first, last, _, motion_count, _ = self._read_post_raw(index, files, verify_manifest=False)
+                payload = self._unpack_post_payload(index, raw)
+                try:
+                    lines = native.validate_post_chunk_payload(
+                        payload, identity_json, self._post_run_id, first, last, motion_count, True
+                    )
+                except ValueError as error:
+                    raise ProtocolError(str(error)) from error
+                if first != seen + 1:
+                    raise ProtocolError("noncontiguous post lines")
+                seen = last
+                yield lines
+        if seen != expected_lines:
+            raise ProtocolError("post chunk/index range mismatch")
+
     def export(self, path=None, *, accept=(), timeout=300):
         """Release NC only after the shared release gate has passed.
 
@@ -1384,12 +1431,12 @@ class PostedRun(RecordedRun):
 
         report = self.check_release(accept=accept, timeout=timeout)
         text = None
+        line_count = 0
         if path is None:
-            number = 1
             parts = []
-            while page := self.nc_lines(number, limit=256):
-                parts.extend(line["text"] + "\n" for line in page)
-                number += len(page)
+            for chunk_lines in self._iter_export_line_chunks():
+                parts.extend(line + "\n" for line in chunk_lines)
+            line_count = len(parts)
             text = "".join(parts)
         target = Path(path) if path is not None else None
         if target is not None:
@@ -1406,10 +1453,9 @@ class PostedRun(RecordedRun):
                     delete=False,
                 ) as output:
                     temporary = Path(output.name)
-                    number = 1
-                    while page := self.nc_lines(number, limit=256):
-                        output.writelines(line["text"] + "\n" for line in page)
-                        number += len(page)
+                    for chunk_lines in self._iter_export_line_chunks():
+                        output.writelines(line + "\n" for line in chunk_lines)
+                        line_count += len(chunk_lines)
                 temporary.replace(target)
             finally:
                 if temporary is not None:
@@ -1417,11 +1463,13 @@ class PostedRun(RecordedRun):
         return dict(
             path=str(target) if target is not None else None,
             text=text,
-            lines=number - 1,
+            lines=line_count,
             **report,
         )
 
     def nc_lines(self, start=1, *, limit=32):
+        from .playback import _JournalFiles
+
         if type(start) is not int or start < 1 or type(limit) is not int or not 1 <= limit <= 256:
             raise ValueError('NC page requires start>=1 and limit 1..256')
         with self._condition:
@@ -1429,21 +1477,22 @@ class PostedRun(RecordedRun):
             lines = self._post_lines
         if start > lines:
             return []
-        low, high = 0, count
-        while low < high:
-            middle = (low + high) // 2
-            if self._post_entry(middle)[4] < start:
-                low = middle + 1
-            else:
-                high = middle
-        out = []
-        while low < count and len(out) < limit:
-            data, _, _ = self._read_post(low)
-            out.extend(dict(nc_line) for nc_line in data['lines'] if start <= nc_line['number'] < start + limit)
-            low += 1
-            if data['lines'][-1]['number'] >= start + limit - 1:
-                break
-        return out
+        with _JournalFiles(self.directory) as files:
+            low, high = 0, count
+            while low < high:
+                middle = (low + high) // 2
+                if self._post_entry(middle, files)[4] < start:
+                    low = middle + 1
+                else:
+                    high = middle
+            out = []
+            while low < count and len(out) < limit:
+                data, _, _ = self._read_post(low, files)
+                out.extend(dict(nc_line) for nc_line in data['lines'] if start <= nc_line['number'] < start + limit)
+                low += 1
+                if data['lines'][-1]['number'] >= start + limit - 1:
+                    break
+            return out
 
     @staticmethod
     def _display_mapping(mapping):

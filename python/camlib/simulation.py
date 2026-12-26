@@ -1116,6 +1116,22 @@ class VerificationUpdate:
             return None
         return "violation" if "violation" in statuses else "uncertain" if "uncertain" in statuses else "clear"
 
+    def _record_summary(self):
+        if self._kind_status is not None and len(self._kind_status) == 5:
+            return self._kind_status[2], self._kind_status[3], self._kind_status[4]
+        records = self.progress["records"]
+        data, report = self.check, (self.check.get("report") or {})
+        material = data["kind"] in ("material", "material_started")
+        issue = (
+            data["kind"] == "motion"
+            and self.status != "clear"
+            or data["kind"] == "material"
+            and any(report[k]["assessment"] != "within_tolerance" for k in ("residual", "gouge"))
+            or data["kind"] == "solid"
+            and report["status"] != "clear"
+        )
+        return records, issue, material
+
     def findings(self):
         """Localized motion findings from each configured independent checker, and what the check against the finished
         part found."""
@@ -1168,7 +1184,9 @@ class VerificationStream:
                 else json.dumps(motion, allow_nan=False, separators=(",", ":"))
             )
             if retained:
-                done, progress, check, kind_status = self._native.decode(frame.raw, completed, motion_json)
+                done, progress, check, kind_status = self._native.decode(
+                    frame.raw, completed, motion_json, motion_frame
+                )
             else:
                 done, progress, check, kind_status = self._native.accept(
                     frame.raw, completed, motion_json, motion_frame
@@ -1176,6 +1194,23 @@ class VerificationStream:
         except (ValueError, TypeError, OverflowError) as error:
             raise ProtocolError(str(error)) from error
         return VerificationUpdate(done, bytes(progress), bytes(check), frame, kind_status)
+
+    def read_release(self, raw_frame, completed, *, motion_frame=None):
+        """Decode a retained verification frame for release-gate inspection.
+
+        Returns ``(update_or_none, (kind, status, records, issue, material))``;
+        clear motion records omit full JSON allocation while preserving every
+        frame, identity, cursor, source-motion, and binding check.
+        """
+        try:
+            done, progress, check, meta = self._native.decode_release(raw_frame, completed, None, motion_frame)
+        except (ValueError, TypeError, OverflowError) as error:
+            raise ProtocolError(str(error)) from error
+        if progress is None:
+            return None, meta
+        frame = Frame(raw_frame if type(raw_frame) is bytes else bytes(raw_frame), 8)
+        object.__setattr__(frame, "_validated", True)
+        return VerificationUpdate(done, bytes(progress), bytes(check), frame, meta), meta
 
     def finish(self, completed):
         try:
