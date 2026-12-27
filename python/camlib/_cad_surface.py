@@ -2475,7 +2475,9 @@ def _straighten_seams(faces, splines, surface_bounds, budget, cancel):
     return seam_errors, straightened, seam_notes
 
 
-def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
+def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel, owners=None):
+    """``owners``, a list, takes each triangle's face, one of the solid as it was meshed (a private copy, some of its faces
+    divided or put on a turned sphere)."""
     import cadquery as cq
     import OCP
     from OCP.BRep import BRep_Tool
@@ -3024,6 +3026,8 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
             a, b, c, index = facet
             result.append((points[a], points[b], points[c]))
             counts[index] += 1
+            if owners is not None:
+                owners.append(faces[index])
     if not result:
         raise ValueError('CAD surface has no facets')
     face_reports = []

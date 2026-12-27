@@ -4127,6 +4127,11 @@ polyhedron it is, with the tool swinging at every edge.
 
 `part` is everything else the tool must not touch.
 
+From a CAD solid both come of one mesh, with its error:
+`surface, part = camlib.cadquery.export_face_surfaces(solid, faces)`. They
+share their points along every edge between them, so no gap or overlap is
+left there.
+
 ### Choosing the axis
 
 | `axis=` | The tool | Use it for |
