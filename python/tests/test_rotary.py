@@ -210,7 +210,7 @@ class RoundTheBar(unittest.TestCase):
         starts there. The table's axis points against the operations', so it turns on as they go back."""
         joint = camlib.RotaryJoint("A", "work", (-1, 0, 0), (0, 0, 0), 5400, **travel)
         kinematics, frame = camlib.Kinematics((joint,), gauge_mm=(0, 0, 400)), asdict(camlib.WorkFrame())
-        start, spans, self.idle = (math.radians(start_deg), 0.0), {}, {}
+        start, spans, self.first = (math.radians(start_deg), 0.0), {}, {}
         with Simulation(
             stock=camlib.DexelStockSpec((0, -12, -12), (12, 12, 12), 0.8),
             tools=(tool,),
@@ -223,10 +223,9 @@ class RoundTheBar(unittest.TestCase):
                     continue
                 motion = update.motion
                 at, low, high = spans.get(motion["operation"], (0.0, 0.0, 0.0))
-                by = (motion.get("axis") or {}).get("angle_rad", 0.0)
-                at += by
-                if motion["kind"] == "rapid":
-                    self.idle[motion["operation"]] = self.idle.get(motion["operation"], 0.0) + abs(by)
+                at += (motion.get("axis") or {}).get("angle_rad", 0.0)
+                if motion["kind"] != "rapid":
+                    self.first.setdefault(motion["operation"], at)
                 spans[motion["operation"]] = (at, min(low, at), max(high, at))
         return spans
 
@@ -261,8 +260,8 @@ class RoundTheBar(unittest.TestCase):
             for op in whole:
                 _, low, high = spans[op.id]
                 self.assertGreater(high - low, 0.9 * math.tau)
-                # Turned without cutting: no farther than back at the end, and to where the room begins and from it.
-                self.assertLess(self.idle[op.id], (2.1 if travel == (-200, 200) else 1.1) * math.tau, op.id)
+                # The first cut is beside the start, a corner of the bar at most, or where the room begins.
+                self.assertLess(abs(self.first[op.id]), math.radians(210 if travel == (-200, 200) else 60), op.id)
         endless = self.turned(whole, tool, wraps=True)
         for name in ("rough", "rings", "five"):
             self.assertGreater(endless[name][2], 2 * math.tau)
