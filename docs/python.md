@@ -181,7 +181,7 @@ These rarely need changing; each failure names the budget it hit.
 
 | Object | Fields |
 | --- | --- |
-| `SweepOptions` (stock simulation) | `chord_error_mm` (0.002), `max_tip_step_mm` (0.1) sampling of curved/sloped sweeps; `max_segments`, `max_scratch_cells`, `max_changed_cells`, `max_cell_visits` work limits |
+| `SweepOptions` (stock simulation) | `chord_error_mm` (0.002), `max_tip_step_mm` (0.1) sampling of curved/sloped sweeps; `axis_error_mm` (0.002): how closely a tri-dexel sweep follows a tool whose axis turns, on either side of its bounds (a fiftieth of the stock's cell is plenty, and several times faster); `max_segments`, `max_scratch_cells`, `max_changed_cells`, `max_cell_visits` work limits |
 | `StockSpec` | `max_cells` caps the stock grid size |
 | `DexelStockSpec` | `max_rays` caps the three ray grids together; `max_intervals` the stored intervals (two per uncut ray) |
 | `StockContactOptions` | `spatial_resolution_mm` (0.001) smallest region examined; `max_nodes`, `max_cell_reads` work per move; `max_findings` per move |

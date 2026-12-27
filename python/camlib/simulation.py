@@ -725,6 +725,16 @@ class SweepOptions:
     max_scratch_cells: int = 0xFFFFFFFF
     max_changed_cells: int = 0xFFFFFFFF
     max_cell_visits: int = 100_000_000
+    # How far a tool whose axis turns during a move may be from where a tri-dexel sweep takes it, on either side of its
+    # bounds. The rays know the stock to their spacing, so a hundredth of a cell is plenty; a finer value takes longer.
+    axis_error_mm: float = 0.002
+
+    def to_dict(self):
+        out = asdict(self)
+        if self.axis_error_mm == 0.002:
+            # As the engine writes it: a run with a fixed tool axis is written as it always was.
+            del out["axis_error_mm"]
+        return out
 
 
 _LIVE_KINDS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
@@ -2060,7 +2070,7 @@ def simulation_manifest(
         "stock": stock.to_dict() if hasattr(stock, "to_dict") else stock,
         "tools": [t.to_dict() if hasattr(t, "to_dict") else t for t in tools],
         "initial_position_mm": initial_position_mm,
-        "sweep": dict(sweep) if isinstance(sweep, dict) else asdict(sweep or SweepOptions()),
+        "sweep": dict(sweep) if isinstance(sweep, dict) else (sweep or SweepOptions()).to_dict(),
     }
     if operations:
         if not isinstance(operations, (list, tuple)):

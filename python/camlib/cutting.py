@@ -119,7 +119,7 @@ def schedule_engagement(program, stock, *, policy, initial_stock=None, sweep=Non
     snapshot = deepcopy(program)
     stock_data = stock.to_dict() if hasattr(stock, 'to_dict') else stock
     initial = initial_stock.to_dict() if hasattr(initial_stock, 'to_dict') else initial_stock
-    sweep_data = asdict(sweep or SweepOptions()) if not isinstance(sweep, dict) else sweep
+    sweep_data = (sweep or SweepOptions()).to_dict() if not isinstance(sweep, dict) else sweep
     report = json.loads(
         native.schedule_engagement(
             json.dumps(snapshot.to_dict(), allow_nan=False),

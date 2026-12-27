@@ -173,6 +173,34 @@ class RoundTheBar(unittest.TestCase):
             with Simulation(stock=square, **options) as sim:
                 list(sim.run_operations())
 
+    def test_a_coarser_turning_sweep_bounds_the_same_stock(self):
+        # The rays stand 0.8 mm apart: following the tool's turn to 0.02 mm instead of 0.002 widens the bounds by that
+        # on either side, never past the finer ones, and changes no move.
+        tool = end_mill()
+        found = {}
+        for error in (0.002, 0.02):
+            sweep = camlib.SweepOptions(axis_error_mm=error)
+            # A run at the default is written as it was before Python could say it.
+            self.assertEqual("axis_error_mm" in sweep.to_dict(), error != 0.002)
+            with Simulation(
+                stock=camlib.DexelStockSpec.round_bar(20, 0, 18, 0.8),
+                tools=(tool,),
+                operations=(camlib.Wrap(pocket(tool), AXIS, 20),),
+                revision="1",
+                initial_position_mm=(0, 0, 45),
+                sweep=sweep,
+            ) as sim:
+                moves = [u.motion["curve"] for u in sim.run_operations() if isinstance(u, Update)]
+                found[error] = moves, sim.state.volume()
+        (fine, a), (coarse, b) = found[0.002], found[0.02]
+        self.assertEqual(fine, coarse)
+        self.assertLess(b["removed_lower_mm3"], a["removed_upper_mm3"])
+        self.assertLess(a["removed_lower_mm3"], b["removed_upper_mm3"])
+        self.assertLessEqual(b["removed_lower_mm3"], a["removed_lower_mm3"] * (1 + 1e-6))
+        self.assertGreaterEqual(b["removed_upper_mm3"], a["removed_upper_mm3"] * (1 - 1e-6))
+        # The pocket is 333 mm3; 0.02 mm over its 200 mm2 of floor and walls is 4.
+        self.assertLess(b["removed_upper_mm3"] - a["removed_upper_mm3"], 8)
+
     def test_a_square_bar_is_roughed_and_finished_from_square_stock(self):
         tool = end_mill(8)
         part = square_bar(10, 12)

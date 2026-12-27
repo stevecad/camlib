@@ -20,7 +20,7 @@ Posting is in this module and not in ``camlib.postprocessor``: :class:`MillTurnP
 ``examples/haas_millturn_post.py`` are the two controls written from their documentation.
 """
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
@@ -439,7 +439,7 @@ class MillTurnJob:
             cell_size_mm=float(self.cell_size_mm),
             max_rays=self.max_rays,
             max_intervals=self.max_intervals,
-            sweep=asdict(self.sweep),
+            sweep=self.sweep.to_dict(),
             tolerance_mm=float(self.tolerance_mm),
         )
         if self.part is not None:
