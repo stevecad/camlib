@@ -625,6 +625,34 @@ class Brakes(unittest.TestCase):
 class Records(unittest.TestCase):
     """How a program is cut for its replays."""
 
+    def test_a_run_of_turning_moves_names_each_ones_operation(self):
+        # Two operations of one tool, turning on from one into the other: they are posted as one run.
+        first, last = (
+            Motion(
+                k + 1,
+                op,
+                't1',
+                Line((10.0 * k, 0.0, 0.0), (10.0 * k + 10, 0.0, 0.0)),
+                600,
+                'cut',
+                AxisTurn(
+                    (0.0, -math.sin(math.radians(20 * k)), math.cos(math.radians(20 * k))),
+                    (1.0, 0.0, 0.0),
+                    math.radians(20),
+                ),
+            )
+            for k, op in enumerate(('rough', 'line'))
+        )
+        placed = RotarySetup(start_rotary_deg=(0, 0))
+        done = post_setups(
+            [(program('round', WorkFrame(), (first, last), start=(0, 0, 0)), placed)],
+            lathe_or_mill(trunnion(), words()),
+        )
+        moves = [e for e in done.setups[0]['events'] if isinstance(e, Motion)]
+        self.assertEqual({m.operation for m in moves}, {'rough', 'line'})
+        for m in moves:
+            self.assertEqual(m.operation, 'rough' if m.curve.end[0] < 10 + 1e-6 else 'line')
+
     def test_a_tool_back_at_another_place_starts_a_stretch(self):
         from camlib.jobs import _cut_records, _stretches
 

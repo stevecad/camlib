@@ -3030,6 +3030,8 @@ class RotaryPostEngine(PostEngine):
                     self.report['lowest_feed_ratio'] = min(self.report['lowest_feed_ratio'], ratio)
             self.report['repositions'] += b.reposition
         for out in self._timed(blocks):
+            # A run may go on from one operation into the next.
+            self._operation = out.pieces[-1][0].motion.operation
             self._pose_block(out)
         # The tool may stand at another angle now: place a later fixed move
         # anew.
