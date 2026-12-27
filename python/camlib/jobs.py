@@ -888,7 +888,7 @@ class Job:
             return None
         if not isinstance(self.stock, DexelStockSpec):
             raise TypeError("a job's shared stock is a DexelStockSpec, in the part's coordinates")
-        requests = []
+        requests, arrives = [], None
         for setup in setups:
             if setup.turning is not None or setup.initial_stock is not None:
                 raise ValueError(
@@ -909,6 +909,20 @@ class Job:
                 start_mm=tuple(setup.initial_position_mm),
                 gauges_mm=sorted({_plain(t)['gauge_length_mm'] for t in setup.tools}),
             )
+            # The tools whose tip is at the start: the one the setup before leaves in the spindle, and the first one
+            # used unless its change puts it elsewhere. No other tool has to reach it.
+            lengths = {t['id']: t['gauge_length_mm'] for t in map(_plain, setup.tools)}
+            nodes = _finite(setup.operations, "setup operations")
+            used = [getattr(e.operation if isinstance(e, OperationNode) else e, 'tool', None) for e in nodes]
+            used = [getattr(t, 'id', t) for t in used]
+            if used and used[0] in lengths and used[-1] in lengths:
+                first = lengths[used[0]]
+                in_place = isinstance(setup.tool_change, ToolChangeInPlace)
+                stays = setup.tool_change is None or in_place
+                request['start_gauges_mm'] = sorted(
+                    {first} if in_place or arrives is None else {arrives, first} if stays else {arrives}
+                )
+                arrives = lengths[used[-1]]
             if setup.stock is not None:
                 request['view'] = _plain(setup.stock)
             if setup.rotary is not None:

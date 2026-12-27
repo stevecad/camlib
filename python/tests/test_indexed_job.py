@@ -213,6 +213,47 @@ class IndexedJob(unittest.TestCase):
             with self.subTest(said), self.assertRaisesRegex(ValueError, said):
                 made.compile()
 
+    def test_a_setup_starts_with_the_tool_that_is_there(self):
+        # The table's Z runs to 200. A tip at 125 puts the 70 mm tool's gauge line at 195, and a 90 mm tool's at 215.
+        longer = replace(
+            MILL, id="long6", stickout_mm=60, gauge_length_mm=90, holders=(camlib.HolderSection(60, 90, 8, 8),)
+        )
+        made = job(frames=FACES[:2], rotary=table())
+
+        def using(k, *tools, change=None):
+            nodes = tuple(
+                camlib.OperationNode(replace(slot(), id=f"slot{n}", tool=t), sources=()) for n, t in enumerate(tools)
+            )
+            return replace(
+                made.setups[k],
+                tools=(MILL, longer),
+                operations=nodes,
+                initial_position_mm=(0, 0, 125),
+                tool_change=change,
+            )
+
+        in_place, away = camlib.ToolChangeInPlace(), camlib.ToolChangePosition(gauge_z_mm=190)
+        refused = "setup face(0|1): .*its start puts machine Z at 215"
+        for first, second, said in (
+            # A spindle that stands still: the first tool of a setup is the one with its tip at the start.
+            (using(0, MILL, longer, change=in_place), using(1, MILL, longer, change=in_place), None),
+            (using(0, longer, MILL, change=in_place), using(1, MILL, change=in_place), refused),
+            (using(0, MILL, change=in_place), using(1, longer, MILL, change=in_place), refused),
+            # One that goes away to change: the tool that arrives, whichever comes after it.
+            (using(0, MILL, change=away), using(1, longer, change=away), None),
+            (using(0, MILL, longer, change=away), using(1, MILL, change=away), refused),
+            # A change that leaves the tip where it is: both.
+            (using(0, MILL), using(1, longer), refused),
+            (using(0, MILL), using(1, MILL, longer), None),
+        ):
+            with self.subTest([[o.operation.tool.id for o in s.operations] for s in (first, second)]):
+                both = replace(made, setups=(first, second))
+                if said is None:
+                    self.assertEqual([s.rotary["rotary_deg"] for s in both.compile().setups], [[0], [90]])
+                else:
+                    with self.assertRaisesRegex(ValueError, said):
+                        both.compile()
+
     def test_an_index_move_into_the_bar_is_refused(self):
         # At machine Z 96 the 70 mm tool ends 26 above the axis; the bar's corner passes at 28.28.
         with self.assertRaisesRegex(SimulationError, "index move to setup face1.*may touch the stock"):

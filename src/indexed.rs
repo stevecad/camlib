@@ -1595,6 +1595,11 @@ pub struct SetupRequest {
     pub start_mm: Vec3,
     /// The gauge lengths of the tools it uses.
     pub gauges_mm: Vec<f64>,
+    /// The gauge lengths of the tools whose tip is at the start: the one that
+    /// arrives there, and the first one used where the change to it leaves
+    /// the tip or puts it there. Empty: any of the setup's tools.
+    #[serde(default)]
+    pub start_gauges_mm: Vec<f64>,
     #[serde(default)]
     pub rotary: Option<RotaryRequest>,
     /// Machine X, Y, Z while the machine turns to this setup.
@@ -1675,7 +1680,9 @@ pub fn plan_setups(job: &JobRequest) -> Result<Vec<SetupChoice>, String> {
         setup.frame.validate().map_err(named)?;
         if !point_ok(setup.start_mm)
             || setup.gauges_mm.is_empty()
-            || setup.gauges_mm.iter().any(|g| !g.is_finite() || *g <= 0.)
+            || (setup.gauges_mm.iter())
+                .chain(&setup.start_gauges_mm)
+                .any(|g| !g.is_finite() || *g <= 0.)
         {
             return Err(named(
                 "it needs a finite start and the gauge lengths of its tools".into(),
@@ -1761,9 +1768,9 @@ fn choose(
     // The linear joints are a rigid image of the tip while the rotary ones
     // stand (6.4), and move with the tool's length along one line: over a box
     // and a range of lengths they are extreme at its corners.
-    let range = |rotary: &[f64; 2], points: &[Vec3]| -> [Vec3; 2] {
+    let range = |rotary: &[f64; 2], points: &[Vec3], gauges: &[f64]| -> [Vec3; 2] {
         let mut out = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
-        for gauge in &setup.gauges_mm {
+        for gauge in gauges {
             for p in points {
                 let q = machine.linear(setup.frame.to_design(*p), rotary, *gauge);
                 for k in 0..3 {
@@ -1775,8 +1782,12 @@ fn choose(
         out
     };
     let beyond = |[low, high]: [Vec3; 2]| outside(low, travel).or_else(|| outside(high, travel));
-    let mut room = corners(view.min_mm, view.max_mm).to_vec();
-    room.push(setup.start_mm);
+    let room = corners(view.min_mm, view.max_mm);
+    let at_start = if setup.start_gauges_mm.is_empty() {
+        &setup.gauges_mm
+    } else {
+        &setup.start_gauges_mm
+    };
     struct Candidate {
         rotary: [f64; 2],
         linear: [Vec3; 2],
@@ -1786,12 +1797,17 @@ fn choose(
     let candidates: Vec<Candidate> = found
         .iter()
         .map(|rotary| {
-            let linear = range(rotary, &room);
+            let over = range(rotary, &room, &setup.gauges_mm);
+            let start = range(rotary, &[setup.start_mm], at_start);
+            let linear = [
+                std::array::from_fn(|k| over[0][k].min(start[0][k])),
+                std::array::from_fn(|k| over[1][k].max(start[1][k])),
+            ];
             Candidate {
                 rotary: *rotary,
                 linear,
                 whole: beyond(linear),
-                start: beyond(range(rotary, &[setup.start_mm])),
+                start: beyond(start),
             }
         })
         .collect();
