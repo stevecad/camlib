@@ -952,9 +952,17 @@ impl WrapPlan {
             ..self.writer.at
         })?;
         let turns = if self.op.axis_room_rad.is_some() {
-            let work = [e[1], e[3]].map(|y| y / self.plane);
-            let reach = [e[1] - beyond, e[3] + beyond].map(|y| y / self.plane);
-            -self.writer.placed(work, reach) / TAU
+            let round = |out: f64| [(e[1] - out) / self.plane, (e[3] + out) / self.plane];
+            // A pocket's cutter stays its radius inside the walls it holds
+            // parallel; radial ones are finished with its axis on the drawing.
+            let inside = match (&*self.op.work, self.op.walls) {
+                (WrapWork::Pocket(_) | WrapWork::AdaptivePocket(_), Walls::Parallel { .. }) => {
+                    -(self.assembly.cutter.diameter_mm / 2.).min((e[3] - e[1]) / 2.)
+                }
+                _ => 0.,
+            };
+            let less = [round(0.), round(inside)];
+            -self.writer.placed(round(beyond), &less) / TAU
         } else {
             let middle = (e[1] + e[3]) / 2. / self.plane;
             (middle - self.writer.at.turn) / TAU

@@ -320,12 +320,14 @@ impl Writer {
             turns.round()
         }
     }
-    /// How far on to count work that lies between two angles, and at the most
-    /// between `reach`, for the axis to have the room. As near as it gets where
-    /// there is none: the post names the move that runs out.
-    pub(crate) fn placed(&self, work: [f64; 2], reach: [f64; 2]) -> f64 {
-        self.fits(reach)
-            .or_else(|| self.fits(work))
+    /// How far on to count work about the middle of `work` for the axis to have
+    /// the room: for all of it, or for as much of its reach as `less`, wider
+    /// ones first, says is sure to be used. As near as it gets where there is
+    /// none: the post names the move that runs out.
+    pub(crate) fn placed(&self, work: [f64; 2], less: &[[f64; 2]]) -> f64 {
+        std::iter::once(&work)
+            .chain(less)
+            .find_map(|range| self.fits(*range))
             .unwrap_or_else(|| TAU * self.nearest(work))
     }
     /// The turn work covers, from its lower angle to its upper one: the part of
@@ -337,7 +339,7 @@ impl Writer {
             return given.unwrap_or([self.found, self.found + TAU]);
         };
         if let Some(part) = given {
-            let shift = self.placed(part, part);
+            let shift = self.placed(part, &[]);
             return part.map(|turn| turn + shift);
         }
         let from = if before { self.found - TAU } else { self.found };
@@ -1641,7 +1643,7 @@ impl RotaryFinishPlan {
                     let up = writer.at.turn;
                     let end = up + sense * (xs.len() + 1) as f64;
                     let all = [up.min(end), up.max(end)];
-                    let mut turn = up + if ends { writer.placed(all, all) } else { 0. };
+                    let mut turn = up + if ends { writer.placed(all, &[]) } else { 0. };
                     out.push([[xs[0], turn], [xs[0], turn + sense]]);
                     for pair in xs.windows(2) {
                         turn += sense;

@@ -284,6 +284,16 @@ class RoundTheBar(unittest.TestCase):
                 near = degrees if degrees < 180 else degrees - 360
                 want = near if travel[1] > 1000 else degrees - 360 if start == 0 else degrees
                 self.assertTrue(low <= math.radians(want) <= high, (degrees, start, travel, low, high))
+        # A groove all the way round, drawn half a cutter past the turn at both ends: the cutter itself needs the turn.
+        ends = (-3, math.tau * radius + 3)
+        region = PlanarRegion(
+            "slot", (Component(Boundary.polygon([(2, ends[0]), (10, ends[0]), (10, ends[1]), (2, ends[1])])),)
+        )
+        work = camlib.Pocket("slot", tool, region, 0, -3, 1.5, 2, clearance_z_mm=6, **CUT)
+        groove = camlib.Wrap(work, AXIS, radius, stock_radius_mm=17, walls=camlib.ParallelWalls("surface"))
+        spans = self.turned((groove,), tool, travel_deg=(-10, 370))
+        self.within(spans, -370, 10)
+        self.assertGreater(spans["slot"][2] - spans["slot"][1], 0.98 * math.tau)
 
 
 class DeeperThanTheFlutes(unittest.TestCase):
