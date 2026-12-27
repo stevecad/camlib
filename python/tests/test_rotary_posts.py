@@ -314,6 +314,45 @@ class HandWorked(unittest.TestCase):
                 lathe_or_mill(kin, words()),
             )
 
+    def test_every_control_leaves_the_length_to_the_program(self):
+        """No control is told of a length it would add along machine Z under a head that leans (#833)."""
+        kin = camlib.Kinematics(
+            (
+                camlib.RotaryJoint('C', 'work', (0, 0, -1), (0, 0, 0), 6000, wraps=True),
+                camlib.RotaryJoint('B', 'head', (0, 1, 0), (0, 0, 240), 3000, travel_deg=(-110, 110)),
+            ),
+            gauge_mm=(0, 0, 400),
+        )
+        frame = WorkFrame((7, 2, 5), (cos(30), 0, -sin(30)), (0, 1, 0), (sin(30), 0, cos(30)))
+        setup = RotarySetup(start_rotary_deg=(0, 0), rotary_deg=(0, 30), index_position_mm=(0, 0, 300))
+        plain = post_setups(
+            [(program('tilt', frame, cutting()), setup)], lathe_or_mill(kin, replace(words(), length_in_program=True))
+        )
+        want = numbers(next(line for line in plain.lines if line.endswith('F600')))
+        for name, made, pair in (
+            (
+                'haas',
+                haas_machine(
+                    kin,
+                    haas.rotary_words(
+                        kin, decimals=3, axis_tolerance_deg=0.02, modes=('joints',), inverse_time_decimals=3
+                    ),
+                ),
+                HAAS,
+            ),
+            ('fanuc', fanuc_machine(kin, modes=('joints',), tool_centre=None, plane=None), FANUC),
+            ('centroid', centroid_machine(kin, modes=('joints',)), CENTROID),
+            ('siemens', siemens_machine(kin, modes=('joints',), swivel=None, orientation=None), SIEMENS),
+        ):
+            with self.subTest(name):
+                words_ = replace(made.dialect.rotary_words, length_in_program=True)
+                machine = replace(made, dialect=replace(made.dialect, rotary_words=words_))
+                done = post_setups([(program('tilt', frame, cutting()), setup)], machine, **pair)
+                self.assertFalse([line for line in done.lines if re.search(r'G43|\bH[1-9]|\bD[1-9]', line)])
+                cut = next(numbers(line) for line in done.lines if re.search(r'F600\b', line) and 'X' in line)
+                for letter in 'XZ':
+                    self.assertAlmostEqual(cut[letter], want[letter], delta=0.0011)
+
     def test_a_45_degree_nutating_head(self):
         # B about (0, 1, 1)/sqrt 2 at half a turn takes the spindle from +Z to
         # +Y, and the tip, 70 above the pivot at z 250, to y 70, z 250. The

@@ -90,6 +90,8 @@ class CentroidRotaryPost(RotaryPost, CentroidPost):
         self.emit('G53', *self.words([self.machine.dialect.axes[i] for i in axes], values))
 
     def enter_mode(self, e):
+        if e.mode == 'joints' and self.rw.length_in_program:
+            return
         self.emit('G43' if e.mode == 'joints' else 'G43.4', f'H{e.register}')
 
     def leave_mode(self, mode, control_words):
