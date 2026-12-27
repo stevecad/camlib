@@ -341,13 +341,15 @@ def _operation(op, kind):
     return out
 
 
-def on_machine(definition, kinematics, frame):
+def on_machine(definition, kinematics, frame, rotary_rad):
     """An operation's definition for the machine its setup runs on. A five-axis one is smoothed for it, unless it states a
-    machine or a turn limit of its own. Work round an axis is told when the machine's axis turns only so far
-    (``axis_ends``). Any other operation is as it is. ``frame`` places the setup's coordinates in the part."""
+    machine or a turn limit of its own. Work round an axis is told how far the machine's axis turns from where the setup
+    starts it, when it has an end (``axis_room_rad``). Any other operation is as it is. ``frame`` places the setup's
+    coordinates in the part, ``rotary_rad`` is where its rotary joints start."""
     kind = definition.get("kind")
     if kind in ("rotary_rough", "rotary_finish", "wrap"):
-        return {**definition, "axis_ends": True} if _ends(definition["axis"], kinematics, frame) else definition
+        room = _room(definition["axis"], kinematics, frame, rotary_rad)
+        return definition if room is None else {**definition, "axis_room_rad": room}
     if kind not in ("multiaxis_finish", "multiaxis_contour"):
         return definition
     if "machine" in definition or "max_turn_deg_mm" in definition:
@@ -355,19 +357,33 @@ def on_machine(definition, kinematics, frame):
     return {**definition, "machine": {"kinematics": kinematics.to_dict(), "frame": frame}}
 
 
-def _ends(axis, kinematics, frame):
-    """Whether the joint that turns the part about ``axis`` (setup coordinates) has an end."""
+def _room(axis, kinematics, frame, rotary_rad):
+    """How far the joint that turns the part about ``axis`` (setup coordinates) turns back and on from ``rotary_rad``, in
+    the axis's own angle; None where it has no end, or no joint does. An operation leaves the axis where it finds it, so
+    every operation of a setup has the same."""
 
-    def along(a, b):
-        return abs(sum(x * y for x, y in zip(a, b)))
+    def turned(v, about, by):
+        size = math.sqrt(sum(x * x for x in about))
+        k = [x / size for x in about]
+        cos, sin, along = math.cos(by), math.sin(by), sum(x * y for x, y in zip(k, v))
+        cross = (k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2], k[0] * v[1] - k[1] * v[0])
+        return [cos * v[i] + sin * cross[i] + (1 - cos) * along * k[i] for i in range(3)]
 
     way = [sum(frame[name][k] * v for name, v in zip("xyz", axis["direction"])) for k in range(3)]  # in the part
     placed = kinematics.part_to_machine
-    way = [sum(getattr(placed, name)[k] * v for name, v in zip("xyz", way)) for k in range(3)]  # on the machine
-    joints = [j for j in kinematics.joints if j.side == "work"]
-    # The joint that lies along it with every other at zero; where none does, any of them may be the one.
-    joints = [j for j in joints if along(j.axis, way) > (1 - 1e-6) * along(j.axis, j.axis) ** 0.5] or joints
-    return any(j.travel_deg is not None for j in joints)
+    way = [sum(getattr(placed, name)[k] * v for name, v in zip("xyz", way)) for k in range(3)]  # on its table at zero
+    # From the workpiece down: what a joint carries turns with it.
+    for joint, start in reversed([(j, q) for j, q in zip(kinematics.joints, rotary_rad) if j.side == "work"]):
+        along = sum(a * b for a, b in zip(joint.axis, way)) / math.sqrt(sum(a * a for a in joint.axis))
+        if abs(along) > 1 - 1e-9:
+            if joint.travel_deg is None:
+                return None
+            # The axis's angle grows as the joint does where the two point the same way (RotaryAxis: against the right
+            # hand, as the tool goes round a part that turns with it).
+            ends = [math.copysign(1, along) * (math.radians(v) - start) for v in joint.travel_deg]
+            return [min(0.0, *ends), max(0.0, *ends)]
+        way = turned(way, joint.axis, start)
+    return None
 
 
 @dataclass(frozen=True)

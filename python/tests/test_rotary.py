@@ -233,15 +233,16 @@ class RoundTheBar(unittest.TestCase):
         # there. So the 2 mm all round are gone to within the comparison's millimetre.
         self.assertNotEqual(check["residual"]["assessment"], "definite_excess")
 
-    def turned(self, operations, tool, **travel):
-        """How far each operation leaves the axis turned, and the least and the most on its way, on a table so made."""
+    def turned(self, operations, tool, start_deg=0.0, **travel):
+        """How far each operation leaves the axis turned, and the least and the most on its way, on a table so made that
+        starts there. The table's axis points against the operations', so it turns on as they go back."""
         joint = camlib.RotaryJoint("A", "work", (-1, 0, 0), (0, 0, 0), 5400, **travel)
         kinematics, frame = camlib.Kinematics((joint,), gauge_mm=(0, 0, 400)), asdict(camlib.WorkFrame())
-        spans = {}
+        start, spans = (math.radians(start_deg), 0.0), {}
         with Simulation(
             stock=camlib.DexelStockSpec((0, -12, -12), (12, 12, 12), 0.8),
             tools=(tool,),
-            operations=[on_machine(op.to_dict(), kinematics, frame) for op in operations],
+            operations=[on_machine(op.to_dict(), kinematics, frame, start) for op in operations],
             revision="1",
             initial_position_mm=(-5, 0, 40),
         ) as sim:
@@ -254,55 +255,63 @@ class RoundTheBar(unittest.TestCase):
                 spans[motion["operation"]] = (at, min(low, at), max(high, at))
         return spans
 
-    def test_an_axis_with_an_end_is_left_at_the_turn_it_was_found_at(self):
-        # What the axis turns, move by move: a table with an end has room for one turn (#829), so level after level, ring
-        # after ring and one operation after the other stay in it. On a table without an end all of it winds on.
+    def within(self, spans, least_deg, most_deg):
+        """Every operation leaves the axis where it found it and turns it no farther than it can."""
+        for name, (end, low, high) in spans.items():
+            with self.subTest(name, room=(least_deg, most_deg)):
+                self.assertAlmostEqual(end, 0, 9)
+                self.assertGreaterEqual(low, math.radians(least_deg) - 1e-9)
+                self.assertLessEqual(high, math.radians(most_deg) + 1e-9)
+
+    def test_work_round_an_axis_with_an_end_stays_within_its_travel(self):
+        # What the axis turns, move by move (#829): level after level, ring after ring and one operation after the other
+        # stay between its ends, whichever side of the start the room is on. On a table without an end all of it winds on.
         tool = end_mill(8)
         common = dict(CUT, tool=tool, surface=square_bar(10, 12), axis=AXIS, x_mm=(0, 12), floor_radius_mm=5)
         common |= dict(clearance_radius_mm=25)
         rough = dict(common, stock_radius_mm=17, stepdown_mm=2, stepover_mm=3)
-        part = (-1.0, 2.0)
-        operations = (
+        whole = (
             camlib.RotaryRoughing("rough", rows="along", **rough),
             camlib.RotaryFinishing("finish", stepover=camlib.PassDistance(3), pattern="along", **common),
-            camlib.RotaryRoughing("some", turn_deg=tuple(math.degrees(v) for v in part), **rough),
             camlib.RotaryRoughing("rings", **rough),
             camlib.RotaryRoughing("back", reverse=True, **rough),
             # Five rings and six: an odd number leaves the axis a turn on, an even one where it was.
             camlib.RotaryFinishing("five", stepover=camlib.PassDistance(3), pattern="rings", **common),
             camlib.RotaryFinishing("six", stepover=camlib.PassDistance(2.4), pattern="rings", reverse=True, **common),
         )
-        turn, back = (0, math.tau), (-math.tau, 0)
-        spans = self.turned(operations, tool, travel_deg=(-10, 370))
-        within = dict(rough=turn, finish=turn, some=part, rings=turn, back=back, five=turn, six=back)
-        for name, (least, most) in within.items():
-            with self.subTest(name):
-                end, low, high = spans[name]
-                self.assertAlmostEqual(end, 0, 9)
-                self.assertGreaterEqual(low, least - 1e-9)
-                self.assertLessEqual(high, most + 1e-9)
-                self.assertGreater(high - low, 0.9 * (most - least))
-        endless = self.turned((*operations[:2], *operations[3:]), tool, wraps=True)
+        part = camlib.RotaryRoughing("part", turn_deg=(40, 110), **rough)
+        for travel, start in (((-10, 370), 0), ((-10, 370), 360), ((-200, 200), 0)):
+            spans = self.turned((*whole, part), tool, start, travel_deg=travel)
+            self.within(spans, start - travel[1], start - travel[0])
+            for op in whole:
+                _, low, high = spans[op.id]
+                self.assertGreater(high - low, 0.9 * math.tau)
+        endless = self.turned(whole, tool, wraps=True)
         for name in ("rough", "rings", "five"):
             self.assertGreater(endless[name][2], 2 * math.tau)
         self.assertLess(endless["six"][1], -2 * math.tau)
         # The short way home: on to the whole turn, not back.
         self.assertAlmostEqual(endless["finish"][0], math.tau, 9)
+        # A helix has the turns it needs, or starts far enough back for them.
+        helix = camlib.RotaryFinishing("helix", stepover=camlib.PassDistance(3), **common)
+        self.within(self.turned((helix,), tool, travel_deg=(-1000, 3000)), -3000, 1000)
 
-    def test_wrapped_work_past_half_a_turn_is_left_the_way_it_came(self):
-        # Work 250 degrees round is reached the short way, 110 back, and so is the way out: not on to the whole turn.
+    def test_wrapped_work_is_reached_the_way_there_is_room(self):
+        # A pocket so many degrees round, from a start with room one way only: the short way where it is that one.
         tool, radius = end_mill(), 14
-        middle = math.radians(250) * radius
-        corners = [(2, middle - 5), (10, middle - 5), (10, middle + 5), (2, middle + 5)]
-        region = PlanarRegion("slot", (Component(Boundary.polygon(corners)),))
-        work = camlib.Pocket("slot", tool, region, 0, -3, 1.5, 2, clearance_z_mm=6, **CUT)
-        end, low, high = self.turned(
-            (camlib.Wrap(work, AXIS, radius, stock_radius_mm=17),), tool, travel_deg=(-185, 185)
-        )["slot"]
-        self.assertAlmostEqual(end, 0, 9)
-        self.assertLess(low, -math.radians(105))
-        self.assertGreater(low, -math.radians(140))
-        self.assertLess(high, 1e-9)
+        for degrees, start in ((250, 0), (110, 0), (250, 360), (110, 360)):
+            middle = math.radians(degrees) * radius
+            corners = [(2, middle - 5), (10, middle - 5), (10, middle + 5), (2, middle + 5)]
+            region = PlanarRegion("slot", (Component(Boundary.polygon(corners)),))
+            work = camlib.Pocket("slot", tool, region, 0, -3, 1.5, 2, clearance_z_mm=6, **CUT)
+            work = camlib.Wrap(work, AXIS, radius, stock_radius_mm=17)
+            for travel in ((-10, 370), (-10000, 10000)):
+                spans = self.turned((work,), tool, start, travel_deg=travel)
+                self.within(spans, start - travel[1], start - travel[0])
+                _, low, high = spans["slot"]
+                near = degrees if degrees < 180 else degrees - 360
+                want = near if travel[1] > 1000 else degrees - 360 if start == 0 else degrees
+                self.assertTrue(low <= math.radians(want) <= high, (degrees, start, travel, low, high))
 
 
 class DeeperThanTheFlutes(unittest.TestCase):

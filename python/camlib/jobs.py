@@ -1077,7 +1077,8 @@ class Job:
                 if rotary is not None:
                     from .multiaxis import on_machine
 
-                    definition = on_machine(definition, rotary.kinematics, frame)
+                    start = shared[len(compiled)]['rotary']['rotary_rad']
+                    definition = on_machine(definition, rotary.kinematics, frame, start)
                 id = _identifier(definition['id'])
                 from .limits import merged
 
