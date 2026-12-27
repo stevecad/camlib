@@ -2451,7 +2451,15 @@ wall; deviations are then from the wall with it.
 **Leads and links.** The cutter comes onto the wall and leaves it on an arc of
 `lead_radius_mm` through `lead_angle_deg` (at most 90), tangent to the cut, so
 it neither stops nor turns on the wall. On a closed wall the arc also follows
-the wall, and over a floor it stays level with the floor. A lead that cuts deeper than the tolerance is refused. Down to the
+the wall, and over a floor it stays level with the floor. A lead that cuts deeper than the tolerance is refused.
+
+In a `Setup` with `rotary=` a pass is parted where a rotary joint runs out,
+as on a table of one turn that goes all the way round a part. The tool leaves the
+wall there, by the same arc or straight off where the arc would cut into a wall
+that twists, the joint turns back, and the cut goes on at the same place
+(`rewinds` in the report). The certificate is for the parted cut.
+
+ Down to the
 lead and back up the tool moves along its own axis: down at feed inside the
 stock's box, and up at feed until the stock is shown clear of it
 ([Common parameters](#common-parameters)). It travels over the stock at
@@ -4113,9 +4121,7 @@ axes. In a `Setup` with `rotary=` the operation is smoothed for that
 machine, and its rotary joints are turned back before they run out: out of the
 way between two cuts, over the direction where the joint next to the work may
 turn to any angle. A cut that asks for more than the joint has left is broken
-there and goes on once it has turned back (`rewinds` in the report). An
-operation with a `max_turn_deg_mm` of its own is planned without the machine, so
-the post refuses it where a joint runs out. Machining limits (avoid areas, containment) are two-dimensional and
+there and goes on once it has turned back (`rewinds` in the report). Machining limits (avoid areas, containment) are two-dimensional and
 do not apply to a tool that leans: put clamps into `part`.
 
 ### The surface
@@ -4183,8 +4189,8 @@ and gives a steadier motion.
 **Smoothing.** `max_deviation_deg` lets smoothing move the axis by that much
 from where the field (and turning away) put it. On a known machine it is done
 in the rotary joints, until their declared rates and accelerations hold at
-the programmed feed; elsewhere until the axis turns no faster than
-`max_turn_deg_mm` along the path. What a limit still exceeds within the
+the programmed feed; elsewhere, and where the operation gives it, until the axis
+turns no faster than `max_turn_deg_mm` along the path. What a limit still exceeds within the
 allowance is met by the feed when the program is lowered for the machine
 (`steps_left_to_the_feed` in the report counts it). Near the direction where
 the tool stands along the outer rotary axis that joint has to swing far for

@@ -27,6 +27,53 @@ pub(super) struct Track {
     pub normals: Vec<Vec3>,
 }
 impl Track {
+    /// Parted where the joints of a machine run out between a pose and the one
+    /// before it: `parting` gives the shares of the way, of whose axes it is
+    /// told, where the first part ends and the second begins. Between two poses
+    /// the cut is the same with more of them on the way.
+    pub fn part(
+        &self,
+        at: usize,
+        parting: impl Fn(&dyn Fn(f64) -> Vec3) -> Result<Option<[f64; 2]>, String>,
+    ) -> Result<Option<[Self; 2]>, String> {
+        let (a, b) = (&self.poses[at - 1], &self.poses[at]);
+        let AxisLaw::Turn {
+            start,
+            about,
+            angle_rad,
+        } = turn_between(a.axis, b.axis)?
+        else {
+            return Ok(None);
+        };
+        let place = |s: f64| Pose {
+            tip: lerp(a.tip, b.tip, s),
+            axis: rotate(about, s * angle_rad, start),
+        };
+        let Some(share) = parting(&|s| place(s).axis)? else {
+            return Ok(None);
+        };
+        let far = |p: &Pose, q: &Pose| {
+            norm(sub(p.tip, q.tip)) > 1e-6 || angle_between(p.axis, q.axis) > 1e-9
+        };
+        let [mut first, mut rest] = [Self::default(), Self::default()];
+        for (pose, normal) in self.poses.iter().zip(&self.normals).take(at) {
+            first.push(*pose, *normal);
+        }
+        let ends = share.map(place);
+        let normal = unit(lerp(self.normals[at - 1], self.normals[at], share[0]))
+            .unwrap_or(self.normals[at]);
+        // A place on a pose is that pose, once.
+        if far(&ends[0], a) {
+            first.push(ends[0], normal);
+        }
+        rest.push(ends[1], normal);
+        let skip = usize::from(!far(&ends[1], b));
+        for (pose, normal) in self.poses.iter().zip(&self.normals).skip(at + skip) {
+            rest.push(*pose, *normal);
+        }
+        // Each has a way along the wall to come onto it by.
+        Ok((first.poses.len() > 1 && rest.poses.len() > 1).then_some([first, rest]))
+    }
     fn push(&mut self, pose: Pose, normal: Vec3) {
         self.poses.push(pose);
         self.normals.push(normal);
@@ -528,6 +575,32 @@ pub(super) fn patch(a: &[Vec3; 2], b: &[Vec3; 2], normal: Vec3, band: &Band) -> 
             band.band[1],
         ],
         span: [0., 1.],
+    }
+}
+
+/// Straight off the wall from one of a track's ends, the axis as it is there:
+/// where the cut is parted and the wall goes on, twisting, past the arc of a
+/// lead.
+pub(super) fn straight_off(
+    track: &Track,
+    end: usize,
+    by_mm: f64,
+    floor: Option<Vec3>,
+) -> Vec<Pose> {
+    let k = if end == 0 { 0 } else { track.poses.len() - 1 };
+    let (pose, n) = (track.poses[k], track.normals[k]);
+    let way = match floor {
+        Some(f) => unit(along(n, f, -dot(n, f) / dot(f, f))).unwrap_or(n),
+        None => n,
+    };
+    let off = Pose {
+        tip: along(pose.tip, way, by_mm),
+        axis: pose.axis,
+    };
+    if end == 0 {
+        vec![off, pose]
+    } else {
+        vec![pose, off]
     }
 }
 

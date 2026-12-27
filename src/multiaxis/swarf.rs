@@ -27,6 +27,7 @@ use crate::{
         WorkFrame,
     },
     pocket::ResidualStatus,
+    pose_lowering::room::Stand,
     stock::{CancelSignal, Stock, StockSpec},
     surface::{
         SurfaceMesh,
@@ -458,6 +459,10 @@ pub struct SwarfOperation<G = SurfaceMesh> {
     /// the walls alone.
     #[serde(default = "Option::default", skip_serializing_if = "Option::is_none")]
     pub part: Option<G>,
+    /// The machine it runs on: where one of its rotary joints runs out the cut
+    /// is parted, and goes on once the joint has turned back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<Box<super::finish::AxisMachine>>,
     /// How deep the proof lets the cutter come into the part (the wall's
     /// certified deviation is added on the wall itself).
     pub gouge_tolerance_mm: f64,
@@ -525,6 +530,7 @@ impl<G> SwarfOperation<G> {
             lead_radius_mm: self.lead_radius_mm,
             lead_angle_deg: self.lead_angle_deg,
             part: self.part.map(f).transpose()?,
+            machine: self.machine,
             gouge_tolerance_mm: self.gouge_tolerance_mm,
             holder_clearance_mm: self.holder_clearance_mm,
             approach_mm: self.approach_mm,
@@ -557,6 +563,8 @@ pub struct SwarfReport {
     pub walls: usize,
     pub closed: bool,
     pub passes: usize,
+    /// Times a pass was parted because a rotary joint had to turn back.
+    pub rewinds: usize,
     /// Poses along the wall, all passes together.
     pub stations: usize,
     pub fit: SwarfFit,
@@ -588,7 +596,8 @@ pub struct SwarfReport {
     pub machining_scope: &'static str,
 }
 
-/// A wall laid out for the cutter, one track for each depth.
+/// A wall laid out for the cutter, one track for each depth, or more where the
+/// machine's joints run out in it.
 struct Laid {
     rulings: Vec<[Vec3; 2]>,
     closed: bool,
@@ -599,6 +608,10 @@ struct Laid {
     ruled_error_mm: f64,
     deviation: [f64; 2],
     leads: Vec<[Vec<Pose>; 2]>,
+    rewinds: usize,
+    /// The axes to turn through on the way to each track, and home after the
+    /// last, where the shortest way leaves the joints without the travel.
+    ways: Vec<Option<Vec<Vec3>>>,
 }
 
 pub struct SwarfPlan {
@@ -710,6 +723,14 @@ impl Travel {
         let top = self.max[2] + self.margin + self.dip_between(from.axis[2], to.axis[2]);
         top.max(self.clearance_z).max(from.tip[2]).max(to.tip[2])
     }
+    /// The same by way of these axes, the last of them the other place's.
+    fn over_by(&self, course: &mut Course, to: Pose, by: Option<&[Vec3]>) {
+        for axis in by.map_or(&[][..], |axes| &axes[..axes.len() - 1]) {
+            let tip = course.at.tip;
+            self.over(course, Pose { tip, axis: *axis });
+        }
+        self.over(course, to);
+    }
     /// From one place outside the stock's box to another, over its top.
     fn over(&self, course: &mut Course, to: Pose) {
         let from = course.at;
@@ -773,7 +794,8 @@ impl SwarfPlan {
             geometric_residual_status: ResidualStatus::Pending,
             walls: op.walls.len(),
             closed: laid.closed,
-            passes: laid.tracks.len(),
+            passes: laid.tracks.len() - laid.rewinds,
+            rewinds: laid.rewinds,
             stations: laid.tracks.iter().map(|t| t.poses.len()).sum(),
             fit: op.fit,
             deviation_mm: laid.deviation,
@@ -1137,7 +1159,20 @@ fn lay(
             .collect()
     };
     let mut deviation = [f64::INFINITY, f64::NEG_INFINITY];
-    let mut leads = vec![];
+    let mut leads: Vec<[Vec<Pose>; 2]> = vec![];
+    let mut parted: Vec<Track> = vec![];
+    let mut ways = vec![];
+    let mut rewinds = 0;
+    let machine = op.machine.as_ref().map(|m| m.room()).transpose()?.flatten();
+    let mut stand = machine.as_ref().map(|(_, stand, _)| stand.clone());
+    let mut from = Z;
+    // The tool turns above the stock, the shortest way from one to the other.
+    let swing = |_: Vec3, to: Vec3| Some(vec![to]);
+    let allowed = op.wall_tolerance_mm - whole.error_mm;
+    let floor = match &op.end {
+        SwarfEnd::Floor { normal, .. } => Some(*normal),
+        SwarfEnd::Foot { .. } => None,
+    };
     for (band, track) in bands.iter().zip(&tracks) {
         let patches = patches(band);
         let found = Sweep::new(body, &[&track.poses])?.certify(
@@ -1146,29 +1181,84 @@ fn lay(
             resolution,
             cancel,
         )?;
-        let pair = path::leads(
-            track,
-            closed,
-            op.lead_radius_mm,
-            op.lead_angle_deg.to_radians(),
-            share_mm,
-            match &op.end {
-                SwarfEnd::Floor { normal, .. } => Some(*normal),
-                SwarfEnd::Foot { .. } => None,
-            },
-        )?;
-        let deepest = Sweep::new(body, &[&pair[0], &pair[1]])?
-            .deepest(&patches, -found[0], resolution, cancel)?;
-        let allowed = op.wall_tolerance_mm - whole.error_mm;
+        let arcs = |track: &Track, closed: bool| {
+            let angle = op.lead_angle_deg.to_radians();
+            path::leads(track, closed, op.lead_radius_mm, angle, share_mm, floor)
+        };
+        let depth = |leads: &[&[Pose]]| {
+            Sweep::new(body, leads)?.deepest(&patches, -found[0], resolution, cancel)
+        };
+        let pair = arcs(track, closed)?;
+        let mut deepest = depth(&[&pair[0], &pair[1]])?;
         if deepest > allowed && -found[0] <= allowed {
             return Err(format!(
                 "coming onto the wall or leaving it on a lead of radius {} mm the cutter cuts {deepest:.4} mm into it, and {} mm is allowed; use a smaller lead_radius_mm or lead_angle_deg",
                 op.lead_radius_mm, op.wall_tolerance_mm
             ));
         }
+        // Where the cut is parted the axis stays as it is on the way on and
+        // off: it is at the end of a joint's travel. By the arc, or straight
+        // off where a wall that twists would be cut by it.
+        let off_at = |track: &Track, end: usize| -> Result<(Vec<Pose>, f64), String> {
+            let arc = std::mem::take(&mut arcs(track, false)?[end]);
+            let cuts = depth(&[&arc])?;
+            if cuts <= allowed {
+                return Ok((arc, cuts));
+            }
+            let straight = path::straight_off(track, end, op.lead_radius_mm, floor);
+            let cuts = depth(&[&straight])?;
+            Ok((straight, cuts))
+        };
+        let route = |from: Vec3, stand: &Option<Stand>, track: &Track, pair: &[Vec<Pose>; 2]| {
+            let (Some((room, ..)), Some(stand)) = (&machine, stand) else {
+                return Ok(None);
+            };
+            let poses = pair[0].iter().chain(&track.poses).chain(&pair[1]);
+            let axes: Vec<Vec3> = poses.map(|p| p.axis).collect();
+            room.route(from, stand, &axes, None, swing)
+        };
+        let mut next = Some((track.clone(), pair));
+        while let Some((mut track, mut pair)) = next.take() {
+            let mut way = route(from, &stand, &track, &pair)?;
+            let onto = pair[0].len();
+            let last = onto + track.poses.len();
+            if let (Some((room, ..)), Some(found)) = (&machine, &way)
+                && (onto + 1..last + pair[1].len()).contains(&found.follows)
+            {
+                if found.follows >= last {
+                    // They run out on the way off the wall alone.
+                    let (off, cuts) = off_at(&track, 1)?;
+                    if cuts <= allowed {
+                        (pair[1], deepest) = (off, deepest.max(cuts));
+                    }
+                } else if let Some([first, second]) = track.part(found.follows - onto, |axis| {
+                    room.parting(&found.stand, |s| Ok(Some(axis(s))), swing)
+                })? {
+                    let ((off, one), (on, other)) = (off_at(&first, 1)?, off_at(&second, 0)?);
+                    if one.max(other) <= allowed {
+                        deepest = deepest.max(one).max(other);
+                        rewinds += 1;
+                        let away = std::mem::replace(&mut pair[1], off);
+                        track = first;
+                        next = Some((second, [on, away]));
+                    }
+                }
+                way = route(from, &stand, &track, &pair)?;
+            }
+            // Where there is no way the post names the place.
+            from = pair[1].last().map_or(from, |p| p.axis);
+            let (by, at) = way.map_or((None, None), |r| (r.by, Some(r.stand)));
+            stand = at;
+            ways.push(by);
+            parted.push(track);
+            leads.push(pair);
+        }
         deviation[0] = deviation[0].min(found[0]).min(-deepest);
         deviation[1] = deviation[1].max(found[1]);
-        leads.push(pair);
+    }
+    if let (Some((room, _, start)), Some(stand)) = (&machine, &stand) {
+        let home = room.route(from, stand, &[Z], Some(*start), swing)?;
+        ways.push(home.and_then(|r| r.by));
     }
     deviation[0] -= whole.error_mm;
     deviation[1] += whole.error_mm;
@@ -1176,7 +1266,9 @@ fn lay(
     Ok(Laid {
         uncut_mm,
         closed,
-        tracks,
+        tracks: parted,
+        rewinds,
+        ways,
         corners,
         wall_error_mm: whole.error_mm,
         ruled_error_mm: whole.ruled_error_mm,
@@ -1216,11 +1308,11 @@ fn drive(
         let end = |p: &Pose| along(p.tip, p.axis, height);
         op.feed_mm_min * tip / tip.max(norm(sub(end(to), end(from))))
     };
-    for (track, [onto, away]) in laid.tracks.iter().zip(&laid.leads) {
+    for ((track, [onto, away]), by) in laid.tracks.iter().zip(&laid.leads).zip(&laid.ways) {
         let (Some(first), Some(last)) = (onto.first(), away.last()) else {
             return Err("a pass has no leads".into());
         };
-        travel.over(&mut course, travel.out(first));
+        travel.over_by(&mut course, travel.out(first), by.as_deref());
         course.go(MoveKind::Plunge, *first, Some(op.plunge_mm_min));
         let lead = onto.iter().map(|p| (MoveKind::Lead, p));
         let cut = track.poses.iter().map(|p| (MoveKind::Cut, p));
@@ -1237,7 +1329,8 @@ fn drive(
         axis: Z,
     };
     end.tip[2] = travel.height(&course.at, &end);
-    travel.over(&mut course, end);
+    let home = laid.ways.get(laid.tracks.len()).and_then(Option::as_deref);
+    travel.over_by(&mut course, end, home);
     Ok(course)
 }
 

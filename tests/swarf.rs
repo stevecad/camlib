@@ -551,6 +551,7 @@ fn operation(walls: Vec<SwarfWall>) -> SwarfOperation {
         lead_radius_mm: 2.,
         lead_angle_deg: 90.,
         part: None,
+        machine: None,
         gouge_tolerance_mm: 0.01,
         holder_clearance_mm: 0.5,
         approach_mm: 2.,

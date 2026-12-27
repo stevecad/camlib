@@ -342,17 +342,16 @@ def _operation(op, kind):
 
 
 def on_machine(definition, kinematics, frame, rotary_rad):
-    """An operation's definition for the machine its setup runs on. A five-axis one is smoothed for it and turns its rotary
-    joints back before they run out, unless it states a machine or a turn limit of its own. Work round an axis is told how far the machine's axis turns from where the setup
-    starts it, when it has an end (``axis_room_rad``). Any other operation is as it is. ``frame`` places the setup's
-    coordinates in the part, ``rotary_rad`` is where its rotary joints start."""
+    """An operation's definition for the machine its setup runs on. A five-axis one turns its rotary joints back before
+    they run out, and a finish or a contour is smoothed for them unless it states a turn limit of its own; one that states
+    a machine keeps that. Work round an axis is told how far the machine's axis turns from where the setup starts it, when
+    it has an end (``axis_room_rad``). Any other operation is as it is. ``frame`` places the setup's coordinates in the
+    part, ``rotary_rad`` is where its rotary joints start."""
     kind = definition.get("kind")
     if kind in ("rotary_rough", "rotary_finish", "wrap"):
         room = _room(definition["axis"], kinematics, frame, rotary_rad)
         return definition if room is None else {**definition, "axis_room_rad": room}
-    if kind not in ("multiaxis_finish", "multiaxis_contour"):
-        return definition
-    if "machine" in definition or "max_turn_deg_mm" in definition:
+    if kind not in ("multiaxis_finish", "multiaxis_contour", "swarf") or "machine" in definition:
         return definition
     machine = {"kinematics": kinematics.to_dict(), "frame": frame, "rotary_rad": list(rotary_rad)}
     return {**definition, "machine": machine}

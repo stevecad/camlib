@@ -97,7 +97,9 @@ class Definitions(unittest.TestCase):
         self.assertEqual(placed, {"kinematics": machine.to_dict(), "frame": frame, "rotary_rad": [0.0, 0.0]})
         # What the operation says itself stands.
         own = finish(max_turn_deg_mm=2).to_dict()
-        self.assertIs(on_machine(own, machine, frame, (0.0, 0.0)), own)
+        self.assertEqual(on_machine(own, machine, frame, (0.0, 0.0)), {**own, "machine": placed})
+        stated = {**own, "machine": {"kinematics": machine.to_dict()}}
+        self.assertIs(on_machine(stated, machine, frame, (0.0, 0.0)), stated)
         self.assertEqual(on_machine({"kind": "drilling"}, machine, frame, (0.0, 0.0)), {"kind": "drilling"})
 
 

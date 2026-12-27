@@ -32,13 +32,13 @@ def example(name):
     return module
 
 
-def trunnion(part, travel_deg=None):
+def trunnion(part, travel_deg=None, tilt_deg=(-30, 120)):
     """A cradle A along X 50 mm under the part's zero, carrying a table C, without an end unless it is given a travel;
     ``part`` is where that zero is on it."""
     turns = dict(wraps=True) if travel_deg is None else dict(travel_deg=travel_deg)
     kinematics = camlib.Kinematics(
         (
-            camlib.RotaryJoint("A", "work", (-1, 0, 0), (0, 0, -50), 3000, travel_deg=(-30, 120)),
+            camlib.RotaryJoint("A", "work", (-1, 0, 0), (0, 0, -50), 3000, travel_deg=tilt_deg),
             camlib.RotaryJoint("C", "work", (0, 0, -1), (0, 0, 0), 6000, **turns),
         ),
         part_to_machine=camlib.WorkFrame(part),
@@ -167,6 +167,56 @@ def swarf_job():
     # Deeper than the tolerance of the part the cut goes only where it is certified to: into the wall.
     part = camlib.SolidCheck("block", "1", mesh, tolerance_mm=0.8, gouge_tolerance_mm=0.025)
     return five_axis_job("swarf", operation, stock, (-10, -10, 40), part, (-20, 0, 0))
+
+
+def post_job(turned):
+    """A post whose four walls lean in, and twist: a square of 20 mm at the foot, one of 16 turned by so many degrees at
+    the head, 15 mm up. Its side is cut in one pass all the way round."""
+
+    def corner(half, turn, k):
+        a = math.radians(turn + 90 * k - 135)
+        return half * math.sqrt(2) * math.cos(a), half * math.sqrt(2) * math.sin(a)
+
+    feet, heads = (
+        [(*corner(half, turn, k), z) for k in range(4)] for half, turn, z in ((10, 0, 0.0), (8, turned, 15.0))
+    )
+    n = 6
+
+    def at(k, i, j):
+        """Place i along wall k and j up it, of n each: the straight mixture of its corners."""
+        near, far = ([a + j / n * (b - a) for a, b in zip(feet[c % 4], heads[c % 4])] for c in (k, k + 1))
+        return tuple(a + i / n * (b - a) for a, b in zip(near, far))
+
+    mesh = []
+    for k in range(4):
+        for i in range(n):
+            for j in range(n):
+                a, b, c, d = at(k, i, j), at(k, i + 1, j), at(k, i + 1, j + 1), at(k, i, j + 1)
+                mesh += [(a, b, c), (a, c, d)]
+            mesh += [(at(k, i + 1, 0), at(k, i, 0), (0.0, 0.0, 0.0)), (at(k, i, n), at(k, i + 1, n), (0.0, 0.0, 15.0))]
+    # A cell's two facets leave the wall by a quarter of its twist: 1 / 6 / 6 / 4 mm at 3 degrees.
+    mesh = camlib.SurfaceMesh(tuple(mesh), 0.008)
+    walls = tuple(
+        camlib.GuideWall(foot=(Line(feet[k], feet[(k + 1) % 4]),), head=(Line(heads[k], heads[(k + 1) % 4]),))
+        for k in range(4)
+    )
+    operation = camlib.Swarf(
+        "sides",
+        swarf.mill(diameter=10, flute_length=25),
+        walls,
+        side="right",
+        direction="conventional",
+        wall_tolerance_mm=0.06,
+        lead_radius_mm=3,
+        clearance_z_mm=25,
+        part=mesh,
+        tool_number=1,
+        length_register=1,
+        **dict(swarf.CUT, gouge_tolerance_mm=0.02),
+    )
+    stock = camlib.DexelStockSpec((-12, -12, 0), (12, 12, 15), cell_size_mm=0.5)
+    part = camlib.SolidCheck("post", "1", mesh, tolerance_mm=0.8, gouge_tolerance_mm=0.025)
+    return five_axis_job("post", operation, stock, (-15, -15, 40), part, (0, 0, 0))
 
 
 # docs/multi-axis.md (8.8) for that wall and a cutter of radius 5 square to its middle: the rulings turn by
@@ -344,29 +394,65 @@ class FiveAxisJob(unittest.TestCase):
         # in one place only. The program reads back as planned, inside the travel, and the dome is whole.
         job = dome_job()
         (setup,) = job.setups
-        for travel in ((-180, 180), (0, 360), (-100, 270), (-249, 111), (-360, 360)):
-            for one_way in (True, False):
-                with self.subTest(travel=travel, one_way=one_way):
-                    operation = replace(setup.operations[0].operation, one_way=one_way)
-                    turned = replace(
-                        setup,
-                        operations=(camlib.OperationNode(operation, sources=()),),
-                        rotary=trunnion((0, 0, 0), travel),
-                    )
-                    again = replace(job, setups=(turned,))
-                    machine = control(again)
-                    self.released(again, machine)
-                    # Every place of the cap is as near a ball as on the table without an end.
-                    centres = [
-                        [t + 3 * a for t, a in zip(tip, axis)]
-                        for m in self.decoded(again, machine)
-                        for tip, axis in poses(turned.rotary.kinematics, m, 4)
-                    ]
-                    for x in range(-4, 5, 2):
-                        for y in range(-4, 5, 2):
-                            top = [x, y, math.sqrt(40**2 - x * x - y * y) + parts.CENTRE]
-                            left = min(math.dist(top, c) for c in centres) - 3
-                            self.assertLess(left, 0.06, (x, y))
+        # An operation with a turn limit of its own is smoothed to that, on the same machine.
+        # A cradle that tilts back by 5 degrees only runs out as well, now and then beside the table's own end.
+        for travel, tilt, values in (
+            ((-180, 180), (-30, 120), dict(one_way=True)),
+            ((-249, 111), (-30, 120), dict(one_way=False)),
+            ((0, 360), (-30, 120), dict(max_turn_deg_mm=4)),
+            ((-33, 327), (-5, 120), dict(one_way=False, link_within_mm=3)),
+        ):
+            with self.subTest(travel=travel, **values):
+                operation = replace(setup.operations[0].operation, **values)
+                turned = replace(
+                    setup,
+                    operations=(camlib.OperationNode(operation, sources=()),),
+                    rotary=trunnion((0, 0, 0), travel, tilt),
+                )
+                again = replace(job, setups=(turned,))
+                machine = control(again)
+                self.released(again, machine)
+                # Every place of the cap is as near a ball as on the table without an end.
+                centres = [
+                    [t + 3 * a for t, a in zip(tip, axis)]
+                    for m in self.decoded(again, machine)
+                    for tip, axis in poses(turned.rotary.kinematics, m, 4)
+                ]
+                for x in range(-4, 5, 2):
+                    for y in range(-4, 5, 2):
+                        top = [x, y, math.sqrt(40**2 - x * x - y * y) + parts.CENTRE]
+                        left = min(math.dist(top, c) for c in centres) - 3
+                        self.assertLess(left, 0.06, (x, y))
+
+    def test_walls_all_the_way_round_are_parted_where_the_table_runs_out(self):
+        # On a table without an end one pass goes right round and a lead's length on. One with an end has not always the
+        # room for that: the cut is parted at the end of its travel and goes on at the same place.
+        # Walls that only lean hold C still, on this table at its very end along one of them.
+        for twist, travel, times in ((0, None, 0), (0, (0, 360), 1), (0, (-50, 310), 1), (3, (-180, 180), 1)):
+            with self.subTest(twist=twist, travel=travel):
+                job = post_job(twist)
+                (setup,) = job.setups
+                again = replace(job, setups=(replace(setup, rotary=trunnion((0, 0, 0), travel)),))
+                reports = []
+                with again.regenerate(os.environ.get("CAMLIB_TEST_ENGINE")) as run:
+                    for u in run:
+                        if getattr(u.update, "stage", None) == "end":
+                            reports.append(u.update.report)
+                (report,) = reports
+                self.assertEqual((report["closed"], report["passes"], report["rewinds"]), (True, 1, times))
+                self.assertGreaterEqual(report["deviation_mm"][0], -0.06)
+                machine = control(again)
+                program = self.released(again, machine)
+                (allowed,) = program.material["deviations"]
+                self.assertEqual(allowed["operation"], "sides")
+                # All of every wall is cut: no place of it is farther from the flank than the operation allows.
+                kinematics = again.setups[0].rotary.kinematics
+                way = [p for m in self.decoded(again, machine) for p in poses(kinematics, m, 8)]
+                wall = [t for t in setup.operations[0].operation.part.triangles if all(0.01 < p[2] < 14.99 for p in t)]
+                for t in wall[::7]:
+                    middle = [sum(p[k] for p in t) / 3 for k in range(3)]
+                    off = min(from_axis(middle, pose) for pose in way) - 5
+                    self.assertTrue(-0.07 <= off <= 0.08, (middle, off))
 
 
 if __name__ == "__main__":
