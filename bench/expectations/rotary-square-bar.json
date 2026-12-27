@@ -2,35 +2,35 @@
   "name": "rotary-square-bar",
   "operations": {
     "finish": {
-      "air_cut_mm": 56.992,
+      "air_cut_mm": 57.362,
       "cut_mm": 1402.552,
-      "cycle_seconds_exact_stop": 210.96,
-      "cycle_seconds_tangent": 210.96,
+      "cycle_seconds_exact_stop": 211.463,
+      "cycle_seconds_tangent": 211.463,
       "link_mm": 0.0,
-      "moves": 4227,
+      "moves": 4228,
       "plunges": 1,
-      "rapid_mm": 14.54,
-      "removed_mm3": 1810.467,
+      "rapid_mm": 54.54,
+      "removed_mm3": 1780.945,
       "retracts": 2
     },
     "rough": {
-      "air_cut_mm": 1278.799,
-      "cut_mm": 4872.172,
-      "cycle_seconds_exact_stop": 659.217,
-      "cycle_seconds_tangent": 641.325,
+      "air_cut_mm": 2198.084,
+      "cut_mm": 4872.079,
+      "cycle_seconds_exact_stop": 658.519,
+      "cycle_seconds_tangent": 640.627,
       "link_mm": 0.0,
-      "moves": 3454,
+      "moves": 3429,
       "plunges": 7,
-      "rapid_mm": 328.364,
-      "removed_mm3": 4444.131,
-      "retracts": 127
+      "rapid_mm": 351.005,
+      "removed_mm3": 4473.653,
+      "retracts": 107
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 870.177,
-    "cycle_seconds_tangent": 852.285,
+    "cycle_seconds_exact_stop": 869.981,
+    "cycle_seconds_tangent": 852.09,
     "material": null,
-    "moves": 7681,
+    "moves": 7657,
     "post_error": null,
     "posted_blocks": 7754
   }
