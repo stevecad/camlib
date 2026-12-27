@@ -4377,11 +4377,13 @@ plunge, or with `ramp_angle_deg` down a ramp to and fro along the row; the few
 places where the part climbs steeper than the ramp are plunged and counted
 (`plunged_entries`).
 
-Rows along the axis, and any work given a part of the turn, stay within that
-turn: a level goes round the other way than the one before, and the operation
-ends at the turn it began at, so an axis with an end (a trunnion, a table with
-a cable) that has the room for one turn has it for every level and for the
-operations after. Whole rings and a helix wind on.
+On a machine whose axis turns only so far (`RotaryJoint.travel_deg`; a job
+knows it from its setup's `rotary=`), rows along the axis and work given a part
+of the turn stay within that turn: a level goes round the other way than the
+one before, and the operation ends at the turn it began at, so an axis that has
+the room for one turn has it for every level and for the operations after. An
+axis without an end takes the short way every time. Whole rings and a helix
+wind on.
 
 ### Rotary finishing: `RotaryFinishing`
 

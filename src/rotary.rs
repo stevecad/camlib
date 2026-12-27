@@ -246,6 +246,8 @@ pub(crate) struct Writer {
     next_id: u64,
     position: Vec3,
     pub(crate) at: Station,
+    /// The machine's axis turns only so far (`home`).
+    pub(crate) ends: bool,
     out: VecDeque<Motion>,
 }
 impl Writer {
@@ -277,6 +279,7 @@ impl Writer {
             next_id: first_id,
             position: initial,
             at,
+            ends: false,
             out: VecDeque::new(),
         })
     }
@@ -384,10 +387,10 @@ impl Writer {
     ) -> Result<(), String> {
         self.go(Station { r, ..self.at }, kind, feed)
     }
-    /// The tool back along the setup's +Z over the axis, no lower than `clear`.
-    /// Work within one turn goes back the way it came, so it leaves the axis
-    /// at the turn it found it at: a rotary axis with an end then has the same
-    /// room for whatever comes next. Work that wound on takes the short way.
+    /// The tool back along the setup's +Z over the axis, the short way round
+    /// and no lower than `clear`. An axis with an end goes back the way it came
+    /// when it was within one turn: it then stands at the turn it was found
+    /// at, with the same room for whatever comes next.
     pub(crate) fn home(&mut self, clear: f64) -> Result<(), String> {
         if self.at.r < clear {
             self.radial(clear, MoveKind::Rapid, None)?;
@@ -395,7 +398,7 @@ impl Writer {
         let up = self.axis.up()?;
         let wound = (self.at.turn - up) / TAU;
         // Rounding of a whole turn is a whole turn.
-        let turns = if wound.abs() < 1. - 1e-9 {
+        let turns = if self.ends && wound.abs() < 1. - 1e-9 {
             0.
         } else {
             wound.round()
@@ -890,6 +893,11 @@ pub struct RotaryFinishOperation<G = SurfaceMesh> {
     pub tool_number: u32,
     pub length_register: u32,
     pub coolant: Coolant,
+    /// The machine's axis turns only so far (a job says it from its machine):
+    /// work within a turn stays in it and leaves the axis at the turn it found
+    /// it at.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub axis_ends: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<crate::limits::Limits>,
 }
@@ -920,6 +928,7 @@ impl<G> RotaryFinishOperation<G> {
             tool_number: self.tool_number,
             length_register: self.length_register,
             coolant: self.coolant,
+            axis_ends: self.axis_ends,
             limits: self.limits,
         })
     }
@@ -972,6 +981,11 @@ pub struct RotaryRoughOperation<G = SurfaceMesh> {
     pub tool_number: u32,
     pub length_register: u32,
     pub coolant: Coolant,
+    /// The machine's axis turns only so far (a job says it from its machine):
+    /// work within a turn stays in it and leaves the axis at the turn it found
+    /// it at.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub axis_ends: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<crate::limits::Limits>,
 }
@@ -1005,6 +1019,7 @@ impl<G> RotaryRoughOperation<G> {
             tool_number: self.tool_number,
             length_register: self.length_register,
             coolant: self.coolant,
+            axis_ends: self.axis_ends,
             limits: self.limits,
         })
     }
@@ -1398,7 +1413,7 @@ impl RotaryFinishPlan {
         }
         .check(assembly)?;
         let axis = op.axis.prepare().map_err(|e| format!("{}: {e}", op.id))?;
-        let writer = Writer::new(
+        let mut writer = Writer::new(
             axis.clone(),
             &op.id,
             &op.tool,
@@ -1406,6 +1421,7 @@ impl RotaryFinishPlan {
             first_id,
             initial,
         )?;
+        writer.ends = op.axis_ends;
         let shape = Shape::new(
             &op.surface,
             assembly,
@@ -1895,7 +1911,7 @@ impl RotaryRoughPlan {
         )?;
         clears(&op.id, feed_radius, op.stock_radius_mm, "the stock")?;
         let axis = op.axis.prepare().map_err(|e| format!("{}: {e}", op.id))?;
-        let writer = Writer::new(
+        let mut writer = Writer::new(
             axis.clone(),
             &op.id,
             &op.tool,
@@ -1903,6 +1919,7 @@ impl RotaryRoughPlan {
             first_id,
             initial,
         )?;
+        writer.ends = op.axis_ends;
         starts_clear(&op.id, &writer, op.clearance_radius_mm)?;
         let shape = Shape::new(
             &op.surface,
@@ -2235,9 +2252,11 @@ impl RotaryRoughPlan {
         self.writer.go(first, MoveKind::Plunge, plunge)
     }
     fn cut_row(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
-        // Rows along the axis go round one way on one level and back on the
-        // next: a level begins beside where the last one ended.
-        let back = self.op.rows == RotaryRows::Along && self.report.levels.is_multiple_of(2);
+        // On an axis with an end rows along it go round one way on one level
+        // and back on the next: a level begins beside where the last one ended.
+        let back = self.op.axis_ends
+            && self.op.rows == RotaryRows::Along
+            && self.report.levels.is_multiple_of(2);
         let stations = self.at_level(if back {
             self.rows.len() - 1 - self.next
         } else {
@@ -2249,12 +2268,13 @@ impl RotaryRoughPlan {
             }
             // The same places, by the turn the tool is at.
             let at = self.writer.at;
-            // Whole rings wind on; every other row keeps to its own turn, which
-            // an axis with an end has room for.
-            let shift = if self.op.rows == RotaryRows::Rings && self.op.turn_rad.is_none() {
-                TAU * ((at.turn - stations[a].turn) / TAU).round()
-            } else {
+            // Whole rings wind on whatever the axis: one with an end has no room
+            // for them, and the post says so.
+            let rings = self.op.rows == RotaryRows::Rings && self.op.turn_rad.is_none();
+            let shift = if self.op.axis_ends && !rings {
                 0.
+            } else {
+                TAU * ((at.turn - stations[a].turn) / TAU).round()
             };
             let stretch: Vec<Station> = stations[a..=b]
                 .iter()
@@ -2523,7 +2543,8 @@ mod tests {
         assert_eq!(w.at.turn, -TAU);
         let end = last.unwrap().curve.end();
         assert!(end[1].abs() < 1e-9 && (end[2] - 35.).abs() < 1e-9);
-        // Within a turn it goes back the way it came, however far that is.
+        // On an axis with an end, back the way it came when within a turn.
+        w.ends = true;
         w.go(
             Station {
                 turn: w.at.turn + 5.,
