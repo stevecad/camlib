@@ -2071,9 +2071,11 @@ impl RotaryRoughPlan {
                 for k in 0..=count {
                     let x = x0 + (x1 - x0) * k as f64 / count as f64;
                     // Whole rings all run one way; parts of one to and fro.
-                    let back = if whole {
-                        // An axis with an end starts from the side it is on.
-                        op.reverse || far
+                    let back = if whole && op.axis_room_rad.is_some() {
+                        // From the side the axis is on.
+                        far
+                    } else if whole {
+                        op.reverse
                     } else {
                         (k % 2 == 1) != op.reverse
                     };
