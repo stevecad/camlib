@@ -271,8 +271,8 @@ class IndexedJob(unittest.TestCase):
     def machine(self, setup):
         header = setup.program_header()
         tools = tuple(
-            camlib.ToolSetting.for_tool(t, number=1, length_register=1, position_after_mm=header.initial_position_mm)
-            for t in header.tools
+            camlib.ToolSetting.for_tool(t, number=n, length_register=n, position_after_mm=header.initial_position_mm)
+            for n, t in enumerate(header.tools, 1)
         )
         return tools, dict(example("standalone_job").MACHINE, tool_change_position_mode="preserve_tip")
 
@@ -397,6 +397,55 @@ class IndexedJob(unittest.TestCase):
             made.post_program(**dict(options, on_replay=stop))
         with self.assertRaisesRegex(TimeoutError, "enough"):
             made.post_program(machine=machine, executable=engine(), on_operation=stop)
+
+    def test_a_finding_after_a_tool_comes_back_is_at_its_setups_move(self):
+        other = replace(MILL, id="other6")
+
+        def pass_at(id, tool, number, points, floor):
+            (x0, z0), (x1, z1) = points
+            moves = (
+                camlib.ToolpathMove("rapid", Line((x0, 0, z0), (x0, 0, floor))),
+                camlib.ToolpathMove("cut", Line((x0, 0, floor), (x1, 0, floor)), feed_mm_min=600),
+                camlib.ToolpathMove("rapid", Line((x1, 0, floor), (x1, 0, z1))),
+            )
+            return camlib.SuppliedToolpath(
+                id,
+                tool,
+                moves,
+                clearance_z_mm=30,
+                spindle_rpm=8000,
+                coolant="off",
+                tool_number=number,
+                length_register=number,
+            )
+
+        # The first tool leaves from Z 30 and comes back at Z 35, so the program is run in two stretches.
+        nodes = (
+            pass_at("one", MILL, 1, ((-5, 30), (45, 30)), 18),
+            pass_at("two", other, 2, ((45, 30), (-5, 35)), 17),
+            pass_at("three", MILL, 1, ((-5, 35), (45, 30)), 13),
+        )
+        made = job(frames=[FACES[0]], rotary=table())
+        setup = replace(
+            made.setups[0],
+            tools=(MILL, other),
+            operations=tuple(camlib.OperationNode(n, sources=()) for n in nodes),
+        )
+        made = replace(made, setups=(setup,))
+        machine = self.turning(made)
+        begun, moves = [], []
+        with self.assertRaises(ExportRefused) as refused:
+            made.post_program(
+                machine=machine,
+                accept={"unchecked_machine"},
+                executable=engine(),
+                on_replay=lambda s: (begun if s.update is None else moves).append(s.update),
+            )
+        self.assertEqual(len(begun), 2)
+        moves = [u for u in moves if isinstance(u, Update)]
+        self.assertEqual([m.motion["operation"] for m in moves], ["one"] * 3 + ["two"] * 3 + ["three"] * 3)
+        (found,) = [f for f in refused.exception.findings if f["status"] == "violation"]
+        self.assertEqual((found["setup"], found["completed"]), ("face0", 9))
 
     def test_one_program_turns_the_table_between_the_setups(self):
         made = job(rotary=table())

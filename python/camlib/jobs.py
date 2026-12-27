@@ -1415,7 +1415,13 @@ class Job:
         results, checked = self._replay(
             [(setup, config) for setup, _, _, config in rows], written, executable, on_replay, machine.rapid_mm_min
         )
-        findings = [dict(f, setup=r.setup) for r in results for f in r.findings] + machine_results(checked)
+        findings, moves = [], {}
+        for r in results:
+            # A setup's findings are at its own moves, however many stretches it was run in.
+            done = moves.get(r.setup, 0)
+            findings += [dict(f, setup=r.setup, completed=done + f['completed']) for f in r.findings]
+            moves[r.setup] = done + r.state.completed
+        findings += machine_results(checked)
         gate(findings, kinds)
         text = written.text
         if path is not None:
