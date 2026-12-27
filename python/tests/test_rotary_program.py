@@ -28,7 +28,19 @@ from camlib.machine import (
     ToolCalibration,
     ToolChangeRoute,
 )
-from camlib.motion import AxisJoints, AxisTurn, Dwell, Line, Motion, RotaryClamp, ToolChange, WorkFrame
+from camlib.motion import (
+    AxisJoints,
+    AxisTurn,
+    Dwell,
+    Line,
+    Motion,
+    Program,
+    RotaryClamp,
+    Spindle,
+    ToolChange,
+    WorkFrame,
+    WorkOffset,
+)
 from camlib.multiaxis_post import PoseBlock, RotaryGCodePost
 from camlib.post import PostEngine, RotarySetup, ToolSetting, post_setups
 from camlib.verification import StockContactOptions
@@ -620,6 +632,29 @@ class Brakes(unittest.TestCase):
             machine = lathe_or_mill(camlib.Kinematics((joint,)), words(wrapped=(False,)))
             with self.subTest(codes=codes), self.assertRaisesRegex(ValueError, 'clamp_codes'):
                 PostEngine(machine)
+
+
+class ToolChanges(unittest.TestCase):
+    def test_a_move_that_keeps_z_after_the_change_names_no_z(self):
+        # M6 sends Z to its home, machine 200. The table stands at 0 and the tool is 70 long, so its tip is at Z130.
+        # Every word commands its axis through the work offset, whose error would then count at the end of the travel.
+        machine = on_linuxcnc(tool_change_position_mode='z_home', tool_change_home_z_mm=200)
+        # A rounding off, as the planned start of a tilted setup is.
+        for z in (130, 130 + 1e-13):
+            moves = (
+                Motion(1, 'face', 'mill6', Line((0, 0, z), (10, 5, z)), None, 'rapid'),
+                Motion(2, 'face', 'mill6', Line((10, 5, z), (10, 5, 20)), None, 'rapid'),
+                Motion(3, 'face', 'mill6', Line((10, 5, 20), (20, 5, 20)), 600, 'cut'),
+            )
+            begin = (WorkOffset(1), ToolChange('mill6', 1, 1, (0, 0, 130)), Spindle(5000))
+            made = Program('part', 'r1', (MILL,), (0, 0, 130), (*begin, *moves), frame=WorkFrame())
+            lines = post_setups([(made, machine.rotary_setup)], machine).text.splitlines()
+            first = lines.index('G43 H1') + 1
+            with self.subTest(z=z):
+                self.assertEqual(
+                    [x for x in lines[first:] if x[:2] in ('G0', 'G1')][:3],
+                    ['G0 X10 Y5', 'G0 X10 Y5 Z20', 'G1 X20 Y5 Z20 F600'],
+                )
 
 
 class Records(unittest.TestCase):

@@ -1367,8 +1367,14 @@ class RotaryPost:
         if returned is not None:
             for line in [returned] if isinstance(returned, str) else returned:
                 self.emit(line)
-        self._placed = (False, False, False)
+        self._track_placed('block')
         return self._lines[:]
+
+    def _track_placed(self, name, held=()):
+        super()._track_placed(name, held)
+        if name == 'on_begin':
+            # The program itself goes to where its first setup starts, by words.
+            self._placed = (False, False, False)
 
     def on_tool_change(self, event):
         """The change alone: the length offset belongs to the mode the moves are written in."""
@@ -2588,7 +2594,16 @@ class RotaryPostEngine(PostEngine):
     def _through_hook(self, source, mapped, interval):
         """A move written by the control's three-axis post: ``mapped`` is the plan in the program's words."""
         d, post = self.decoder, self.post
-        post.position_mm = d.position
+        post.position_mm = here = d.position
+        if self.mode != 'joints':
+            # The words are not the machine's own axes.
+            post._placed = (False, False, False)
+        c, placed = mapped.curve, post._placed
+        if any(placed) and isinstance(c, Line):
+            # An axis still where the tool change put it, and kept there by this move, gets no word (GCodePost.on_motion);
+            # the setup's frame gives the plan's coordinate a rounding off.
+            held = [k and abs(a - b) <= _SAME for k, a, b in zip(placed, c.end, here)]
+            mapped = replace(mapped, curve=Line(c.start, tuple(b if k else a for k, a, b in zip(held, c.end, here))))
         post.source_event, post.source_fraction = mapped, interval
         post._operation = source.operation
         lines = post._call('on_motion', mapped)
