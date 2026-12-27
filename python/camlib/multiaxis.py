@@ -342,13 +342,32 @@ def _operation(op, kind):
 
 
 def on_machine(definition, kinematics, frame):
-    """An operation's definition smoothed for the machine its setup runs on, unless it states one or a turn limit of its
-    own; any other operation as it is. ``frame`` places the setup's coordinates in the part."""
-    if definition.get("kind") not in ("multiaxis_finish", "multiaxis_contour"):
+    """An operation's definition for the machine its setup runs on. A five-axis one is smoothed for it, unless it states a
+    machine or a turn limit of its own. Work round an axis is told when the machine's axis turns only so far
+    (``axis_ends``). Any other operation is as it is. ``frame`` places the setup's coordinates in the part."""
+    kind = definition.get("kind")
+    if kind in ("rotary_rough", "rotary_finish", "wrap"):
+        return {**definition, "axis_ends": True} if _ends(definition["axis"], kinematics, frame) else definition
+    if kind not in ("multiaxis_finish", "multiaxis_contour"):
         return definition
     if "machine" in definition or "max_turn_deg_mm" in definition:
         return definition
     return {**definition, "machine": {"kinematics": kinematics.to_dict(), "frame": frame}}
+
+
+def _ends(axis, kinematics, frame):
+    """Whether the joint that turns the part about ``axis`` (setup coordinates) has an end."""
+
+    def along(a, b):
+        return abs(sum(x * y for x, y in zip(a, b)))
+
+    way = [sum(frame[name][k] * v for name, v in zip("xyz", axis["direction"])) for k in range(3)]  # in the part
+    placed = kinematics.part_to_machine
+    way = [sum(getattr(placed, name)[k] * v for name, v in zip("xyz", way)) for k in range(3)]  # on the machine
+    joints = [j for j in kinematics.joints if j.side == "work"]
+    # The joint that lies along it with every other at zero; where none does, any of them may be the one.
+    joints = [j for j in joints if along(j.axis, way) > (1 - 1e-6) * along(j.axis, j.axis) ** 0.5] or joints
+    return any(j.travel_deg is not None for j in joints)
 
 
 @dataclass(frozen=True)

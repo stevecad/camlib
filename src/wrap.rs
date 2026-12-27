@@ -129,6 +129,10 @@ pub struct WrapOperation {
     /// and moves round the part are written in pieces. Outlines are planned
     /// further off by as much, so none is overcut.
     pub tolerance_mm: f64,
+    /// The machine's axis turns only so far (a job says it from its machine):
+    /// work within a turn leaves the axis at the turn it found it at.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub axis_ends: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
 }
@@ -624,7 +628,7 @@ impl WrapPlan {
         let scale = plane / op.radius_mm;
         let flat = op.work.scaled(scale, slack, slack)?;
         let axis = op.axis.prepare().map_err(|e| format!("wrap {id}: {e}"))?;
-        let writer = Writer::new(
+        let mut writer = Writer::new(
             axis.clone(),
             &op.id,
             &op.tool,
@@ -632,6 +636,7 @@ impl WrapPlan {
             first_id,
             initial,
         )?;
+        writer.ends = op.axis_ends;
         starts_clear(&id, &writer, clear)?;
         let floor_radius = op.work.floor().map(|z| op.radius_mm + z);
         let deviation = Self::check_walls(&op, cutter, held, floor_radius)?;
