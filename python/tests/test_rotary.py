@@ -231,6 +231,44 @@ class RoundTheBar(unittest.TestCase):
         # there. So the 2 mm all round are gone to within the comparison's millimetre.
         self.assertNotEqual(check["residual"]["assessment"], "definite_excess")
 
+    def test_work_within_a_turn_leaves_the_axis_where_it_found_it(self):
+        # What the axis turns, move by move: a table with an end has room for one turn (#829), so level after level and
+        # one operation after the other stay in it. Whole rings wind on.
+        tool = end_mill(8)
+        common = dict(CUT, tool=tool, surface=square_bar(10, 12), axis=AXIS, x_mm=(0, 12), floor_radius_mm=5)
+        common |= dict(clearance_radius_mm=25)
+        rough = dict(common, stock_radius_mm=17, stepdown_mm=2, stepover_mm=3)
+        part = (-1.0, 2.0)
+        operations = (
+            camlib.RotaryRoughing("rough", rows="along", **rough),
+            camlib.RotaryFinishing("finish", stepover=camlib.PassDistance(3), pattern="along", **common),
+            camlib.RotaryRoughing("some", turn_deg=tuple(math.degrees(v) for v in part), **rough),
+            camlib.RotaryRoughing("rings", **rough),
+        )
+        spans = {}
+        with Simulation(
+            stock=camlib.DexelStockSpec((0, -12, -12), (12, 12, 12), 0.8),
+            tools=(tool,),
+            operations=operations,
+            revision="1",
+            initial_position_mm=(-5, 0, 40),
+        ) as sim:
+            for update in sim.run_operations():
+                if not isinstance(update, Update):
+                    continue
+                motion = update.motion
+                at, low, high = spans.get(motion["operation"], (0.0, 0.0, 0.0))
+                at += (motion.get("axis") or {}).get("angle_rad", 0.0)
+                spans[motion["operation"]] = (at, min(low, at), max(high, at))
+        for name, (least, most) in {"rough": (0, math.tau), "finish": (0, math.tau), "some": part}.items():
+            with self.subTest(name):
+                end, low, high = spans[name]
+                self.assertAlmostEqual(end, 0, 9)
+                self.assertGreaterEqual(low, least - 1e-9)
+                self.assertLessEqual(high, most + 1e-9)
+                self.assertGreater(high - low, 0.9 * (most - least))
+        self.assertGreater(spans["rings"][2], 2 * math.tau)
+
 
 class DeeperThanTheFlutes(unittest.TestCase):
     """Wrapped work 24 mm deep in a 90 mm bar, in levels of 8 (#739)."""
