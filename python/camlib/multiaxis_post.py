@@ -1562,6 +1562,13 @@ class _Out:
     seconds: float
 
 
+def _share_of_feed(block):
+    """How much of the feed its operation asked for a lowered block runs at."""
+    if not (block.limited and block.run_mm > 0 and block.programmed_mm_min and block.seconds > 0):
+        return 1.0
+    return 60 * block.run_mm / block.seconds / block.programmed_mm_min
+
+
 class RotaryPostEngine(PostEngine):
     """Posts and checks programs for one machine with rotary axes: ``begin``, ``consume_events``, ``finish``, and
     :meth:`next_setup` between setups at other angles.
@@ -3039,11 +3046,7 @@ class RotaryPostEngine(PostEngine):
         ]
         self._brake(_Row([]), held, False)
         for b in blocks:
-            if b.limited:
-                run = b.run_mm
-                if run > 0 and b.programmed_mm_min and b.seconds > 0:
-                    ratio = 60 * run / b.seconds / b.programmed_mm_min
-                    self.report['lowest_feed_ratio'] = min(self.report['lowest_feed_ratio'], ratio)
+            self.report['lowest_feed_ratio'] = min(self.report['lowest_feed_ratio'], _share_of_feed(b))
             self.report['repositions'] += b.reposition
         for out in self._timed(blocks):
             # A run may go on from one operation into the next.
@@ -3067,7 +3070,7 @@ class RotaryPostEngine(PostEngine):
     def _timed(self, blocks):
         """Blocks the control's words can say. One that turns a joint farther than its word is read is cut in equal
         parts, and so is one too long for the decimals of an inverse time F; one shorter than the largest F joins its
-        neighbours."""
+        neighbours, or runs as fast as that F says."""
         rw, m = self.rw, self.machine
         clock = rw.inverse_time is not None and not self._surface_feed()
         unit = 60.0 if rw.inverse_time == 'minutes' else 1.0
@@ -3106,12 +3109,10 @@ class RotaryPostEngine(PostEngine):
             b = o.pieces[0][0]
             if not clock or all(abs(x - y) <= _SAME for x, y in zip(b.joints[0][1], b.joints[1][1])):
                 continue
-            if o.seconds < shortest * (1 - 1e-9) and b.motion.kind != 'rapid':
-                raise ValueError(
-                    f'{b.motion.operation}: a block from {b.motion.curve.start} takes {o.seconds:g} s, less than the '
-                    f'largest inverse time word F{rw.inverse_time_max:g} can say, and it cannot be joined to its '
-                    'neighbours within tolerance: lower the feed there, or use coarser lowering'
-                )
+            if 0 < o.seconds < shortest and b.motion.kind != 'rapid':
+                # It runs slower than planned: a feed is the most the tool moves at.
+                ratio = o.seconds / shortest * min(_share_of_feed(piece) for piece, _, _ in o.pieces)
+                self.report['lowest_feed_ratio'] = min(self.report['lowest_feed_ratio'], ratio)
             o.seconds = max(o.seconds, shortest)
         return out
 
