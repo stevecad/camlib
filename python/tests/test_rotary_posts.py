@@ -1224,7 +1224,7 @@ class ToolCentrePoint(unittest.TestCase):
                     posted(1.01 * 960 / 0.9592)
 
     def test_how_far_a_written_arc_is_from_its_plan(self):
-        """The bound holds everywhere along two arcs, and on a short one it is what the ends are off by (#831)."""
+        """The bound holds everywhere along two arcs, and it is close to what they are off by (#831)."""
         rng = random.Random(831)
 
         def point(c, s):
@@ -1263,7 +1263,9 @@ class ToolCentrePoint(unittest.TestCase):
                 # The part a to b of the plan, read as a whole block.
                 read = replace(read, start=point(read, a), end=point(read, b), sweep_rad=swept * (b - a))
             most = max(math.dist(point(plan, a + s / 40 * (b - a)), point(read, s / 40)) for s in range(41))
-            self.assertLessEqual(most, _curve_gap(plan, a, b, read) + 1e-12)
+            bound = _curve_gap(plan, a, b, read)
+            self.assertLessEqual(most, bound + 1e-12)
+            self.assertLess(bound, 1.2 * most + 1e-5)
         # The arc of #831: its centre 0.0057 mm off, its ends 0.0006.
         plan = Arc(
             (35.445482066, 44.032399831, -3),
@@ -1273,6 +1275,12 @@ class ToolCentrePoint(unittest.TestCase):
         )
         read = Arc((35.445, 44.032, -3), (36.453, 43.41, -3), (27.934, 30.732, -3), -0.077565315)
         self.assertLess(_curve_gap(plan, 0.0, 1.0, read), 0.0009)
+        # And one of 152 degrees whose centre is 0.003 mm off to keep both ends on one radius.
+        plan = Arc(
+            (10.279679067, 3.970897441, 0), (5.094978922, 8.354138116, 0), (8.237626731, 6.813435436, 0), -2.649580839
+        )
+        read = Arc((10.28, 3.971, 0), (5.096, 8.355, 0), (8.236, 6.811, 0), -2.651635327)
+        self.assertLess(_curve_gap(plan, 0.0, 1.0, read), 0.0072)
 
     def test_an_arc_is_held_to_the_normal_acceleration(self):
         # Half a turn of radius 0.502 at 200 mm/s2 is 60 sqrt(200 0.502) = 601.1988 mm/min. On two decimals its centre
