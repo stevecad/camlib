@@ -586,6 +586,17 @@ impl IndexedSetup {
                 })
         })
     }
+    /// Whether the setup's machine holds the tool aslant of its linear axes (a
+    /// head that swivels): a line along the tool is then rounded in more than
+    /// one word, and is read back a little off that way.
+    pub(crate) fn leans(&self) -> bool {
+        self.machine.as_ref().is_some_and(|m| {
+            m.kinematics.prepare().is_ok_and(|machine| {
+                let way = slide_direction(&machine, &m.rotary_rad, self.frame.z);
+                way.iter().filter(|v| v.abs() > SAME_AXIS_RAD).count() > 1
+            })
+        })
+    }
     /// Whether the setup's coordinates and grid are the stock's own, so the
     /// stock's height view is the setup's.
     pub(crate) fn upright(&self, stock: &DexelStockSpec) -> bool {
