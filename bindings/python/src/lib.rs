@@ -1681,12 +1681,10 @@ impl TurnReceiver {
     /// The stock after the first `fraction` of the next move (given as its
     /// committed frame), as JSON; this receiver is unchanged.
     fn preview(&self, frame: &[u8], fraction: f64) -> PyResult<String> {
-        let chunk = camlib::stream::decode_turn_chunk_frame(
-            self.inner.manifest(),
-            frame,
-            camlib::stream::DEFAULT_FRAME_LIMIT,
-        )
-        .map_err(PyValueError::new_err)?;
+        let chunk = self
+            .inner
+            .decode_turn(frame, camlib::stream::DEFAULT_FRAME_LIMIT)
+            .map_err(PyValueError::new_err)?;
         if chunk.sequence != self.inner.completed() {
             return Err(PyValueError::new_err("preview frame is not the next move"));
         }
@@ -1900,12 +1898,10 @@ impl DexelReceiver {
     }
     /// Commit one move frame; returns (motion JSON, changed rays).
     fn accept(&mut self, frame: &[u8]) -> PyResult<(String, usize)> {
-        let chunk = camlib::stream::decode_dexel_chunk_frame(
-            self.inner.manifest(),
-            frame,
-            camlib::stream::DEFAULT_FRAME_LIMIT,
-        )
-        .map_err(PyValueError::new_err)?;
+        let chunk = self
+            .inner
+            .decode_dexel(frame, camlib::stream::DEFAULT_FRAME_LIMIT)
+            .map_err(PyValueError::new_err)?;
         let changed = chunk.changes.len();
         let motion = self
             .inner
@@ -1929,12 +1925,10 @@ impl DexelReceiver {
         py: Python<'py>,
         frame: &[u8],
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
-        let chunk = camlib::stream::decode_dexel_chunk_frame(
-            self.inner.manifest(),
-            frame,
-            camlib::stream::DEFAULT_FRAME_LIMIT,
-        )
-        .map_err(PyValueError::new_err)?;
+        let chunk = self
+            .inner
+            .decode_dexel(frame, camlib::stream::DEFAULT_FRAME_LIMIT)
+            .map_err(PyValueError::new_err)?;
         let mut heads = Vec::with_capacity(chunk.changes.len() * 16);
         let mut values = vec![];
         for c in &chunk.changes {
@@ -2025,12 +2019,10 @@ impl DexelReceiver {
     /// The stock after the first `fraction` of the next move (given as its
     /// committed frame); this receiver is unchanged.
     fn preview(&self, py: Python<'_>, frame: &[u8], fraction: f64) -> PyResult<DexelView> {
-        let chunk = camlib::stream::decode_dexel_chunk_frame(
-            self.inner.manifest(),
-            frame,
-            camlib::stream::DEFAULT_FRAME_LIMIT,
-        )
-        .map_err(PyValueError::new_err)?;
+        let chunk = self
+            .inner
+            .decode_dexel(frame, camlib::stream::DEFAULT_FRAME_LIMIT)
+            .map_err(PyValueError::new_err)?;
         if chunk.sequence != self.inner.completed() {
             return Err(PyValueError::new_err("preview frame is not the next move"));
         }

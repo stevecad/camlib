@@ -2769,6 +2769,16 @@ impl StreamReceiver {
     pub fn manifest(&self) -> &StreamManifest {
         &self.manifest
     }
+    /// A committed tri-dexel move frame of this run, read and not committed:
+    /// `decode_dexel_chunk_frame` with the run's identity as it is kept here,
+    /// which is a digest of the whole manifest.
+    pub fn decode_dexel(&self, frame: &[u8], limit: usize) -> Result<DexelMotionChunk, String> {
+        decode_dexel_chunk(&self.manifest, &self.identity, frame, limit)
+    }
+    /// The same of a lathe's.
+    pub fn decode_turn(&self, frame: &[u8], limit: usize) -> Result<TurnMotionChunk, String> {
+        decode_turn_chunk(&self.manifest, &self.identity, frame, limit)
+    }
     pub fn accept(&mut self, frame: &[u8], limit: usize) -> Result<Motion, String> {
         if self.manifest.stock.turn().is_some() {
             let chunk = decode_turn_chunk(&self.manifest, &self.identity, frame, limit)?;
