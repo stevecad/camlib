@@ -38,6 +38,21 @@ pub(crate) struct Stand {
     /// The solutions that are inside the travel; at the pole any will do.
     ways: Option<Vec<Way>>,
 }
+/// The axis, in part coordinates, of the one joint that tilts a machine's tool:
+/// the tool gets from one direction to another round it alone. None where two
+/// do, or none.
+pub(crate) fn only_tilt(machine: &PreparedKinematics) -> Option<Vec3> {
+    match Wrist::of(machine) {
+        Wrist::One { axis, .. } => Some(axis),
+        _ => None,
+    }
+}
+/// How far `to` is turned from `from` about `axis`, the shorter way.
+pub(crate) fn turned_about(axis: Vec3, from: Vec3, to: Vec3) -> f64 {
+    let square = |v: Vec3| sub(v, axis.map(|x| x * dot(v, axis)));
+    let (a, b) = (square(from), square(to));
+    metallic::atan2(dot(axis, cross(a, b)), dot(a, b))
+}
 /// How to come to a cut, and how much of it can be cut from there.
 pub(crate) struct Route {
     /// The axes to turn through on the way, the last of them the cut's first,
@@ -269,9 +284,7 @@ impl TurningRoom {
             Wrist::One { joint, axis, .. } => {
                 let travel = self.follow.machine.declared().joints[*joint].travel_rad;
                 let most = travel.map_or(0, |[low, high]| ((high - low) / TAU).ceil() as i32);
-                let square = |v: Vec3| sub(v, axis.map(|x| x * dot(v, *axis)));
-                let (a, b) = (square(from), square(to));
-                let turn = metallic::atan2(dot(*axis, cross(a, b)), dot(a, b));
+                let turn = turned_about(*axis, from, to);
                 (1..=most)
                     .flat_map(|n| [f64::from(n), -f64::from(n)])
                     .map(|n| Detour::Round {

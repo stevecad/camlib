@@ -46,6 +46,29 @@ def trunnion(part, travel_deg=None, tilt_deg=(-30, 120)):
     return camlib.RotaryMachine(kinematics, (-300, -300, 0), (300, 300, 400))
 
 
+def machine(*joints, gauge_mm=(0, 0, 0)):
+    return camlib.RotaryMachine(camlib.Kinematics(joints, gauge_mm=gauge_mm), (-500, -500, -300), (500, 500, 700))
+
+
+def turns(travel_deg):
+    return dict(wraps=True) if travel_deg is None else dict(travel_deg=travel_deg)
+
+
+def fourth_axis(travel_deg):
+    """One table that turns the part about X."""
+    return machine(camlib.RotaryJoint("A", "work", (-1, 0, 0), (0, 0, 0), 3000, **turns(travel_deg)))
+
+
+def leaning_head(turning, travel_deg):
+    """A head that leans about Y, on a head that turns or over a table that does."""
+    way = (0, 0, 1) if turning == "head" else (0, 0, -1)
+    return machine(
+        camlib.RotaryJoint("C", turning, way, (0, 0, 0), 6000, **turns(travel_deg)),
+        camlib.RotaryJoint("B", "head", (0, 1, 0), (0, 0, 300), 3000, travel_deg=(-110, 110)),
+        gauge_mm=(0, 0, 150),
+    )
+
+
 def five_axis_job(name, operation, stock, start, part, zero):
     setup = camlib.Setup(
         "top",
@@ -73,7 +96,7 @@ def control(job):
     words = post.rotary_words(
         decimals=3,
         axis_tolerance_deg=0.02,
-        wrapped=(False, False),
+        wrapped=(False,) * len(job.setups[0].rotary.kinematics.joints),
         inverse_time_decimals=4,
         tool_centre_words=("M428", "M429"),
         tool_length_wired=True,
@@ -453,6 +476,63 @@ class FiveAxisJob(unittest.TestCase):
                     middle = [sum(p[k] for p in t) / 3 for k in range(3)]
                     off = min(from_axis(middle, pose) for pose in way) - 5
                     self.assertTrue(-0.07 <= off <= 0.08, (middle, off))
+
+    def test_both_sides_of_a_part_are_finished_round_its_one_axis(self):
+        # Rows along a sleeve start and end anywhere round it, so the tool goes from one side to the opposite one. With
+        # one joint there is one way: round the axis.
+        n, radius = 72, 10
+        ring = [(radius * math.cos(math.tau * i / n), radius * math.sin(math.tau * i / n)) for i in range(n)]
+        sleeve = []
+        for (y, z), (v, w) in zip(ring, ring[1:] + ring[:1]):
+            sleeve += [((-6, y, z), (6, v, w), (6, y, z)), ((-6, y, z), (-6, v, w), (6, v, w))]
+        operation = camlib.MultiaxisFinish(
+            "finish",
+            dome_job().setups[0].tools[0],
+            camlib.SurfaceMesh(tuple(sleeve), 0.01),
+            camlib.ParallelPasses(across=(0, 1, 0)),
+            camlib.SurfaceAxis(),
+            clearance_z_mm=30,
+            stepover_mm=2.5,
+            **parts.CUT,
+        )
+        stock = camlib.DexelStockSpec((-9, -10.5, -10.5), (9, 10.5, 10.5), cell_size_mm=0.75)
+        job = five_axis_job("sleeve", operation, stock, (0, 0, 60), None, (0, 0, 0))
+        for travel in (None, (0, 360)):
+            with self.subTest(travel=travel):
+                setup = replace(job.setups[0], rotary=fourth_axis(travel), index_position_mm=(0, 0, 400))
+                again = replace(job, setups=(setup,))
+                cuts = self.decoded(again, control(again))
+                sides = [
+                    setup.rotary.kinematics.pose((0, 0, 0), [math.degrees(m.axis.to_rad[0])], 0)[1][2] for m in cuts
+                ]
+                self.assertLess(min(sides), -0.9)
+                self.assertGreater(max(sides), 0.9)
+
+    def test_a_curve_three_times_round_on_a_head_that_leans(self):
+        # The tool leans away from the dome's middle all the way, so the joint that turns makes three turns.
+        ring = [(3.5 * math.cos(math.tau * k / 72), 3.5 * math.sin(math.tau * k / 72)) for k in range(3 * 72 + 1)]
+        job = dome_job()
+        (setup,) = job.setups
+        dome = setup.operations[0].operation
+        operation = camlib.MultiaxisContour(
+            "ring",
+            dome.tool,
+            dome.surface,
+            (tuple((x, y, parts.dome_z(x, y)) for x, y in ring),),
+            camlib.PointAxis((0, 0, 0), lean="away"),
+            clearance_z_mm=30,
+            **{**parts.CUT, "path_error_mm": 0.02},
+        )
+        for turning, travel in (("work", None), ("work", (-180, 180)), ("head", (-200, 200))):
+            with self.subTest(turning=turning, travel=travel):
+                turned = replace(
+                    setup,
+                    operations=(camlib.OperationNode(operation, sources=()),),
+                    rotary=leaning_head(turning, travel),
+                    index_position_mm=(0, 0, 400),
+                )
+                again = replace(job, setups=(turned,))
+                self.released(again, control(again))
 
 
 if __name__ == "__main__":

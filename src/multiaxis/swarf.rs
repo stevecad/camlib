@@ -725,6 +725,10 @@ impl Travel {
     }
     /// The same by way of these axes, the last of them the other place's.
     fn over_by(&self, course: &mut Course, to: Pose, by: Option<&[Vec3]>) {
+        // Between opposite axes there is no shortest way: by the upright one.
+        let upright = [Z, to.axis];
+        let opposite = angle_between(course.at.axis, to.axis) > 3.1;
+        let by = by.or_else(|| opposite.then_some(&upright[..]));
         for axis in by.map_or(&[][..], |axes| &axes[..axes.len() - 1]) {
             let tip = course.at.tip;
             self.over(course, Pose { tip, axis: *axis });

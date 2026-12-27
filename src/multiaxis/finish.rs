@@ -39,18 +39,18 @@ use super::{
     square_to, stock_view, sub, tangent, turned, unit,
 };
 use crate::{
-    kinematics::{Kinematics, PreparedKinematics, angle_between},
+    kinematics::{Kinematics, PreparedKinematics, angle_between, rotate},
     motion::{
         Coolant, Curve, Event, MIN_LINE_MM, Motion, MoveKind, SpindleDirection, Vec3, WorkFrame,
     },
     pocket::ResidualStatus,
-    pose_lowering::room::{Route, Stand, TurningRoom},
+    pose_lowering::room::{Route, Stand, TurningRoom, only_tilt, turned_about},
     stock::{CancelSignal, Stock, StockSpec},
     surface::{SurfaceMesh, oblique::ObliqueSurface},
     tool::{CutterShape, ToolAssembly, valid_id},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, f64::consts::TAU};
 
 /// The machine an operation is planned for.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1068,6 +1068,22 @@ impl Planner {
     /// over, or by the setup's own +Z where the machine cannot reach
     /// something on that way.
     fn swing(&self, from: Vec3, to: Vec3) -> Result<Vec<Vec3>, String> {
+        // One joint that tilts the tool has one way round, or the other.
+        if let Some(about) = self.placer.machine.as_ref().and_then(only_tilt) {
+            let turn = turned_about(about, from, to);
+            for angle in [turn, turn - TAU.copysign(turn)] {
+                let n = (angle.abs() / SWING).ceil().max(1.) as usize;
+                let on = |k: usize| rotate(about, angle * k as f64 / n as f64, from);
+                let axes: Vec<Vec3> = (1..n).map(on).chain([to]).collect();
+                let mut reached = true;
+                for axis in &axes {
+                    reached &= self.placer.reaches(*axis)?;
+                }
+                if reached {
+                    return Ok(axes);
+                }
+            }
+        }
         let ways = [
             vec![from, to],
             vec![from, UP, to],
