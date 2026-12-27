@@ -2061,6 +2061,7 @@ impl RotaryRoughPlan {
         let whole = op.turn_rad.is_none();
         let turn = writer.turn(op.turn_rad, op.reverse && op.rows == RotaryRows::Rings);
         let [t0, t1] = turn;
+        let far = whole && writer.starts_far(turn);
         let [x0, x1] = op.x_mm;
         let mut lines = vec![];
         let way = |a: f64, b: f64, back: bool| if back { [b, a] } else { [a, b] };
@@ -2071,7 +2072,8 @@ impl RotaryRoughPlan {
                     let x = x0 + (x1 - x0) * k as f64 / count as f64;
                     // Whole rings all run one way; parts of one to and fro.
                     let back = if whole {
-                        op.reverse
+                        // An axis with an end starts from the side it is on.
+                        op.reverse || far
                     } else {
                         (k % 2 == 1) != op.reverse
                     };
@@ -2084,11 +2086,7 @@ impl RotaryRoughPlan {
                 let step = op.stepover_mm / op.stock_radius_mm;
                 let count = ((t1 - t0) / step).ceil().max(1.) as usize;
                 // An axis with an end starts from the side it is on.
-                let [t0, t1] = if whole && writer.starts_far(turn) {
-                    [t1, t0]
-                } else {
-                    turn
-                };
+                let [t0, t1] = if far { [t1, t0] } else { turn };
                 for k in 0..count + usize::from(!whole) {
                     let turn = t0 + (t1 - t0) * k as f64 / count as f64;
                     let [a, b] = way(x0, x1, (k % 2 == 1) != op.reverse);
