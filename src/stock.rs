@@ -20,6 +20,9 @@ mod indexable;
 mod passes;
 mod piece;
 
+/// Beside the cutter by less than this is beside it (`departs_under_nothing`).
+const LEVEL_WITH_MM: f64 = 1e-6;
+
 /// Plan-view distance from a point to the closed rectangle `lo`..`hi` (zero inside).
 fn point_rect_distance(p: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> f64 {
     let dx = (lo[0] - p[0]).max(p[0] - hi[0]).max(0.);
@@ -1479,6 +1482,24 @@ impl Stock {
                 .departure
                 .as_ref()
                 .is_some_and(|(t, p)| t == tool && *p == start)
+    }
+    /// `departs_clear` for the cutting part of `tool`, on a stock that is no
+    /// height field but whose cells hold all there is (`holding`: a setup's
+    /// view of a solid stock): material may hang over an empty place there.
+    /// None does here when no cell within reach of the cutter stands above
+    /// its flutes: whatever stood beside the pose, up to there, the cutter
+    /// removed as it came to it.
+    pub(crate) fn departs_under_nothing(&self, tool: &PreparedAssembly, start: Vec3) -> bool {
+        let tool = tool.definition();
+        let cutter = &tool.cutter;
+        self.holds_all
+            && (self.departure.as_ref()).is_some_and(|(t, p)| *t == tool.id && *p == start)
+            && self.bounds_below_tool(
+                &[(cutter.diameter_mm / 2., cutter.cutting_length_mm)],
+                start,
+                LEVEL_WITH_MM,
+                0.,
+            )
     }
     pub(crate) fn indexable_ramp(&self) -> Option<&crate::tool::rotational::IndexableRampExit> {
         self.indexable_ramp.as_ref()

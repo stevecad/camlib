@@ -36,6 +36,9 @@ pub(crate) struct Lifts {
     /// The stock is cut from other sides too, so it is no height field and
     /// no cut history proves a column empty: the bounds alone decide.
     bounds_only: bool,
+    /// How far under the tool the stock has to stay for a rapid. 0: a lift
+    /// moves one linear axis, so it is read back as it was planned.
+    under_mm: f64,
 }
 
 impl Lifts {
@@ -52,6 +55,7 @@ impl Lifts {
                 .collect(),
             tolerance_mm,
             bounds_only: false,
+            under_mm: 0.,
         })
     }
     /// For a setup on a job's shared stock (`crate::indexed`), whose whole-
@@ -60,6 +64,14 @@ impl Lifts {
     /// every cell within reach, which needs no history.
     pub(crate) fn by_bounds_only(mut self) -> Self {
         self.bounds_only = true;
+        self
+    }
+    /// For a tool that leans from the machine's linear axes
+    /// (`IndexedSetup::leans`): the program's words round its way out, across
+    /// it too, so a rapid beside what it has just cut may touch it. Its lift
+    /// is fed until it stands `READ_BACK_MM` over all stock within reach.
+    pub(crate) fn leaning(mut self) -> Self {
+        self.under_mm = READ_BACK_MM;
         self
     }
     /// "Within reach" of a section: its widest radius plus 32 sweep
@@ -73,7 +85,8 @@ impl Lifts {
     /// point. One tolerance is the guard a cell cut flat at the tip's height
     /// keeps (`Stock::preview_sweep`: `upper = z + guard`).
     pub(crate) fn bounds_clear(&self, stock: &Stock, start: Vec3) -> bool {
-        stock.bounds_below_tool(&self.sections, start, self.reach_guard(), self.tolerance_mm)
+        let over = self.tolerance_mm - self.under_mm;
+        stock.bounds_below_tool(&self.sections, start, self.reach_guard(), over)
     }
     /// Where a straight-up retract of this tool from `start`, planned to end
     /// at `end_z`, stops feeding (#441). None: the retract stays whole.
@@ -84,7 +97,8 @@ impl Lifts {
     /// stands above the tool. It then feeds until the tool's lowest point is
     /// at the highest whole-cell bound within reach of any section.
     ///
-    /// The stop has no margin of its own above that bound, and needs none:
+    /// The stop has no margin of its own above that bound, and needs none
+    /// (but for a tool that leans, `leaning`):
     /// - A whole-cell upper bound bounds all the material in its cell from
     ///   above, and for a floor the cutter cut it already includes the sweep
     ///   guard (`Stock::preview_sweep`: `upper = z + guard`). No material
@@ -122,7 +136,7 @@ impl Lifts {
             .iter()
             .map(|s| s.1)
             .fold(f64::INFINITY, f64::min);
-        let z = highest - lowest;
+        let z = highest - lowest + self.under_mm;
         // The lift above the stop must be one the policy makes a rapid;
         // otherwise the retract stays whole, never two fed blocks in line.
         (z > start[2] && z < end_z && self.bounds_clear(stock, [start[0], start[1], z]))
@@ -330,6 +344,24 @@ mod tests {
         assert!(split(Some(&lifts), &stock, MoveKind::Retract, &slanted).is_none());
         assert_eq!(feed_to(Some(&lifts), &stock, end, 10.), 0.);
         assert_eq!(feed_to(None, &stock, end, 10.), 10.);
+    }
+
+    /// A tool that leans from the machine's axes is read back a little across
+    /// its way out: its rapid starts that much over all stock within reach.
+    #[test]
+    fn a_leaning_tools_lift_is_fed_until_it_stands_over_the_stock() {
+        let stock = slotted();
+        let end = [50., 30., -5.];
+        let lifts = Lifts::new(&tool(), 1e-5)
+            .unwrap()
+            .by_bounds_only()
+            .leaning();
+        assert_eq!(lifts.stop(&stock, end, 10.), Some(READ_BACK_MM));
+        assert!(!lifts.bounds_clear(&stock, [50., 30., 0.]));
+        assert!(lifts.bounds_clear(&stock, [50., 30., READ_BACK_MM]));
+        // Level with the stock's top an upright tool may leave at rapid.
+        let upright = Lifts::new(&tool(), 1e-5).unwrap().by_bounds_only();
+        assert!(upright.bounds_clear(&stock, [50., 30., 0.]));
     }
 
     /// No split where the policy needs none or cannot use one: the bounds
