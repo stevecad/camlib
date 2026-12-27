@@ -3979,10 +3979,11 @@ lowest level is then cut once more flat. Each ramp follows a contour proven
 clear at its own level and stays above that level, so it cannot gouge. For
 ball end mills this is what the linking above already does for every island,
 so `ramp=True` changes nothing there; flat and bull-nose end mills keep it. A
-run the containment or an avoid area cuts out of a level is not closed: it ends
-away from where it began, so the next level, and the last flat pass, start with
-a plunge of up to one step into what the ramp before left there, at the plunge
-feed.
+run the containment or an avoid area cuts out of a level is not closed, so it
+goes down along its beginning and back, at 3 degrees or the `RampEntry`'s angle
+and as often as its length needs, and is then cut flat from end to end: the next
+level starts over material already gone, not over the wedge a single descent
+would leave.
 
 In-between levels: between two main levels a ball end mill's plan adds
 sub-levels where the main levels are too far apart along the surface (on a

@@ -99,6 +99,9 @@ pub(crate) struct ProfileMotion {
     /// Ramp: the first pass of each loop descends from this height to its
     /// depth along the loop (entered at this height).
     pub ramp_from: Option<f64>,
+    /// With `ramp_from`, the angle a run that is not closed (cut out of a loop
+    /// by the limits) goes down at (`ramped_run`).
+    pub run_ramp_rad: f64,
     /// Ramp entry (`RampEntry`, linear depths, one pass): each loop is
     /// entered at the top and descends to the final depth around the loop in
     /// whole laps, at no more than the entry's angle, no lap deeper than the
@@ -406,6 +409,77 @@ pub(crate) fn sub_curve(s: &Stroke, t0: f64, t1: f64, z0: f64, z1: f64) -> crate
             }
         }
     }
+}
+/// Whether a loop ends where it begins. A run cut out of one by the limits
+/// does not.
+fn is_closed(strokes: &[Stroke], tolerance: f64) -> bool {
+    let (first, last) = (strokes[0].a, strokes[strokes.len() - 1].b);
+    metallic::hypot(first[0] - last[0], first[1] - last[1]) <= tolerance
+}
+/// A run that is not closed, cut to `to` from the height `from` its last level
+/// left: down along its beginning and back to where it began, as often as
+/// `angle` needs on a run this long, then the whole run at depth. A closed
+/// loop's ramp ends where the next level starts; one along an open run would
+/// leave a wedge there for the next level to plunge into. So the ramp is over
+/// within the run, and the level is flat to its ends.
+fn ramped_run(strokes: &[Stroke], from: f64, to: f64, angle: f64) -> Vec<CutMove> {
+    use crate::motion::{MIN_LINE_MM, MoveKind};
+    let total: f64 = strokes.iter().map(stroke_length).sum();
+    let path = (from - to) / metallic::tan(angle);
+    let turns = (path / (2. * total) * (1. - 128. * f64::EPSILON))
+        .ceil()
+        .clamp(1., crate::entry::MAX_RAMP_LEGS / 2.);
+    let way = (path / (2. * turns)).min(total);
+    // The run's beginning: (stroke, the part of it, how far along it ends).
+    let (mut pieces, mut done) = (vec![], 0.);
+    for s in strokes {
+        let length = stroke_length(s);
+        let mut part = ((way - done) / length).min(1.);
+        // No piece too short for a direction, neither this one nor the rest.
+        if (1. - part) * length < MIN_LINE_MM * 4. {
+            part = 1.;
+        }
+        if part * length < MIN_LINE_MM * 4. && !pieces.is_empty() {
+            break;
+        }
+        done += part * length;
+        pieces.push((*s, part, done));
+        if part < 1. || done >= way {
+            break;
+        }
+    }
+    let mut moves = vec![];
+    let mut z = from;
+    let legs = 2 * turns as usize;
+    let height = |leg: usize| {
+        if leg == legs {
+            to
+        } else {
+            from - (from - to) * leg as f64 / legs as f64
+        }
+    };
+    for leg in 0..legs {
+        let (high, low) = (height(leg), height(leg + 1));
+        if leg % 2 == 0 {
+            for (s, part, along) in &pieces {
+                let next = high - (high - low) * (along / done);
+                moves.push((sub_curve(s, 0., *part, z, next), MoveKind::Cut));
+                z = next;
+            }
+        } else {
+            for (k, (s, part, _)) in pieces.iter().enumerate().rev() {
+                let next = match k {
+                    0 => low,
+                    _ => low + (high - low) * (pieces[k - 1].2 / done),
+                };
+                let back = s.reversed();
+                moves.push((sub_curve(&back, 1. - part, 1., z, next), MoveKind::Cut));
+                z = next;
+            }
+        }
+    }
+    moves.extend(strokes.iter().map(|s| (s.curve(to), MoveKind::Cut)));
+    moves
 }
 /// A loop's cut moves at depth z, lifted over holding tabs.
 pub(crate) fn tabbed_loop(
@@ -937,6 +1011,7 @@ impl ProfileMotion {
             cut: None,
             limits: None,
             ramp_from: None,
+            run_ramp_rad: 3f64.to_radians(),
             entry_ramp: None,
             ramp_feed: 0.,
             ramp_levels: vec![],
@@ -1128,6 +1203,27 @@ impl ProfileMotion {
             self.scrap_left.get(self.ring).copied().unwrap_or(true),
             out,
         )
+    }
+    /// The pass and loop cut after this one. The last level's second, flat pass
+    /// takes what a ramp round a closed loop left; an open run has none
+    /// (`ramped_run`).
+    fn following(&self) -> Option<(usize, usize)> {
+        let (mut pass, mut ring) = (self.pass, self.ring);
+        loop {
+            ring += 1;
+            if ring == self.loops.len() {
+                (pass, ring) = (pass + 1, 0);
+            }
+            if pass == self.passes {
+                return None;
+            }
+            if pass == 0
+                || self.ramp_from.is_none()
+                || is_closed(&self.loops[ring], self.settings.tolerance)
+            {
+                return Some((pass, ring));
+            }
+        }
     }
     pub fn next(
         &mut self,
@@ -1409,6 +1505,12 @@ impl ProfileMotion {
                                 }
                             }
                             moves
+                        } else if entry_z > z
+                            && tabs.is_none()
+                            && lifts.is_empty()
+                            && !is_closed(&self.loops[self.ring], s.tolerance)
+                        {
+                            ramped_run(&self.loops[self.ring], entry_z, z, self.run_ramp_rad)
                         } else {
                             tabbed_loop(&self.loops[self.ring], z, entry_z, tabs, &lifts)?
                         };
@@ -1465,8 +1567,7 @@ impl ProfileMotion {
                     )
                 }
                 Phase::Rise => {
-                    let last = self.ring + 1 == self.loops.len() && self.pass + 1 == self.passes;
-                    let z = if last {
+                    let z = if self.following().is_none() {
                         s.heights.clearance
                     } else {
                         s.heights.retract
@@ -1601,13 +1702,12 @@ impl ProfileMotion {
                 });
             }
             if matches!(phase, Phase::Rise | Phase::SwitchOff) {
-                self.ring += 1;
-                if self.ring == self.loops.len() {
-                    self.ring = 0;
-                    self.pass += 1;
-                }
-                if self.pass == self.passes {
-                    self.phase = Phase::Done;
+                match self.following() {
+                    Some(next) => (self.pass, self.ring) = next,
+                    None => {
+                        (self.pass, self.ring) = (self.passes, 0);
+                        self.phase = Phase::Done;
+                    }
                 }
             }
             if self.phase == Phase::Approach
