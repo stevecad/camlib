@@ -2445,7 +2445,9 @@ class Simulation:
                 self._regeneration.to_dict() if hasattr(self._regeneration, "to_dict") else self._regeneration
             )
         self._send(command)
-        self._pending, active, completed_operations, active_tool = -1, None, 0, None
+        self._pending, active, completed_operations = -1, None, 0
+        # A setup the machine turns to may start with its tool in the spindle.
+        active_tool = (manifest.get("indexed") or {}).get("mounted_tool")
         # Per-operation counters, reset when each operation starts.
         active_cuts = active_taps = 0
         checks = self._motion_checks()
