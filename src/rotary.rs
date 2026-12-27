@@ -384,15 +384,24 @@ impl Writer {
     ) -> Result<(), String> {
         self.go(Station { r, ..self.at }, kind, feed)
     }
-    /// The tool back along the setup's +Z over the axis, the short way round
-    /// and no lower than `clear`.
+    /// The tool back along the setup's +Z over the axis, no lower than `clear`.
+    /// Work within one turn goes back the way it came, so it leaves the axis
+    /// at the turn it found it at: a rotary axis with an end then has the same
+    /// room for whatever comes next. Work that wound on takes the short way.
     pub(crate) fn home(&mut self, clear: f64) -> Result<(), String> {
         if self.at.r < clear {
             self.radial(clear, MoveKind::Rapid, None)?;
         }
         let up = self.axis.up()?;
+        let wound = (self.at.turn - up) / TAU;
+        // Rounding of a whole turn is a whole turn.
+        let turns = if wound.abs() < 1. - 1e-9 {
+            0.
+        } else {
+            wound.round()
+        };
         self.rapid(Station {
-            turn: up + TAU * ((self.at.turn - up) / TAU).round(),
+            turn: up + TAU * turns,
             side: 0.,
             ..self.at
         })
@@ -2226,14 +2235,27 @@ impl RotaryRoughPlan {
         self.writer.go(first, MoveKind::Plunge, plunge)
     }
     fn cut_row(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
-        let stations = self.at_level(self.next);
+        // Rows along the axis go round one way on one level and back on the
+        // next: a level begins beside where the last one ended.
+        let back = self.op.rows == RotaryRows::Along && self.report.levels.is_multiple_of(2);
+        let stations = self.at_level(if back {
+            self.rows.len() - 1 - self.next
+        } else {
+            self.next
+        });
         for [a, b] in self.stretches(&stations) {
             if cancel.is_cancelled() {
                 return Err("rotary roughing cancelled".into());
             }
             // The same places, by the turn the tool is at.
             let at = self.writer.at;
-            let shift = TAU * ((at.turn - stations[a].turn) / TAU).round();
+            // Whole rings wind on; every other row keeps to its own turn, which
+            // an axis with an end has room for.
+            let shift = if self.op.rows == RotaryRows::Rings && self.op.turn_rad.is_none() {
+                TAU * ((at.turn - stations[a].turn) / TAU).round()
+            } else {
+                0.
+            };
             let stretch: Vec<Station> = stations[a..=b]
                 .iter()
                 .map(|s| Station {
@@ -2501,6 +2523,18 @@ mod tests {
         assert_eq!(w.at.turn, -TAU);
         let end = last.unwrap().curve.end();
         assert!(end[1].abs() < 1e-9 && (end[2] - 35.).abs() < 1e-9);
+        // Within a turn it goes back the way it came, however far that is.
+        w.go(
+            Station {
+                turn: w.at.turn + 5.,
+                ..w.at
+            },
+            MoveKind::Cut,
+            Some(300.),
+        )
+        .unwrap();
+        w.home(30.).unwrap();
+        assert_eq!(w.at.turn, 0.);
     }
 
     #[test]
