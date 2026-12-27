@@ -19,7 +19,91 @@ import re
 import sys
 
 
-def export_surface_mesh(shape, *, source=None, max_error_mm=0.005, max_facets=None, cancel=None):
+def export_face_surfaces(shape, faces, *, source=None, max_error_mm=0.005, max_facets=None, cancel=None):
+    """The solid's surface in two: ``faces`` (faces of ``shape``) and all the others, each a ``SurfaceMesh``, for
+    ``MultiaxisFinish(surface=..., part=...)`` and ``MultiaxisContour``. Both are of the one watertight mesh
+    ``export_surface_mesh`` makes, so they share their points along every edge between them, and both state its error.
+    The second is None when ``faces`` are all there are."""
+    import cadquery as cq
+    from .surface import SurfaceMesh
+
+    if isinstance(shape, cq.Workplane):
+        shape = shape.val()
+    picked = list(faces)
+    own = shape.Faces() if isinstance(shape, cq.Shape) else []
+    chosen = [next((i for i, face in enumerate(own) if face.isSame(p)), None) for p in picked]
+    if not picked or None in chosen:
+        raise ValueError("faces must be one or more faces of the solid itself (shape.Faces())")
+    owners = []
+    mesh = export_surface_mesh(
+        shape, source=source, max_error_mm=max_error_mm, max_facets=max_facets, cancel=cancel, _owners=owners
+    )
+    held = {}
+    for triangle, face in zip(mesh.triangles, owners):
+        held.setdefault(face.hashCode(), (face, []))[1].append(triangle)
+    parts = {True: [], False: []}
+    chosen = set(chosen)
+    for face, triangles in held.values():
+        if cancel is not None and cancel():
+            raise ValueError("CAD surface export cancelled")
+        parts[_face_of(face, triangles, own, mesh.surface_error_mm) in chosen].extend(triangles)
+    if not parts[True]:
+        raise ValueError("the faces have no facets at the requested error")
+    out = [
+        SurfaceMesh(tuple(parts[k]), mesh.surface_error_mm, dict(mesh.source, part=name, triangle_count=len(parts[k])))
+        if parts[k]
+        else None
+        for k, name in ((True, "faces"), (False, "rest"))
+    ]
+    return out[0], out[1]
+
+
+def _face_of(face, triangles, own, error_mm):
+    """Which of the solid's ``own`` faces a face of its meshed copy is, or is a piece of: the one all its facets lie
+    on. A copy's face that was not divided nor turned is told by its number of edges, centre and area."""
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+    import cadquery as cq
+
+    centre, area, edges = face.Center(), face.Area(), len(face.Edges())
+    for i, other in enumerate(own):
+        if (
+            other.geomType() == face.geomType()
+            and len(other.Edges()) == edges
+            and abs(other.Area() - area) <= 1e-9 * (1 + area)
+            and (other.Center() - centre).Length <= 1e-9 * (1 + centre.Length)
+        ):
+            return i
+
+    # The largest facets first: their middles are the farthest from the face's edges, where a neighbour is near too.
+    def size(t):
+        a, b, c = (cq.Vector(*p) for p in t)
+        return (b - a).cross(c - a).Length
+
+    largest = sorted(triangles, key=size, reverse=True)[:6]
+    middles = [cq.Vertex.makeVertex(*(sum(p[k] for p in t) / 3 for k in range(3))) for t in largest]
+    room, best = 2 * error_mm + 1e-6, []
+    for i, other in enumerate(own):
+        box = other.BoundingBox()
+        far = 0.0
+        for v in middles:
+            x, y, z = v.toTuple()
+            if not (
+                box.xmin - room <= x <= box.xmax + room
+                and box.ymin - room <= y <= box.ymax + room
+                and box.zmin - room <= z <= box.zmax + room
+            ):
+                break
+            far = max(far, BRepExtrema_DistShapeShape(v.wrapped, other.wrapped).Value())
+            if far > room:
+                break
+        else:
+            best.append((far, i))
+    if not best:
+        raise ValueError("a face of the meshed solid is on none of the solid's own")
+    return min(best)[1]
+
+
+def export_surface_mesh(shape, *, source=None, max_error_mm=0.005, max_facets=None, cancel=None, _owners=None):
     """Export CAD solids with explicit source approximation bounds.
 
     Planar/straight-edged solids retain their exact fast path. Analytic curved
@@ -47,7 +131,7 @@ def export_surface_mesh(shape, *, source=None, max_error_mm=0.005, max_facets=No
         from ._cad_surface import export_curved_solid
 
         return export_curved_solid(
-            shape, max_error_mm=max_error_mm, max_facets=max_facets, source=source, cancel=cancel
+            shape, max_error_mm=max_error_mm, max_facets=max_facets, source=source, cancel=cancel, owners=_owners
         )
     tolerance = max(
         [BRep_Tool.Tolerance_s(v.wrapped) for v in shape.Vertices()]
@@ -58,6 +142,8 @@ def export_surface_mesh(shape, *, source=None, max_error_mm=0.005, max_facets=No
     for face in faces:
         vertices, indices = face.tessellate(0.005)
         triangles.extend(tuple(tuple(vertices[i].toTuple()) for i in tri) for tri in indices)
+        if _owners is not None:
+            _owners.extend([face] * len(indices))
         if max_facets is not None and len(triangles) > max_facets:
             raise ValueError("surface exceeds max_facets")
         if cancel is not None and cancel():
