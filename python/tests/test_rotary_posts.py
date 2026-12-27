@@ -1010,6 +1010,33 @@ class ToolCentrePoint(unittest.TestCase):
                     # F's own rounding, 0.0005 in 900, and nothing else.
                     self.assertAlmostEqual(b.seconds / SHORT, 1, delta=6e-7)
 
+    def test_a_block_shorter_than_an_inverse_time_can_say_runs_slower(self):
+        # F9999.999 is 0.006 s. A block of 0.004 s between two that lead elsewhere can't join them (#835): it takes the
+        # 0.006, at two thirds of the feed.
+        machine = fanuc_machine(trunnion())
+        kin = machine.kinematics
+        poses = (
+            ((10.0, 5.0, 0.0), (0.0, 0.0)),
+            ((20.0, 5.0, 1.0), (10.0, 20.0)),
+            ((20.0, 5.1, 1.0), (10.2, 20.1)),
+            ((20.0, 5.1, 11.0), (30.0, 8.0)),
+        )
+        blocks = []
+        for id, ((a, ra), (b, rb), seconds) in enumerate(zip(poses, poses[1:], (2.0, 0.004, 3.0)), 2):
+            law = AxisJoints(tuple(map(math.radians, ra)), tuple(map(math.radians, rb)), True)
+            motion = Motion(id, 'swarf', 't1', Line(a, b), 60 * math.dist(a, b) / seconds, 'cut', law)
+            joints = ((kin.linear(a, ra, LENGTH), ra), (kin.linear(b, rb, LENGTH), rb))
+            blocks.append(PoseBlock(motion, joints, seconds))
+        first = move(1, (10, 5, 30), (10, 5, 0), op='swarf')
+        done = post_setups(
+            [(program('swarf', WorkFrame(), (first, *blocks), start=(10, 5, 30)), CLEAR)], machine, **FANUC
+        )
+        read = [b for b in done.setups[0]['blocks'] if b.motion is not None and b.motion.kind == 'cut']
+        self.assertEqual(sum('F9999.999' in line for line in done.lines), 1)
+        for b, seconds in zip(read[-3:], (2.0, 0.006, 3.0)):
+            self.assertAlmostEqual(b.seconds, seconds, delta=1e-3 * seconds)
+        self.assertAlmostEqual(done.report['lowest_feed_ratio'], 2 / 3, places=6)
+
     def test_a_joint_at_its_greatest_rate_has_the_time_its_words_ask(self):
         # A turns 0.5006 degrees at its 9000 a minute; the word is A0.501, for which that is 0.00334 s: F 60 / 0.00334
         # = 17964.07185, rounded down.
