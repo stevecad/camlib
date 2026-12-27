@@ -225,8 +225,8 @@ class RotaryRoughing:
     only where stock may still stand: a run with ``DexelStockSpec`` stock is roughed from what is left of it, otherwise
     from a full bar.
 
-    ``rows``: ``"rings"`` round the part, or ``"along"`` the axis, at most ``stepover_mm`` apart (no more than the
-    cutter's radius). ``x_mm`` is where the tool's centre runs along the axis, ``turn_deg`` where round it (None: all
+    ``rows``: ``"rings"`` round the part (to and fro within one turn on a machine whose axis turns only so far), or
+    ``"along"`` the axis, at most ``stepover_mm`` apart (no more than the cutter's radius). ``x_mm`` is where the tool's centre runs along the axis, ``turn_deg`` where round it (None: all
     the way). ``ramp_angle_deg`` enters stock down a ramp along the row, to and fro; None plunges."""
 
     id: str
@@ -268,7 +268,8 @@ class RotaryFinishing:
     """Finish a closed mesh round an axis, the cutter over the axis at the least distance from it that clears the part.
 
     ``pattern``: ``"rings"`` round the part, one ``"helix"`` with a whole ring at each end, or passes ``"along"`` the
-    axis; all in one stay-down run. ``stepover`` is a :class:`PassDistance` or a :class:`PassScallop`. ``x_mm`` is where
+    axis; all in one stay-down run. On a machine whose axis turns only so far rings go to and fro within one turn, and a
+    helix needs the room for all of its turns. ``stepover`` is a :class:`PassDistance` or a :class:`PassScallop`. ``x_mm`` is where
     the tool's centre runs along the axis, ``turn_deg`` where round it (None: all the way; not for a helix)."""
 
     id: str
