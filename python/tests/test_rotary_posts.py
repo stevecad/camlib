@@ -7,6 +7,7 @@ decoder. The tool is 60 mm from its gauge point to its tip."""
 from dataclasses import replace
 import math
 from pathlib import Path
+import random
 import re
 import sys
 import unittest
@@ -18,6 +19,7 @@ from camlib.motion import (
     AxisTurn,
     Coolant,
     Cycle,
+    Helix,
     Line,
     Motion,
     Program,
@@ -28,6 +30,7 @@ from camlib.motion import (
     WorkOffset,
 )
 from camlib.multiaxis_post import (
+    _curve_gap,
     DecodedBlock,
     PoseBlock,
     _face_bend,
@@ -1153,6 +1156,57 @@ class ToolCentrePoint(unittest.TestCase):
                 self.assertEqual(planes[-1], plane)
                 with self.assertRaisesRegex(ValueError, 'moves machine X at .* it reaches 960'):
                     posted(1.01 * 960 / 0.9592)
+
+    def test_how_far_a_written_arc_is_from_its_plan(self):
+        """The bound holds everywhere along two arcs, and on a short one it is what the ends are off by (#831)."""
+        rng = random.Random(831)
+
+        def point(c, s):
+            (x, y), a = (c.start[i] - c.center[i] for i in (0, 1)), s * c.sweep_rad
+            return (
+                c.center[0] + x * math.cos(a) - y * math.sin(a),
+                c.center[1] + x * math.sin(a) + y * math.cos(a),
+                c.start[2] + s * (c.end[2] - c.start[2]),
+            )
+
+        for _ in range(3000):
+            r, first = 10 ** rng.uniform(-1, 3), rng.uniform(0, math.tau)
+            sweep = rng.choice((-1, 1)) * 10 ** rng.uniform(-3, math.log10(math.tau))
+            rise = rng.choice((0.0, 0.0, rng.uniform(-2, 2)))
+            center = (rng.uniform(-50, 50), rng.uniform(-50, 50), 1.0)
+
+            def on(a):
+                return center[0] + r * math.cos(a), center[1] + r * math.sin(a)
+
+            kind = Helix if rise else Arc
+            plan = kind((*on(first), 1.0), (*on(first + sweep), 1.0 + rise), center, sweep)
+            step = rng.choice((0.0005, 0.005))
+
+            def off(c):
+                return tuple(v + rng.uniform(-step, step) for v in c[:2])
+
+            read = kind((*off(plan.start), 1.0), (0, 0, 1.0 + rise), (*off(center), 1.0), sweep)
+            turn = [math.atan2(p[1] - read.center[1], p[0] - read.center[0]) for p in (read.start, off(plan.end))]
+            swept = (turn[1] - turn[0]) % math.tau if sweep > 0 else -((turn[0] - turn[1]) % math.tau)
+            if abs(swept - sweep) > 1:
+                continue  # A whole circle and next to nothing are told apart by the words, not here.
+            read = replace(read, sweep_rad=swept)
+            read = replace(read, end=point(read, 1.0))
+            a, b = sorted((rng.random(), rng.random())) if rng.random() < 0.3 else (0.0, 1.0)
+            if (a, b) != (0.0, 1.0):
+                # The part a to b of the plan, read as a whole block.
+                read = replace(read, start=point(read, a), end=point(read, b), sweep_rad=swept * (b - a))
+            most = max(math.dist(point(plan, a + s / 40 * (b - a)), point(read, s / 40)) for s in range(41))
+            self.assertLessEqual(most, _curve_gap(plan, a, b, read) + 1e-12)
+        # The arc of #831: its centre 0.0057 mm off, its ends 0.0006.
+        plan = Arc(
+            (35.445482066, 44.032399831, -3),
+            (36.453472522, 43.409854424, -3),
+            (27.928626563, 30.734217422, -3),
+            -0.077576953,
+        )
+        read = Arc((35.445, 44.032, -3), (36.453, 43.41, -3), (27.934, 30.732, -3), -0.077565315)
+        self.assertLess(_curve_gap(plan, 0.0, 1.0, read), 0.0009)
 
     def test_an_arc_is_held_to_the_normal_acceleration(self):
         # Half a turn of radius 0.502 at 200 mm/s2 is 60 sqrt(200 0.502) = 601.1988 mm/min. On two decimals its centre

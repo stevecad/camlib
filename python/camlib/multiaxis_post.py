@@ -3780,7 +3780,12 @@ def _curve_gap(plan, a, b, read):
     turn1 = turn0 + abs(read.sweep_rad - plan.sweep_rad * (b - a))
     level = max(abs(_on_curve(plan, a)[k] - read.start[k]), abs(plan.end[k] - read.end[k]) if b == 1 else 0.0)
     slip += math.dist(read.end, _on_curve(read, 1.0))
-    return math.hypot(center + radius + r * turn1, level) + slip
+    whole = math.hypot(center + radius + r * turn1, level)
+    # The difference of the two at equal progress is no farther from the line between its ends than an eighth of its
+    # second derivative: on a short arc a rounded centre moves next to nothing.
+    own, other = r * (plan.sweep_rad * (b - a)) ** 2, math.hypot(p, q) * read.sweep_rad**2
+    near = max(math.dist(_on_curve(plan, a), read.start), math.dist(_on_curve(plan, b), _on_curve(read, 1.0)))
+    return min(whole, near + (abs(own - other) + other * turn1) / 8) + slip
 
 
 def _arc_terms(c, directions):
