@@ -7,6 +7,7 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import struct
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -15,7 +16,7 @@ from camlib.export import ExportRefused
 from camlib.motion import Line
 from camlib.persistence import open_run, save_run
 from camlib.playback import Cursor, Player
-from camlib.simulation import SimulationError, stock_state
+from camlib.simulation import ProgressUpdate, SimulationError, Update, VerificationUpdate, stock_state
 from camlib.verification import StockContactOptions, StreamChecks
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -299,21 +300,107 @@ class IndexedJob(unittest.TestCase):
         self.assertEqual(source["machine"]["frame"]["z"], (0, 0, 1))
         self.assertEqual(tuple(source["manifest"]["indexed"]["frame"]["z"]), (0, 0, -1))
 
-    def test_one_program_turns_the_table_between_the_setups(self):
-        rotary = table()
-        made = job(rotary=rotary)
+    def turning(self, made):
+        """The job's machine: a mill with its table standing at the first setup's angle as the program starts."""
         post = example("linuxcnc_rotary_post")
         tools, settings = self.machine(made.compile().setup("face0"))
         del settings["dialect"]
-        machine = post.define_machine(
+        return post.define_machine(
             "Test mill with a table",
             tools,
-            rotary.kinematics,
+            made.setups[0].rotary.kinematics,
             post.rotary_words(decimals=3, axis_tolerance_deg=0.01, wrapped=(False,), inverse_time_decimals=3),
-            # The table stands at the first setup's angle as the program starts.
             rotary_setup=camlib.RotarySetup(start_rotary_deg=(0,)),
             **settings,
         )
+
+    def test_the_program_as_read_back_is_shown_move_by_move(self):
+        made = job(rotary=table())
+        machine = self.turning(made)
+        stock, begun, moves, checks, planned, thought = None, [], [], [], [], []
+
+        def rays(state):
+            out = {}
+            for axis in range(3):
+                counts, values = state.rays(axis)
+                counts = struct.unpack(f"<{len(counts) // 4}I", counts)
+                values, at = struct.unpack(f"<{len(values) // 8}d", values), 0
+                for index, n in enumerate(zip(counts[::2], counts[1::2])):
+                    out[axis, index] = (n, values[at : at + 2 * sum(n)])
+                    at += 2 * sum(n)
+            return out
+
+        def shown(step):
+            nonlocal stock
+            if step.update is None:
+                begun.append((step.setup, step.state.position))
+                # The first setup starts with the whole bar, every other one with what the last left.
+                stock = stock or rays(step.state)
+                self.assertEqual(rays(step.state), stock)
+            elif isinstance(step.update, Update):
+                heads, values = step.state.changed_rays(step.update)
+                heads, at = struct.unpack(f"<{len(heads) // 4}I", heads), 0
+                self.assertEqual(len(heads) // 4, step.update.changed_count)
+                values = struct.unpack(f"<{len(values) // 8}d", values)
+                for axis, index, *n in zip(*[iter(heads)] * 4):
+                    stock[axis, index] = (tuple(n), values[at : at + 2 * sum(n)])
+                    at += 2 * sum(n)
+                moves.append((step.setup, step.update.motion, step.line, step.seconds))
+            else:
+                self.assertIsInstance(step.update, VerificationUpdate)
+                checks.append(step.update.kind)
+            if len(moves) % 4 == 0:
+                self.assertEqual(rays(step.state), stock)
+
+        options = dict(machine=machine, executable=engine(), on_replay=shown)
+        program = made.post_program(
+            accept={"unchecked_machine"}, on_operation=planned.append, on_progress=thought.append, **options
+        )
+        self.assertEqual(program.text, made.post_program(machine=machine, accept={"unchecked_machine"}).text)
+        faces = [f"face{k}" for k in range(4)]
+        self.assertEqual(list(dict.fromkeys(s for s, _ in begun)), faces)
+        self.assertEqual(begun[0][1], START)
+        self.assertEqual(len(moves), program.motions)
+        self.assertIn("solid", checks)
+        for setup, motion, line, seconds in moves:
+            text = program.text.splitlines()[line - 1]
+            self.assertRegex(text, r"[XYZA]-?\d", (setup, motion))
+            if motion["kind"] == "cut":
+                self.assertRegex(text, r"X45")
+                self.assertAlmostEqual(seconds, 5)
+        lines = [line for _, _, line, _ in moves]
+        self.assertEqual(lines, sorted(lines))
+        # A quarter turn at 3600 degrees a minute.
+        turns = [(s, m, t) for s, m, _, t in moves if m.get("axis", {}).get("law") == "joints"]
+        turned = [(s, m, t) for s, m, t in turns if m["axis"]["from_rad"] != m["axis"]["to_rad"]]
+        self.assertEqual(len(turned), 3)
+        for _, _, seconds in turned:
+            self.assertGreaterEqual(seconds, 1.5 - 1e-9)
+        self.assertEqual(
+            [(u.setup, u.update.stage) for u in planned if u.update.stage == "begin"], [(f, "begin") for f in faces]
+        )
+        self.assertEqual({u.setup for u in thought}, set(faces))
+        self.assertTrue(all(isinstance(u.update, ProgressUpdate) for u in thought))
+
+        # A program that is refused was shown all the same.
+        stock, count = None, len(moves)
+        moves.clear()
+        with self.assertRaises(ExportRefused):
+            made.post_program(**options)
+        self.assertEqual(len(moves), count)
+
+        # And whoever watches can stop it.
+        def stop(step):
+            raise TimeoutError("enough")
+
+        with self.assertRaisesRegex(TimeoutError, "enough"):
+            made.post_program(**dict(options, on_replay=stop))
+        with self.assertRaisesRegex(TimeoutError, "enough"):
+            made.post_program(machine=machine, executable=engine(), on_operation=stop)
+
+    def test_one_program_turns_the_table_between_the_setups(self):
+        made = job(rotary=table())
+        machine = self.turning(made)
         with TemporaryDirectory() as directory:
             path = Path(directory) / "bar.ngc"
             with self.assertRaises(ExportRefused):

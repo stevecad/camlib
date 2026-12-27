@@ -4632,6 +4632,9 @@ the first block to the last, before the file is released. Without a crash model 
 as `post_nc` does. A tool that stays in the spindle from one setup to the next is not changed again. The program has to
 know where the rotary joints stand as it starts: `Machine.rotary_setup=RotarySetup(start_rotary_deg=...)`, the crash
 model's `initial_rotary_deg`, or an `index_position_mm` for the first setup too, where it then turns them.
+`on_operation` and `on_progress` give each setup's planning as it goes. `on_replay` gives what a player shows: every move
+of the program as read back, index moves included, with the stock after it (`state.changed_rays(update)`: only what the
+move changed), its line in the program and its time; also for a program that is then refused.
 `job.programs()` gives the planned programs to a post of your own, each with a `RotarySetup`: its joint values, its index
 position and the planned way to it (`index_moves`).
 

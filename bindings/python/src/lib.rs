@@ -1921,6 +1921,39 @@ impl DexelReceiver {
             .accept_end(frame, camlib::stream::DEFAULT_FRAME_LIMIT)
             .map_err(PyValueError::new_err)
     }
+    /// The rays a move frame of this run changes, as they are after it: per
+    /// ray its axis, index, possible and certain interval counts (u32), then
+    /// every interval's (start, end) as f64, in the same order.
+    fn changed_rays<'py>(
+        &self,
+        py: Python<'py>,
+        frame: &[u8],
+    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+        let chunk = camlib::stream::decode_dexel_chunk_frame(
+            self.inner.manifest(),
+            frame,
+            camlib::stream::DEFAULT_FRAME_LIMIT,
+        )
+        .map_err(PyValueError::new_err)?;
+        let mut heads = Vec::with_capacity(chunk.changes.len() * 16);
+        let mut values = vec![];
+        for c in &chunk.changes {
+            let spans = [&c.after.possible, &c.after.certain];
+            for n in [
+                u32::from(c.axis),
+                c.index,
+                spans[0].len() as u32,
+                spans[1].len() as u32,
+            ] {
+                heads.extend_from_slice(&n.to_le_bytes());
+            }
+            for i in spans.iter().flat_map(|s| s.as_slice()) {
+                values.extend_from_slice(&i[0].to_le_bytes());
+                values.extend_from_slice(&i[1].to_le_bytes());
+            }
+        }
+        Ok((PyBytes::new(py, &heads), PyBytes::new(py, &values)))
+    }
     fn checkpoint<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let bytes = self
             .inner

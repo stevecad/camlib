@@ -22,7 +22,10 @@ from .simulation import (
     Simulation,
     SweepOptions,
     ToolChangeInPlace,
+    Update,
     VerificationUpdate,
+    motion_seconds,
+    rotary_joints,
 )
 
 _ID = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
@@ -350,6 +353,23 @@ def _drained(generator):
     drain = _Drain(generator)
     for _ in drain:
         pass
+    return drain.result
+
+
+def _shown(updates, setup, state, checked, rapid_mm_min, on_replay):
+    """A replay's updates (``_checked``), each given to ``on_replay`` as a ``ReplayUpdate`` as it is made."""
+    joints = rotary_joints(state.manifest)
+    blocks = iter([c for c in checked if c['motion'] is not None])
+    on_replay(ReplayUpdate(setup, state))
+    drain = _Drain(updates)
+    for update in drain:
+        if isinstance(update, Update):
+            feed = update.motion['feed_mm_min']
+            seconds = motion_seconds(update.motion, rapid_mm_min if feed is None else feed, joints)
+            on_replay(ReplayUpdate(setup, state, update, next(blocks)['line_interval'][0], seconds))
+        else:
+            on_replay(ReplayUpdate(setup, state, update))
+        yield update
     return drain.result
 
 
@@ -1265,7 +1285,7 @@ class Job:
         return [(program, setup) for program, setup, _ in self._programs(self.compile(), executable)]
 
     @staticmethod
-    def _programs(compiled, executable, stated=None):
+    def _programs(compiled, executable, stated=None, on_operation=None, on_progress=None, progress_interval_s=0.25):
         """``stated``: the machine's own ``RotarySetup`` (its mode, and where the joints stand at the start)."""
         from .post import _event_data
         from .posted import OperationEvents
@@ -1284,16 +1304,23 @@ class Job:
             first, follows = before is None, 'next' in config['indexed']
             events, turned = [], []
 
-            def at(update, events=events, turned=turned):
+            def at(update, events=events, turned=turned, setup=setup.id):
                 # What follows in the operation is the way to the next setup.
                 if update.stage == 'index':
                     turned.append(len(events))
+                if on_operation is not None:
+                    on_operation(JobUpdate(setup, update))
+
+            def planning(update, setup=setup.id):
+                on_progress(JobUpdate(setup, update))
 
             source = OperationEvents(
                 Simulation(**config, executable=executable),
                 reuse_active_tool=True,
                 active_tool=tool,
                 on_operation=at,
+                on_progress=None if on_progress is None else planning,
+                progress_interval_s=progress_interval_s,
             )
             try:
                 for event in source:
@@ -1325,7 +1352,21 @@ class Job:
             config['indexed'].pop('next', None)
             yield replace(header, events=own), rotary, config
 
-    def post_program(self, *, machine, path=None, accept=(), executable=None, post=None, decoder=None, lowering=None):
+    def post_program(
+        self,
+        *,
+        machine,
+        path=None,
+        accept=(),
+        executable=None,
+        post=None,
+        decoder=None,
+        lowering=None,
+        on_operation=None,
+        on_progress=None,
+        progress_interval_s=0.25,
+        on_replay=None,
+    ):
         """One released program for every setup of a job on a rotary machine: planned, written
         (``camlib.multiaxis_post.post_setups``), read back, and the program as read back run on the shared stock, its
         index moves included, with every setup's checks and the job's ``part``, and against the machine's bodies
@@ -1334,7 +1375,11 @@ class Job:
 
         The first setup needs to know where the rotary joints stand as the program starts:
         ``Machine.rotary_setup.start_rotary_deg``, the crash model's ``initial_rotary_deg``, or the setup's own
-        ``index_position_mm``, where they are then turned to it."""
+        ``index_position_mm``, where they are then turned to it.
+
+        ``on_operation`` and ``on_progress`` receive the planning of each setup as ``JobUpdate``s, as ``Job.post``'s do
+        for one. ``on_replay`` receives a ``ReplayUpdate`` for everything the program as read back does on the stock,
+        before anything is refused or released: what a player shows. An exception from any of them stops the job."""
         from .export import accepted, gate, machine_results, unchecked
         from .multiaxis_post import post_setups
 
@@ -1349,7 +1394,15 @@ class Job:
         rows = [
             (setup, *row)
             for setup, row in zip(
-                compiled.setups, self._programs(compiled, executable, getattr(machine, 'rotary_setup', None))
+                compiled.setups,
+                self._programs(
+                    compiled,
+                    executable,
+                    getattr(machine, 'rotary_setup', None),
+                    on_operation,
+                    on_progress,
+                    progress_interval_s,
+                ),
             )
         ]
         written = post_setups(
@@ -1359,7 +1412,9 @@ class Job:
             **({} if post is None else dict(post=post)),
             **({} if decoder is None else dict(decoder=decoder)),
         )
-        results, checked = self._replay([(setup, config) for setup, _, _, config in rows], written, executable)
+        results, checked = self._replay(
+            [(setup, config) for setup, _, _, config in rows], written, executable, on_replay, machine.rapid_mm_min
+        )
         findings = [dict(f, setup=r.setup) for r in results for f in r.findings] + machine_results(checked)
         gate(findings, kinds)
         text = written.text
@@ -1383,7 +1438,7 @@ class Job:
         )
 
     @staticmethod
-    def _replay(rows, written, executable):
+    def _replay(rows, written, executable, on_replay=None, rapid_mm_min=None):
         """The program as read back, setup by setup, on the stock it shares and against the machine's bodies: each
         stretch's ``SetupResult`` and the machine check's report."""
         tools = _joined(t for _, config in rows for t in config['tools'])
@@ -1440,6 +1495,8 @@ class Job:
                 ) as sim:
                     bodies.setup(sim.manifest_frame.payload.tobytes().decode(), lines, checked)
                     updates = _checked(setup.id, sim.run(source), lambda sim=sim: sim.state, setup.rotary)
+                    if on_replay is not None:
+                        updates = _shown(updates, setup.id, sim.state, checked, rapid_mm_min, on_replay)
                     results.append(_drained(updates))
         return results, bodies.finish()
 
@@ -1540,6 +1597,23 @@ class PostedProgram:
 class JobUpdate:
     setup: str
     update: object
+
+
+@dataclass(frozen=True)
+class ReplayUpdate:
+    """One step of a job's program as it is read back and run on the stock (``Job.post_program(on_replay=...)``).
+
+    ``state`` is the live stock after it (``camlib.DexelStockState``, in the part's coordinates; clone it to keep it).
+    ``update`` is the move (``camlib.simulation.Update``, whose motion is in the setup's coordinates) or a check's
+    ``VerificationUpdate``; None where the stock is as a stretch of the setup begins, with the tool at
+    ``state.position``: at the setup's start, and after a tool change that leaves the tip somewhere new. For a move,
+    ``line`` is the number of the program's first line that makes it and ``seconds`` its nominal time."""
+
+    setup: str
+    state: object
+    update: object = None
+    line: int | None = None
+    seconds: float | None = None
 
 
 class JobRun:
