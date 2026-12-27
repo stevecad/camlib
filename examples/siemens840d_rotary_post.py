@@ -197,6 +197,14 @@ class Siemens840DRotaryPost(RotaryPost, GCodePost):
 
     def on_tool_change(self, event):
         d = self.machine.dialect
+        if self.rw.length_in_program:
+            # The program holds the length: none of the control's.
+            self.emit(f'T{event.number}')
+            if d.tool_change == 'm6':
+                self.emit('M6')
+            self.emit('D0')
+            self._edge = None
+            return
         if d.tool_change == 'm6':
             self.emit(f'T{event.number}')
             self.emit('M6', f'D{event.length_register}')
@@ -237,6 +245,8 @@ class Siemens840DRotaryPost(RotaryPost, GCodePost):
         self.emit(self.machine.dialect.work_offsets[self.machine.work_offset - 1])
 
     def enter_mode(self, e):
+        if e.mode == 'joints' and self.rw.length_in_program:
+            return
         self._length(e.register)
         if e.mode == 'joints':
             return

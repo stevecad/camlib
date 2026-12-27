@@ -204,6 +204,8 @@ class FanucRotaryPost(RotaryPost, GCodePost):
     def enter_mode(self, e):
         length = f'H{e.register}'
         if e.mode == 'joints':
+            if self.rw.length_in_program:
+                return
             # With the first position: a bare G43 is a move by the offset
             # (F0F-M, p. 187).
             self.prefix = ('G43', length)
