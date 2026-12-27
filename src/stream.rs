@@ -421,6 +421,7 @@ impl StreamManifest {
             .iter()
             .find(|t| t.id == tool)
             .and_then(|t| crate::lift::Lifts::new(t, self.sweep.tolerance_mm))
+            .map(|l| if self.leans() { l.leaning() } else { l })
             .is_some_and(|l| l.bounds_clear(stock, start))
     }
     /// How operation `op`'s planner splits its straight-up retracts (#441),
@@ -435,13 +436,14 @@ impl StreamManifest {
             .iter()
             .find(|t| t.id == op.tool())
             .and_then(|t| crate::lift::Lifts::new(t, self.sweep.tolerance_mm))
-            .map(|l| {
-                if self.indexed.is_some() {
-                    l.by_bounds_only()
-                } else {
-                    l
-                }
+            .map(|l| match &self.indexed {
+                Some(setup) if setup.leans() => l.by_bounds_only().leaning(),
+                Some(_) => l.by_bounds_only(),
+                None => l,
             })
+    }
+    fn leans(&self) -> bool {
+        self.indexed.as_ref().is_some_and(|setup| setup.leans())
     }
     /// The job of a mill-turn run (`crate::turning::mill`).
     pub fn mill_turn(&self) -> Option<&crate::turning::mill::MillTurnJob> {

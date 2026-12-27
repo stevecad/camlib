@@ -560,6 +560,14 @@ class IndexedJob(unittest.TestCase):
         self.assertEqual(program.material["status"], "clear")
         angles = [float(a) for a in re.findall(r"\bA(-?[\d.]+)", text)]
         self.assertEqual(list(dict.fromkeys(a for a in angles if a)), [90, 180, 270])
+        # The first setup states where the spindle stands as the machine turns to it: the program goes there before
+        # anything else, also where nothing has to turn. It is where the setup was planned from.
+        self.assertLess(text.index("T1"), text.index("G53"))
+        first = replace(made.setups[0], index_position_mm=(-5, 0, 100))
+        opened = replace(made, setups=(first, *made.setups[1:]))
+        lines = opened.post_program(machine=machine, accept={"unchecked_machine"}).text.splitlines()
+        self.assertEqual(lines[lines.index("T1") - 3 : lines.index("T1")], ["G53 G0 Z100", "G53 G0 X-5 Y0", "G54"])
+        self.assertEqual([w for line in lines for w in line.split() if w.startswith("A")], ["A90", "A180", "A270"])
         # Another machine than the one the setups were planned for.
         with self.assertRaisesRegex(ValueError, "Machine.kinematics"):
             made.post_program(machine=replace(machine, kinematics=table((0, 360)).kinematics))

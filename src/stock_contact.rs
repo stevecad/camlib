@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 
 const TILE: usize = 16;
 const NONE: usize = usize::MAX;
+/// A lift whose ends are this near above one another goes straight up: a
+/// program read back through a turned setup's frame has the rounding of the
+/// rotation in its points, far below any tolerance.
+const STRAIGHT_MM: f64 = 1e-9;
 #[derive(Clone, Debug)]
 struct Node {
     rect: [usize; 4], // exclusive cell rectangle
@@ -873,9 +877,14 @@ pub(crate) fn check_digested(
     // same axis keeps its cutting part in certified empty space (a canned
     // cycle's rapid retracts and re-entries).
     let axial = match motion.curve {
-        Curve::Line { start, end } if start[0] == end[0] && start[1] == end[1] => {
-            stock.axial_clear(&motion.tool, [start[0], start[1]], start[2].min(end[2]))
-                || (end[2] > start[2] && stock.departs_clear(&motion.tool, start))
+        Curve::Line { start, end }
+            if (start[0] - end[0]).hypot(start[1] - end[1]) <= STRAIGHT_MM =>
+        {
+            start[..2] == end[..2]
+                && stock.axial_clear(&motion.tool, [start[0], start[1]], start[2].min(end[2]))
+                || end[2] > start[2]
+                    && (stock.departs_clear(&motion.tool, start)
+                        || stock.departs_under_nothing(tool, start))
         }
         _ => false,
     };
@@ -1017,5 +1026,100 @@ mod index_update_tests {
         index.update(&cells, nx, &[]);
         assert_eq!(index.stats.updated_nodes, 0);
         assert_eq!(index.stats.scanned_cells, 0);
+    }
+}
+
+#[cfg(test)]
+mod lift_tests {
+    use super::*;
+    use crate::{
+        stock::{NEVER, StockSnapshot, SweepOptions},
+        tool::ToolAssembly,
+    };
+    use serde_json::json;
+
+    fn em() -> PreparedAssembly {
+        let tool: ToolAssembly = serde_json::from_value(json!({
+            "id": "em",
+            "cutter": {"id": "em", "name": "em", "shape": {"kind": "flat"},
+                "diameter_mm": 6, "cutting_length_mm": 8, "overall_length_mm": 60,
+                "shank_diameter_mm": 6, "flutes": 3, "center_cutting": true,
+                "material": "carbide", "neck": null},
+            "stickout_mm": 40, "gauge_length_mm": 90,
+            "holders": [{"z_min_mm": 40, "z_max_mm": 90, "radius_min_mm": 12, "radius_max_mm": 12}]
+        }))
+        .unwrap();
+        tool.prepare().unwrap()
+    }
+    fn line(kind: MoveKind, start: Vec3, end: Vec3) -> Motion {
+        Motion {
+            id: 1,
+            operation: "face".into(),
+            tool: "em".into(),
+            kind,
+            curve: Curve::Line { start, end },
+            feed_mm_min: (kind != MoveKind::Rapid).then_some(1000.),
+            axis: Default::default(),
+        }
+    }
+    /// A setup's view of a solid stock, 5 above the cut but for one wall of
+    /// height `wall` beside the place the cut ends at, and the cut made: out
+    /// of level by what the words of a turned setup leave.
+    fn cut(wall: f64, end: Vec3) -> Result<Stock, String> {
+        let spec = StockSpec {
+            version: 1,
+            units: "mm".into(),
+            min_mm: [0., 0., -20.],
+            max_mm: [40., 40., 30.],
+            cell_size_mm: 0.5,
+            max_cells: 100_000,
+        };
+        let mut shot: StockSnapshot = Stock::new(spec).unwrap().snapshot();
+        for (i, cell) in shot.cells.iter_mut().enumerate() {
+            let y = (i / 80) as f64 * 0.5;
+            cell.upper_mm = if y >= 23. { wall } else { 5. };
+            cell.lower_mm = -20.;
+        }
+        let mut stock = Stock::holding(shot).unwrap();
+        let motion = line(MoveKind::Cut, [10., 20., 2e-14], end);
+        let delta = stock.preview_sweep(&em(), &motion, 1., SweepOptions::default(), &NEVER)?;
+        stock.apply_delta(&delta)?;
+        stock.enable_contact_queries(&NEVER)?;
+        Ok(stock)
+    }
+    fn status(stock: &Stock, start: Vec3, end: Vec3) -> Status {
+        let motion = line(MoveKind::Rapid, start, end);
+        check(stock, &em(), &motion, Options::default(), &NEVER)
+            .unwrap()
+            .status
+    }
+
+    #[test]
+    fn a_lift_from_the_last_cut_is_clear_on_a_setups_view() {
+        let end = [30., 20., 0.];
+        let stock = cut(5., end).unwrap();
+        assert!(!stock.departs_clear("em", end));
+        assert_eq!(status(&stock, end, [30., 20., 20.]), Status::Clear);
+        // The rotation's rounding in the lift's end is still straight up.
+        assert_eq!(status(&stock, end, [30. + 2e-14, 20., 20.]), Status::Clear);
+        // Nothing is said of another place, or of a move that leans.
+        assert_ne!(
+            status(&stock, [29., 20., 0.], [29., 20., 20.]),
+            Status::Clear
+        );
+        assert_ne!(status(&stock, end, [30.5, 20., 20.]), Status::Clear);
+        // Down is no way out.
+        assert_ne!(status(&stock, end, [30., 20., -1.]), Status::Clear);
+    }
+
+    /// What stands higher than the flutes beside the cutter may hang over it:
+    /// such a cut is not made, so no lift starts under anything.
+    #[test]
+    fn nothing_hangs_over_a_lift() {
+        let end = [30., 20., 0.];
+        let stock = cut(7.9, end).unwrap();
+        assert_eq!(status(&stock, end, [30., 20., 20.]), Status::Clear);
+        assert!(cut(8.1, end).is_err());
+        assert!(!stock.departs_under_nothing(&em(), [30., 20., -1.]));
     }
 }

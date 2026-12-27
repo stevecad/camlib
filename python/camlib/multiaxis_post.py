@@ -1758,7 +1758,8 @@ class RotaryPostEngine(PostEngine):
         hold = mode in ('joints', 'plane')
         now = tuple(d.rot) if None not in d.rot else None
         way = () if before is None else setup.index_moves
-        if way or now is None or any(abs(a - b) > _SAME for a, b in zip(now, self.angles)):
+        opens = first and setup.goes_to_index
+        if way or opens or now is None or any(abs(a - b) > _SAME for a, b in zip(now, self.angles)):
             if setup.index_position_mm is None:
                 raise ValueError(
                     f'setup {name}: the rotary axes turn to '
