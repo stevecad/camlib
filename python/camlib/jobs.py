@@ -793,6 +793,17 @@ class CompiledSetup:
             )
         return replace(header, frame=own), replace(machine, frame=own)
 
+    def _starts_at_index(self, kinematics, position):
+        """Whether the setup is planned from where the spindle stands at that index position: the tip of one of its
+        tools is at its start there."""
+        f, start = self.frame, self.config['initial_position_mm']
+        tip = tuple(o + sum(v * axis[k] for v, axis in zip(start, (f.x, f.y, f.z))) for k, o in enumerate(f.origin_mm))
+        at = tuple(self.rotary['rotary_deg'])
+        # A micrometre: what a start and an index position given in thousandths may differ by.
+        return any(
+            math.dist(kinematics.linear(tip, at, t['gauge_length_mm']), position) <= 1e-3 for t in self.config['tools']
+        )
+
     def _rotary_setup(self, stated=None):
         from .postprocessor import RotarySetup
 
@@ -1352,6 +1363,11 @@ class Job:
                 compiled.setups, self._programs(compiled, executable, getattr(machine, 'rotary_setup', None))
             )
         ]
+        # A program planned from the first setup's index position goes there first: the machine may stand anywhere.
+        setup, program, rotary, config = rows[0]
+        if rotary is not None and rotary.index_position_mm is not None:
+            opens = setup._starts_at_index(machine.kinematics, rotary.index_position_mm)
+            rows[0] = setup, program, replace(rotary, goes_to_index=opens), config
         written = post_setups(
             [(program, rotary) for _, program, rotary, _ in rows],
             machine,

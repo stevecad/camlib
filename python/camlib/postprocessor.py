@@ -516,6 +516,9 @@ class RotarySetup:
     ``index_moves`` is the way from the setup before, as the job planned it and proved it clear (``Job.programs``): its
     moves and ``RotaryClamp`` events, in that setup's coordinates. The post then turns the joints in that order, works
     the brakes where it does, and the program read back must have the tool at the planned places.
+
+    ``goes_to_index``: a program that begins with this setup goes to ``index_position_mm`` whether or not a joint turns.
+    ``Job.post_program`` says so of a first setup planned from there: the machine may stand anywhere as it starts.
     """
 
     rotary_deg: tuple | None = None
@@ -524,9 +527,12 @@ class RotarySetup:
     mode: str | None = None
     cylinder_radius_mm: float | None = None
     index_moves: tuple = ()
+    goes_to_index: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'index_moves', tuple(self.index_moves))
+        if self.goes_to_index and self.index_position_mm is None:
+            raise ValueError('goes_to_index needs the index_position_mm it goes to')
         if any(not isinstance(e, (Motion, RotaryClamp)) for e in self.index_moves):
             raise ValueError('index_moves are the Motion and RotaryClamp events that turn the machine to the setup')
         for name, count in (('rotary_deg', None), ('start_rotary_deg', None), ('index_position_mm', 3)):

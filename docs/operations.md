@@ -4631,8 +4631,8 @@ setup's checks and the comparison with the finished part, and against the machin
 the first block to the last, before the file is released. Without a crash model it needs `accept={"unchecked_machine"}`,
 as `post_nc` does. A tool that stays in the spindle from one setup to the next is not changed again. The program has to
 know where the rotary joints stand as it starts: `Machine.rotary_setup=RotarySetup(start_rotary_deg=...)`, the crash
-model's `initial_rotary_deg`, or an `index_position_mm` for the first setup too. A program whose first setup states one
-goes there first (Z, then X and Y), and turns the joints there when they stand elsewhere.
+model's `initial_rotary_deg`, or an `index_position_mm` for the first setup too, where the program then turns them. A
+program whose first setup starts at that position goes there first (Z, then X and Y), whether or not a joint turns.
 `job.programs()` gives the planned programs to a post of your own, each with a `RotarySetup`: its joint values, its index
 position and the planned way to it (`index_moves`).
 
