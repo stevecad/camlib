@@ -18,6 +18,7 @@ use crate::{
     travel::{ArcGap, Calibration, Outside, Travel},
 };
 use serde::{Deserialize, Serialize};
+pub(crate) mod room;
 use std::{
     collections::BTreeMap,
     f64::consts::{FRAC_PI_2, PI, TAU},

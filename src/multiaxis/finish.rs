@@ -39,11 +39,12 @@ use super::{
     square_to, stock_view, sub, tangent, turned, unit,
 };
 use crate::{
-    kinematics::{Kinematics, PreparedKinematics, angle_between},
+    kinematics::{Kinematics, PreparedKinematics, angle_between, rotate},
     motion::{
         Coolant, Curve, Event, MIN_LINE_MM, Motion, MoveKind, SpindleDirection, Vec3, WorkFrame,
     },
     pocket::ResidualStatus,
+    pose_lowering::room::{Detour, KEEP_OFF, Stand, TurningRoom},
     stock::{CancelSignal, Stock, StockSpec},
     surface::{SurfaceMesh, oblique::ObliqueSurface},
     tool::{CutterShape, ToolAssembly, valid_id},
@@ -61,6 +62,10 @@ pub struct AxisMachine {
     /// the part's.
     #[serde(default = "WorkFrame::identity")]
     pub frame: WorkFrame,
+    /// Where its rotary joints stand as the operation begins; where they
+    /// point the tool along the setup's +Z when not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotary_rad: Option<[f64; 2]>,
 }
 impl AxisMachine {
     /// The machine with the setup's coordinates in place of the part's.
@@ -256,7 +261,7 @@ pub struct MultiaxisReport {
     /// per millimetre) the smoothing could not bring under the limit within
     /// its allowance: the feed does it when the moves are lowered.
     pub steps_left_to_the_feed: usize,
-    /// Times a pass was broken because a rotary joint had to turn back.
+    /// Times a cut was broken because a rotary joint had to turn back.
     pub rewinds: usize,
     /// The most the smooth normal leaves a facet's own.
     pub normal_spread_deg: f64,
@@ -335,6 +340,10 @@ const UP: Vec3 = [0., 0., 1.];
 
 struct Planner {
     placer: Placer,
+    /// The machine as if the joint that winds had no end (`smooth`).
+    endless: Option<PreparedKinematics>,
+    /// What its joints have the travel for, where they have ends.
+    room: Option<TurningRoom>,
     surface: DriveSurface,
     field: AxisField,
     avoid: f64,
@@ -542,7 +551,9 @@ impl Planner {
         out: &mut Pass,
         cancel: &impl CancelSignal,
     ) -> Result<Vec<Vec<Sample>>, String> {
-        let Some(machine) = &self.placer.machine else {
+        // Where the joint that winds runs out the cut is broken once its moves
+        // are known (`MultiaxisPlan::route`), so its ends say nothing here.
+        let Some(machine) = &self.endless else {
             let Some(most) = self.turn else {
                 return Ok(vec![run]);
             };
@@ -1078,13 +1089,40 @@ impl Planner {
             from[0], from[1], from[2], to[0], to[1], to[2]
         ))
     }
+    /// The axes of a way that turns the joints back, from one to another.
+    fn detour(&self, from: Vec3, to: Vec3, way: &Detour) -> Option<Vec<Vec3>> {
+        match way {
+            Detour::Over(by) => {
+                let mut axes = self.swing(from, *by).ok()?;
+                axes.extend(self.swing(*by, to).ok()?);
+                Some(axes)
+            }
+            Detour::Round { about, angle_rad } => {
+                let n = (angle_rad.abs() / SWING).ceil().max(1.) as usize;
+                Some(
+                    (1..=n)
+                        .map(|k| {
+                            if k == n {
+                                to
+                            } else {
+                                rotate(*about, angle_rad * k as f64 / n as f64, from)
+                            }
+                        })
+                        .collect(),
+                )
+            }
+        }
+    }
     /// Poses outside the box from one such pose to another. With the box in
     /// a ball of radius `r` round `C`, tips `C + D a` with
     /// `D (1 - w^2 / 8) >= r` stay outside for a turn of `w` between two of
     /// them: on the way `(T(s) - C) . a(s)` is
     /// `D ((1-s) cos(s w) + s cos((1-s) w)) >= D (1 - w^2 / 8)`.
-    fn around(&self, from: Pose, to: Pose) -> Result<Vec<Pose>, String> {
-        if from.1 == to.1 {
+    ///
+    /// `by`: through these axes, the last of them `to`'s, instead of the
+    /// shortest way.
+    fn around(&self, from: Pose, to: Pose, by: Option<&[Vec3]>) -> Result<Vec<Pose>, String> {
+        if from.1 == to.1 && by.is_none() {
             return Ok(vec![to]);
         }
         let centre = lerp(self.low, self.high, 0.5);
@@ -1092,7 +1130,10 @@ impl Planner {
         let ring = radius / (1. - SWING * SWING / 8.);
         let at = |axis: Vec3| (along(centre, axis, ring), axis);
         let mut out = vec![at(from.1)];
-        out.extend(self.swing(from.1, to.1)?.into_iter().map(at));
+        match by {
+            Some(axes) => out.extend(axes.iter().map(|axis| at(*axis))),
+            None => out.extend(self.swing(from.1, to.1)?.into_iter().map(at)),
+        }
         out.push(to);
         Ok(out)
     }
@@ -1114,9 +1155,24 @@ struct Draft {
     contacts: Option<[Contact; 2]>,
 }
 
+/// How to come to a cut, and how much of it can be cut from there.
+struct Route {
+    /// The axes to turn through on the way, where the shortest way leaves a
+    /// rotary joint without the travel.
+    by: Option<Vec<Vec3>>,
+    /// The poses of the cut the joints can follow.
+    follows: usize,
+    /// The joints after them.
+    stand: Option<Stand>,
+}
+
 pub struct MultiaxisPlan {
     op: MultiaxisFinishOperation,
     planner: Planner,
+    /// Where the machine's rotary joints may stand at the end of the queue.
+    stand: Option<Stand>,
+    /// Where they stood at the start.
+    start_rad: [f64; 2],
     initial: Vec3,
     next_id: u64,
     at: Pose,
@@ -1218,6 +1274,18 @@ impl MultiaxisPlan {
             ));
         }
         let machine = op.machine.as_ref().map(|m| m.prepare()).transpose()?;
+        let endless = machine.as_ref().map(TurningRoom::endless).transpose()?;
+        let room = machine.as_ref().and_then(TurningRoom::new);
+        let mut start = op.machine.as_ref().and_then(|m| m.rotary_rad);
+        if let (None, Some(machine)) = (start, &machine) {
+            let found = machine.reach_axis(UP, [0.; 2])?;
+            start = found.first().map(|s| s.rotary_rad);
+        }
+        // The setup's own axis out of reach: the post says so.
+        let stand = match (&room, start) {
+            (Some(room), Some(start)) => Some(room.stand(UP, start)?),
+            _ => None,
+        };
         let limits = machine.as_ref().map_or_else(Vec::new, |m| {
             m.declared()
                 .joints
@@ -1235,6 +1303,8 @@ impl MultiaxisPlan {
             .min(radius / 4.)
             .max(8. * op.path_error_mm);
         let planner = Planner {
+            endless,
+            room,
             tool: stock_view::cylinders(&tool),
             placer: Placer {
                 tool,
@@ -1366,6 +1436,8 @@ impl MultiaxisPlan {
         Ok(Self {
             op,
             planner,
+            stand,
+            start_rad: start.unwrap_or_default(),
             initial,
             next_id: first_id,
             at: (initial, UP),
@@ -1685,17 +1757,162 @@ impl MultiaxisPlan {
         }
         Ok(())
     }
+    /// How to turn from an axis, where the joints stand so, to a cut's first, so that the
+    /// machine's rotary joints have the travel for the cut: the shortest way
+    /// where they do, else the first that does, else the one that follows
+    /// the cut farthest. `home`: it is the way back to the start.
+    fn route(
+        &self,
+        from: Vec3,
+        stand: Option<&Stand>,
+        cut: &[Vec3],
+        home: bool,
+    ) -> Result<Route, String> {
+        let all = |stand| Route {
+            by: None,
+            follows: cut.len(),
+            stand,
+        };
+        let (Some(room), Some(stand)) = (&self.planner.room, stand) else {
+            return Ok(all(None));
+        };
+        let to = cut[0];
+        let follow = |axes: &[Vec3], stand: &Stand, keep: f64| -> Result<(usize, Stand), String> {
+            let mut at = stand.clone();
+            for (k, axis) in axes.iter().enumerate() {
+                match room.turn(&at, *axis, keep)? {
+                    Some(next) => at = next,
+                    None => return Ok((k, at)),
+                }
+            }
+            Ok((axes.len(), at))
+        };
+        let mut best: Option<Route> = None;
+        let ways: Vec<Option<Detour>> = std::iter::once(None)
+            .chain(room.detours(from, to).into_iter().map(Some))
+            .collect();
+        for (keep, way) in KEEP_OFF
+            .iter()
+            .flat_map(|k| ways.iter().map(move |w| (*k, w)))
+        {
+            let axes = match way {
+                None => self.planner.swing(from, to).ok(),
+                Some(way) => self.planner.detour(from, to, way),
+            };
+            let Some(axes) = axes else { continue };
+            let (turned, there) = follow(&axes, stand, keep)?;
+            if turned < axes.len() {
+                continue;
+            }
+            let (follows, stand) = follow(cut, &there, keep)?;
+            if home && !room.returned(&stand, self.start_rad) {
+                continue;
+            }
+            if best.as_ref().is_none_or(|b| follows > b.follows) {
+                best = Some(Route {
+                    by: way.is_some().then_some(axes),
+                    follows,
+                    stand: Some(stand),
+                });
+            }
+            if follows == cut.len() {
+                break;
+            }
+        }
+        // Where no way does, the post names the place.
+        Ok(best.filter(|b| b.follows > 0).unwrap_or_else(|| all(None)))
+    }
+    /// A cut parted where the joints have to turn back: as far as the route
+    /// goes or a little less, where the tool can leave, come again, and go
+    /// on. None where there is no such place.
+    fn part(
+        &self,
+        cut: &[Sample],
+        route: &Route,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<[Vec<Sample>; 2]>, String> {
+        let n = route.follows;
+        let (Some(room), Some(stand)) = (&self.planner.room, &route.stand) else {
+            return Ok(None);
+        };
+        let axis = |k: usize| cut[k].placed.axis;
+        // Farther back than this the cut would be made twice for long.
+        const BACK: usize = 32;
+        for last in (1..n).rev().take(BACK) {
+            // Where the joints, turned back, pass the place they ran out at.
+            let past: Vec<Vec3> = (last..=n).map(axis).collect();
+            let on = self.route(axis(last), Some(stand), &past, false)?;
+            if on.follows == past.len()
+                && on.stand.is_some()
+                && self.planner.way(cut[last].pose(), cancel)?
+            {
+                let mut rest = cut[last..].to_vec();
+                rest[0].link = false;
+                return Ok(Some([cut[..=last].to_vec(), rest]));
+            }
+        }
+        // A joint of one turn is at both its ends in one place only.
+        let (a, b) = (cut[n - 1], cut[n]);
+        let mut found: [Option<Sample>; 2] = [None; 2];
+        let mut share = [0., 1.];
+        for _ in 0..60 {
+            let s = (share[0] + share[1]) / 2.;
+            let Ok(m) = self.planner.between(&a, &b, s, cancel)? else {
+                return Ok(None);
+            };
+            let past = room.turn(stand, m.placed.axis, KEEP_OFF[1])?.is_none();
+            share[usize::from(past)] = s;
+            found[usize::from(past)] = Some(m);
+        }
+        let [Some(end), Some(mut start)] = found else {
+            return Ok(None);
+        };
+        start.link = false;
+        if distance(a.placed.tip, end.placed.tip) + angle_between(a.placed.axis, end.placed.axis)
+            < 1e-9
+        {
+            // Nothing would be cut before the joints turn back again.
+            return Ok(None);
+        }
+        if !(self.planner.way(end.pose(), cancel)? && self.planner.way(start.pose(), cancel)?) {
+            return Ok(None);
+        }
+        let (Ok(up), Ok(on)) = (
+            self.planner.prove(a, end, 0, cancel)?,
+            self.planner.prove(start, b, 0, cancel)?,
+        ) else {
+            return Ok(None);
+        };
+        let first = [&cut[..n], &up[..]].concat();
+        let rest = [&[start][..], &on[..], &cut[n + 1..]].concat();
+        Ok(Some([first, rest]))
+    }
     fn approach(
         &mut self,
-        cut: Vec<Sample>,
+        mut cut: Vec<Sample>,
         stock: &Stock,
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
         let to = cut[0].pose();
-        if !self.step_over(to, stock, cancel)? {
+        let axes = |cut: &[Sample]| cut.iter().map(|s| s.placed.axis).collect::<Vec<Vec3>>();
+        let mut route = self.route(self.at.1, self.stand.as_ref(), &axes(&cut), false)?;
+        if route.follows < cut.len() {
+            if let Some([first, rest]) = self.part(&cut, &route, cancel)? {
+                cut = first;
+                self.cuts.push_front(rest);
+                self.report.cuts += 1;
+                self.report.rewinds += 1;
+                route = self.route(self.at.1, self.stand.as_ref(), &axes(&cut), false)?;
+            } else {
+                // The post names the place where the joint runs out.
+                route.stand = None;
+            }
+        }
+        self.stand = route.stand;
+        if route.by.is_some() || !self.step_over(to, stock, cancel)? {
             let from = self.leave(stock, cancel)?;
             let far = self.planner.out_of_the_way(to);
-            for pose in self.planner.around(from, far)? {
+            for pose in self.planner.around(from, far, route.by.as_deref())? {
                 self.push(MoveKind::Rapid, pose, None);
             }
             for h in self.planner.steps_out(to) {
@@ -1740,7 +1957,8 @@ impl MultiaxisPlan {
         let mut at = from.0;
         if from.1 != UP {
             // `around` ends its turn over the middle of the box, upright.
-            let mut way = self.planner.around(from, (from.0, UP))?;
+            let by = self.route(from.1, self.stand.as_ref(), &[UP], true)?.by;
+            let mut way = self.planner.around(from, (from.0, UP), by.as_deref())?;
             way.pop();
             for pose in &way {
                 self.push(MoveKind::Rapid, *pose, None);

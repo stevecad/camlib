@@ -705,6 +705,7 @@ fn axes_through_a_point_are_smoothed_past_the_rotary_pole() {
     op.machine = Some(Box::new(AxisMachine {
         kinematics: trunnion(2.),
         frame: WorkFrame::identity(),
+        rotary_rad: None,
     }));
     let stock = block([-10., -2., -5.], [10., 3., 1.]);
     let raw = run(op.clone(), &ball(), &stock);
@@ -733,6 +734,7 @@ fn axes_through_a_point_are_smoothed_past_the_rotary_pole() {
     stuck.machine = Some(Box::new(AxisMachine {
         kinematics: short,
         frame: WorkFrame::identity(),
+        rotary_rad: None,
     }));
     let said = refusal(stuck, &ball(), &stock);
     assert!(said.contains("outside its travel"), "{said}");

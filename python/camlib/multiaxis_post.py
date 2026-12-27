@@ -2386,7 +2386,10 @@ class RotaryPostEngine(PostEngine):
             event = _typed(data)
             if isinstance(event, Motion) and event.axis is not None:
                 if turning and (
-                    turning[0][0].tool != event.tool or len(turning) >= 256 and not _goes_on(turning[-1][0], event)
+                    turning[0][0].tool != event.tool
+                    or len(turning) >= 256
+                    and not _goes_on(turning[-1][0], event)
+                    and self._parts_after(turning[-1][0])
                 ):
                     yield from self._flush_turning(turning)
                 turning.append((event, data))
@@ -2394,6 +2397,23 @@ class RotaryPostEngine(PostEngine):
             yield from self._flush_turning(turning)
             yield from self._numbered(lambda e=event: self._event(e), data)
         yield from self._flush_turning(turning)
+
+    def _parts_after(self, motion):
+        """Whether the moves up to this one may be lowered without those that follow. Which whole turn the joint next to
+        the work is on is chosen with the tool along that joint's axis only, for all the moves up to the next such place:
+        where the joint has an end they are lowered together, or it runs out on a turn chosen without them."""
+        joints = self.kin.joints
+        if len(joints) < 2:
+            return True
+        outer = joints[1] if joints[1].side == 'work' else joints[0]
+        if outer.travel_deg is None:
+            return True
+        axis = _axis_end(motion, self, 1.0)
+        for place in (self.program.frame, self.kin.part_to_machine):
+            axis = [sum(axis[i] * v[k] for i, v in enumerate((place.x, place.y, place.z))) for k in range(3)]
+        about = _unit(outer.axis)
+        # The engine's own limit for the tool being along it (`AT_POLE`).
+        return math.hypot(*(axis[i - 2] * about[i - 1] - axis[i - 1] * about[i - 2] for i in range(3))) <= 1e-9
 
     def _flush_turning(self, turning):
         if not turning:

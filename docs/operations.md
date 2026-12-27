@@ -4110,7 +4110,12 @@ finish = MultiaxisFinish(
 
 It needs tri-dexel stock (`DexelStockSpec`) and a post that drives rotary
 axes. In a `Setup` with `rotary=` the operation is smoothed for that
-machine. Machining limits (avoid areas, containment) are two-dimensional and
+machine, and its rotary joints are turned back before they run out: out of the
+way between two cuts, over the direction where the joint next to the work may
+turn to any angle. A cut that asks for more than the joint has left is broken
+there and goes on once it has turned back (`rewinds` in the report). An
+operation with a `max_turn_deg_mm` of its own is planned without the machine, so
+the post refuses it where a joint runs out. Machining limits (avoid areas, containment) are two-dimensional and
 do not apply to a tool that leans: put clamps into `part`.
 
 ### The surface

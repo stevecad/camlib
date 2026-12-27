@@ -32,12 +32,14 @@ def example(name):
     return module
 
 
-def trunnion(part):
-    """A cradle A along X 50 mm under the part's zero, carrying a table C; ``part`` is where that zero is on it."""
+def trunnion(part, travel_deg=None):
+    """A cradle A along X 50 mm under the part's zero, carrying a table C, without an end unless it is given a travel;
+    ``part`` is where that zero is on it."""
+    turns = dict(wraps=True) if travel_deg is None else dict(travel_deg=travel_deg)
     kinematics = camlib.Kinematics(
         (
             camlib.RotaryJoint("A", "work", (-1, 0, 0), (0, 0, -50), 3000, travel_deg=(-30, 120)),
-            camlib.RotaryJoint("C", "work", (0, 0, -1), (0, 0, 0), 6000, wraps=True),
+            camlib.RotaryJoint("C", "work", (0, 0, -1), (0, 0, 0), 6000, **turns),
         ),
         part_to_machine=camlib.WorkFrame(part),
     )
@@ -335,6 +337,36 @@ class FiveAxisJob(unittest.TestCase):
                     left = min(left, out - math.sqrt(square) - 40)
             self.assertAlmostEqual(left, ridge, delta=0.01)
         self.released(job, machine)
+
+    def test_a_table_with_an_end_turns_back_and_the_cut_goes_on(self):
+        # The same rows, which lead by 15 degrees and so swing C right round the dome's top. A table with an end goes
+        # back over the pole between two cuts, or breaks one where C runs out: one of a single turn is at both its ends
+        # in one place only. The program reads back as planned, inside the travel, and the dome is whole.
+        job = dome_job()
+        (setup,) = job.setups
+        for travel in ((-180, 180), (0, 360), (-100, 270), (-249, 111), (-360, 360)):
+            for one_way in (True, False):
+                with self.subTest(travel=travel, one_way=one_way):
+                    operation = replace(setup.operations[0].operation, one_way=one_way)
+                    turned = replace(
+                        setup,
+                        operations=(camlib.OperationNode(operation, sources=()),),
+                        rotary=trunnion((0, 0, 0), travel),
+                    )
+                    again = replace(job, setups=(turned,))
+                    machine = control(again)
+                    self.released(again, machine)
+                    # Every place of the cap is as near a ball as on the table without an end.
+                    centres = [
+                        [t + 3 * a for t, a in zip(tip, axis)]
+                        for m in self.decoded(again, machine)
+                        for tip, axis in poses(turned.rotary.kinematics, m, 4)
+                    ]
+                    for x in range(-4, 5, 2):
+                        for y in range(-4, 5, 2):
+                            top = [x, y, math.sqrt(40**2 - x * x - y * y) + parts.CENTRE]
+                            left = min(math.dist(top, c) for c in centres) - 3
+                            self.assertLess(left, 0.06, (x, y))
 
 
 if __name__ == "__main__":
