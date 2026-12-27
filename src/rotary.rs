@@ -1669,10 +1669,13 @@ impl RotaryFinishPlan {
                     let rings = std::iter::once([first, first])
                         .chain(xs.windows(2).map(|pair| [pair[0], pair[1]]))
                         .chain([[last, last]]);
+                    let mut turn = start;
                     for (k, [a, b]) in rings.enumerate() {
-                        let turn = |k: usize| start + sense * k as f64;
-                        let k = k % at_a_time;
-                        out.push([[a, turn(k)], [b, turn(k + 1)]]);
+                        if k % at_a_time == 0 {
+                            turn = start;
+                        }
+                        out.push([[a, turn], [b, turn + sense]]);
+                        turn += sense;
                     }
                 } else {
                     for (k, x) in xs.iter().enumerate() {

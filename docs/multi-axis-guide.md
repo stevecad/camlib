@@ -319,9 +319,9 @@ shaft.compile()
 
 A cutter over the axis leaves walls parallel to itself. Where the walls have to run
 along the part's radii, give `Wrap(..., walls=camlib.RadialWalls(lead_mm=1))`. A
-drawing may run past a whole turn. Rings are cut one after another the same way
-round, and the table is never wound back between them: it has to turn without end
-(`wraps=True`), or give `turn_deg` and let it go to and fro.
+drawing may run past a whole turn. On a table without an end (`wraps=True`) rings
+are cut one after another the same way round, and it is never wound back between
+them. One that turns only so far goes to and fro, a ring each way.
 
 ## 6. Swarf: a ruled wall with the side of the cutter
 
