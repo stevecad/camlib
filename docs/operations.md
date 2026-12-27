@@ -4391,8 +4391,11 @@ a choice; a whole turn begins where the room does, if there is none from the
 start; and every operation, a wrapped one too, leaves the axis where it found
 it. So an axis that has the room for one turn has it for every level and for the
 operations after. An axis without an end winds on and takes the short way every
-time. A finishing helix winds on, a turn for every step and one at each end, and
-needs that room.
+time. A finishing helix winds on, a turn for every step and one at each end. An
+axis with an end cuts it in stretches of as many whole turns as it has the room
+for: the tool lifts off, the axis turns back, and the helix goes on where it was
+left, the same way round (`rewinds` in the report counts them). With room for one
+turn it lifts after every one, and rings, which never lift, take less time.
 
 ### Rotary finishing: `RotaryFinishing`
 

@@ -269,8 +269,9 @@ class RotaryFinishing:
 
     ``pattern``: ``"rings"`` round the part, one ``"helix"`` with a whole ring at each end, or passes ``"along"`` the
     axis; all in one stay-down run. On a machine whose axis turns only so far rings go to and fro within one turn, and a
-    helix needs the room for all of its turns. ``stepover`` is a :class:`PassDistance` or a :class:`PassScallop`. ``x_mm`` is where
-    the tool's centre runs along the axis, ``turn_deg`` where round it (None: all the way; not for a helix)."""
+    helix is cut in stretches of whole turns, the tool lifted off while the axis turns back. ``stepover`` is a
+    :class:`PassDistance` or a :class:`PassScallop`. ``x_mm`` is where the tool's centre runs along the axis,
+    ``turn_deg`` where round it (None: all the way; not for a helix)."""
 
     id: str
     tool: object

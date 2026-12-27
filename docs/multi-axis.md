@@ -2093,7 +2093,7 @@ compares with the plan like any block.
 | Cutter radius compensation (`G41`/`G42`) in a block where a rotary joint moves | the controllers' manuals read define it in a plane with the tool along that plane's normal; none defines it for a turning tool axis. Inside an indexed setup on a table machine it works as today. Refused: the controller's manual rules it out |
 | A canned cycle with rotary motion, or in a plane that is not a principal plane of the mode in force | LinuxCNC forbids the first; the second has no word. Written as its moves instead (existing mechanism), not refused |
 | An arc or helix not in a principal plane of the mode in force | lowered to checked lines (existing mechanism), not refused |
-| A `G93` block shorter than `F_tip / F_max` that cannot be merged | the controller's largest F word; refused naming the block |
+| A `G93` block shorter than `F_tip / F_max` that cannot join a neighbour | the controller's largest F word: written with that word, so the block runs slower than planned; not refused |
 | Any word whose semantics were not read in its control's manual | would risk hitting the machine: an unread word is a guess (AGENTS.md rule 1) |
 
 ### 10.6 Rounding

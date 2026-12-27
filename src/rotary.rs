@@ -39,7 +39,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
-    f64::consts::{FRAC_PI_2, TAU},
+    f64::consts::{FRAC_PI_2, PI, TAU},
 };
 
 /// A stretch of a pass between two points of it, (along the axis, angle).
@@ -332,20 +332,26 @@ impl Writer {
     }
     /// The turn work covers, from its lower angle to its upper one: the part of
     /// it given, or the whole one after the angle the axis was found at, or
-    /// `before` it. On an axis with an end where there is room: a whole turn may
-    /// begin anywhere.
+    /// `before` it.
     fn turn(&self, given: Option<[f64; 2]>, before: bool) -> [f64; 2] {
-        let Some([back, on]) = self.room else {
-            return given.unwrap_or([self.found, self.found + TAU]);
-        };
         if let Some(part) = given {
-            let shift = self.placed(part, &[]);
+            let shift = self.room.map_or(0., |_| self.placed(part, &[]));
             return part.map(|turn| turn + shift);
         }
-        let from = if before { self.found - TAU } else { self.found };
-        let whole = [from, from + TAU];
+        self.whole(1., before && self.room.is_some())
+    }
+    /// So many whole turns, from their lower angle to their upper one: those
+    /// after the angle the axis was found at, or `before` it. On an axis with an
+    /// end where there is room: whole turns may begin anywhere.
+    fn whole(&self, turns: f64, before: bool) -> [f64; 2] {
+        let all = TAU * turns;
+        let from = if before { self.found - all } else { self.found };
+        let whole = [from, from + all];
+        let Some([back, on]) = self.room else {
+            return whole;
+        };
         let shift = self.fits(whole).unwrap_or_else(|| {
-            let (least, most) = (self.found + back - from, self.found + on - from - TAU);
+            let (least, most) = (self.found + back - from, self.found + on - from - all);
             if least <= most {
                 0f64.clamp(least, most)
             } else {
@@ -353,6 +359,16 @@ impl Writer {
             }
         });
         whole.map(|turn| turn + shift)
+    }
+    /// The whole turns the axis can make one way before it has to be turned
+    /// back, of `wanted`: at least one, which the post refuses where even that
+    /// has no room.
+    fn unbroken(&self, wanted: usize) -> usize {
+        // Rounding of a turn.
+        const SAME: f64 = 1e-9;
+        self.room.map_or(wanted, |[back, on]| {
+            (((on - back) / TAU + SAME).floor() as usize).clamp(1, wanted)
+        })
     }
     /// Whether an axis with an end was found nearer to `b` than to `a`.
     fn starts_far(&self, [a, b]: [f64; 2]) -> bool {
@@ -1440,6 +1456,8 @@ pub struct RotaryFinishReport {
     /// Moves the planner could not prove clear of the part; the run's own
     /// check names each.
     pub unproven_moves: usize,
+    /// Times a helix was broken off because the axis had to turn back.
+    pub rewinds: usize,
     pub machining_scope: &'static str,
 }
 pub struct RotaryFinishPlan {
@@ -1520,6 +1538,7 @@ impl RotaryFinishPlan {
                 tip_radius_mm: [f64::INFINITY, 0.],
                 moves: 0,
                 unproven_moves: 0,
+                rewinds: 0,
                 machining_scope: "the part as a tool along the rotary axis' radius reaches it; what no radius sees stays as stock",
             },
             op,
@@ -1640,18 +1659,21 @@ impl RotaryFinishPlan {
                 let sense = if op.reverse { -TAU } else { TAU };
                 if op.pattern == RotaryPattern::Helix {
                     // A whole ring at each end, and one turn from ring to ring.
-                    let up = writer.at.turn;
-                    let end = up + sense * (xs.len() + 1) as f64;
-                    let all = [up.min(end), up.max(end)];
-                    let mut turn = up + if ends { writer.placed(all, &[]) } else { 0. };
-                    out.push([[xs[0], turn], [xs[0], turn + sense]]);
-                    for pair in xs.windows(2) {
-                        turn += sense;
-                        out.push([[pair[0], turn], [pair[1], turn + sense]]);
+                    // An axis with an end makes as many at a time as it has the
+                    // room for: with the tool lifted off it is turned back, and
+                    // the helix goes on where it was left.
+                    let at_a_time = writer.unbroken(xs.len() + 1);
+                    let [low, high] = writer.whole(at_a_time as f64, op.reverse);
+                    let start = if op.reverse { high } else { low };
+                    let (first, last) = (xs[0], xs[xs.len() - 1]);
+                    let rings = std::iter::once([first, first])
+                        .chain(xs.windows(2).map(|pair| [pair[0], pair[1]]))
+                        .chain([[last, last]]);
+                    for (k, [a, b]) in rings.enumerate() {
+                        let turn = |k: usize| start + sense * k as f64;
+                        let k = k % at_a_time;
+                        out.push([[a, turn(k)], [b, turn(k + 1)]]);
                     }
-                    turn += sense;
-                    let last = xs[xs.len() - 1];
-                    out.push([[last, turn], [last, turn + sense]]);
                 } else {
                     for (k, x) in xs.iter().enumerate() {
                         let [a, b] = if whole && ends {
@@ -1814,6 +1836,16 @@ impl RotaryFinishPlan {
         }
         Ok(())
     }
+    /// The tool off the part, up to the clearance.
+    fn lift(&mut self) -> Result<(), String> {
+        self.writer.radial(
+            self.feed_radius,
+            MoveKind::Retract,
+            Some(self.op.feed_mm_min),
+        )?;
+        self.writer
+            .radial(self.op.clearance_radius_mm, MoveKind::Rapid, None)
+    }
     pub fn next_motion_with_stock(
         &mut self,
         _stock: &Stock,
@@ -1831,27 +1863,29 @@ impl RotaryFinishPlan {
                 self.drained = true;
                 return Ok(None);
             }
-            let feed = Some(self.op.feed_mm_min);
             if self.next == self.passes.len() {
-                self.writer
-                    .radial(self.feed_radius, MoveKind::Retract, feed)?;
-                self.writer
-                    .radial(self.op.clearance_radius_mm, MoveKind::Rapid, None)?;
+                self.lift()?;
                 self.writer.home(self.op.clearance_radius_mm)?;
             } else {
                 let [from, to] = self.passes[self.next];
-                if self.next == 0 {
+                let at = [self.writer.at.x, self.writer.at.turn];
+                // Only a helix is ever a turn or more from where it goes on.
+                let turned_back = self.next > 0
+                    && self.op.pattern == RotaryPattern::Helix
+                    && (from[1] - at[1]).abs() > PI;
+                if turned_back {
+                    self.lift()?;
+                    self.report.rewinds += 1;
+                }
+                if self.next == 0 || turned_back {
                     over(&mut self.writer, from, self.op.clearance_radius_mm)?;
                     self.writer
                         .radial(self.feed_radius, MoveKind::Rapid, None)?;
                     let r = self.shape.height(from)?;
                     self.writer
                         .radial(r, MoveKind::Plunge, Some(self.op.plunge_mm_min))?;
-                } else {
-                    let at = [self.writer.at.x, self.writer.at.turn];
-                    if at != from {
-                        self.follow(at, from, cancel)?;
-                    }
+                } else if at != from {
+                    self.follow(at, from, cancel)?;
                 }
                 self.follow(from, to, cancel)?;
             }

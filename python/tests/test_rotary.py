@@ -238,7 +238,8 @@ class RoundTheBar(unittest.TestCase):
         starts there. The table's axis points against the operations', so it turns on as they go back."""
         joint = camlib.RotaryJoint("A", "work", (-1, 0, 0), (0, 0, 0), 5400, **travel)
         kinematics, frame = camlib.Kinematics((joint,), gauge_mm=(0, 0, 400)), asdict(camlib.WorkFrame())
-        start, spans, self.first = (math.radians(start_deg), 0.0), {}, {}
+        start, spans, self.first, self.cut = (math.radians(start_deg), 0.0), {}, {}, {}
+        self.reports = {}
         with Simulation(
             stock=camlib.DexelStockSpec((0, -12, -12), (12, 12, 12), 0.8),
             tools=(tool,),
@@ -248,10 +249,15 @@ class RoundTheBar(unittest.TestCase):
         ) as sim:
             for update in sim.run_operations():
                 if not isinstance(update, Update):
+                    if getattr(update, "stage", None) == "end":
+                        self.reports[update.operation] = update.report
                     continue
                 motion = update.motion
                 at, low, high = spans.get(motion["operation"], (0.0, 0.0, 0.0))
-                at += (motion.get("axis") or {}).get("angle_rad", 0.0)
+                turn = (motion.get("axis") or {}).get("angle_rad", 0.0)
+                at += turn
+                if motion["kind"] == "cut":
+                    self.cut.setdefault(motion["operation"], []).append(turn)
                 if motion["kind"] != "rapid":
                     self.first.setdefault(motion["operation"], at)
                 spans[motion["operation"]] = (at, min(low, at), max(high, at))
@@ -296,9 +302,31 @@ class RoundTheBar(unittest.TestCase):
         self.assertLess(endless["six"][1], -2 * math.tau)
         # The short way home: on to the whole turn, not back.
         self.assertAlmostEqual(endless["finish"][0], math.tau, 9)
-        # A helix has the turns it needs, or starts far enough back for them.
-        helix = camlib.RotaryFinishing("helix", stepover=camlib.PassDistance(3), **common)
-        self.within(self.turned((helix,), tool, travel_deg=(-1000, 3000)), -3000, 1000)
+
+    def test_a_helix_goes_on_where_an_axis_with_an_end_turned_back(self):
+        # Four steps and a ring at each end are six turns, all cut the same way round. The axis makes as many at a time
+        # as it has the room for, and turns back with the tool off the part.
+        tool = end_mill(8)
+        common = dict(CUT, tool=tool, surface=square_bar(10, 12), axis=AXIS, x_mm=(0, 12), floor_radius_mm=5)
+        common |= dict(clearance_radius_mm=25, stepover=camlib.PassDistance(3))
+        ways = camlib.RotaryFinishing("on", **common), camlib.RotaryFinishing("back", reverse=True, **common)
+        for travel, start, rewinds in (
+            ((-10, 370), 0, 5),
+            ((-10, 370), 360, 5),
+            ((-200, 200), 0, 5),
+            ((-10, 800), 0, 2),
+            ((-1000, 3000), 0, 0),
+            (None, 0, 0),
+        ):
+            room = dict(travel_deg=travel) if travel else dict(wraps=True)
+            spans = self.turned(ways, tool, start, **room)
+            if travel:
+                self.within(spans, start - travel[1], start - travel[0])
+            for op, sense in zip(ways, (1, -1)):
+                with self.subTest(op.id, travel=travel, start=start):
+                    self.assertTrue(all(sense * turn >= 0 for turn in self.cut[op.id]))
+                    self.assertAlmostEqual(sum(self.cut[op.id]), sense * 6 * math.tau, 6)
+                    self.assertEqual(self.reports[op.id]["rewinds"], rewinds)
 
     def test_wrapped_work_is_reached_the_way_there_is_room(self):
         # A pocket so many degrees round, from a start with room one way only: the short way where it is that one.
