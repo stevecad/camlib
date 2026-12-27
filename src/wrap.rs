@@ -129,10 +129,11 @@ pub struct WrapOperation {
     /// and moves round the part are written in pieces. Outlines are planned
     /// further off by as much, so none is overcut.
     pub tolerance_mm: f64,
-    /// The machine's axis turns only so far (a job says it from its machine):
-    /// work within a turn leaves the axis at the turn it found it at.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub axis_ends: bool,
+    /// How far the machine's axis turns back (not above 0) and on from where
+    /// the operation finds it, when it has an end (a job says it from its
+    /// machine): the work is placed within, and leaves the axis where it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_room_rad: Option<[f64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
 }
@@ -628,15 +629,15 @@ impl WrapPlan {
         let scale = plane / op.radius_mm;
         let flat = op.work.scaled(scale, slack, slack)?;
         let axis = op.axis.prepare().map_err(|e| format!("wrap {id}: {e}"))?;
-        let mut writer = Writer::new(
+        let writer = Writer::new(
             axis.clone(),
             &op.id,
             &op.tool,
             op.tolerance_mm / 4.,
             first_id,
             initial,
-        )?;
-        writer.ends = op.axis_ends;
+        )?
+        .within(op.axis_room_rad)?;
         starts_clear(&id, &writer, clear)?;
         let floor_radius = op.work.floor().map(|z| op.radius_mm + z);
         let deviation = Self::check_walls(&op, cutter, held, floor_radius)?;
@@ -944,14 +945,21 @@ impl WrapPlan {
             }
         }
         // Onto the centre at the tool's height, then to the turn of the angle
-        // nearest the middle of the work.
+        // nearest the middle of the work, or the nearest one an axis with an end
+        // has the room to work from.
         self.writer.rapid(Station {
             side: 0.,
             ..self.writer.at
         })?;
-        let middle = (e[1] + e[3]) / 2. / self.plane;
-        self.writer
-            .renumber(((middle - self.writer.at.turn) / TAU).round());
+        let turns = if self.op.axis_room_rad.is_some() {
+            let work = [e[1], e[3]].map(|y| y / self.plane);
+            let reach = [e[1] - beyond, e[3] + beyond].map(|y| y / self.plane);
+            -self.writer.placed(work, reach) / TAU
+        } else {
+            let middle = (e[1] + e[3]) / 2. / self.plane;
+            (middle - self.writer.at.turn) / TAU
+        };
+        self.writer.renumber(turns.round());
         let at = self.writer.at;
         let start = [at.x, at.turn * self.plane, at.r - self.op.radius_mm];
         let mut plan = Box::new(OperationPlan::prepare_with_stock(

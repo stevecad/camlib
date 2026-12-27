@@ -93,12 +93,12 @@ class Definitions(unittest.TestCase):
             (camlib.RotaryJoint("A", "work", (-1, 0, 0), (0, 0, 0), 3600, travel_deg=(-90, 90)),),
         )
         frame = {"origin_mm": [0, 0, 5], "x": [1, 0, 0], "y": [0, 1, 0], "z": [0, 0, 1]}
-        placed = on_machine(finish().to_dict(), machine, frame)["machine"]
+        placed = on_machine(finish().to_dict(), machine, frame, (0.0, 0.0))["machine"]
         self.assertEqual(placed, {"kinematics": machine.to_dict(), "frame": frame})
         # What the operation says itself stands.
         own = finish(max_turn_deg_mm=2).to_dict()
-        self.assertIs(on_machine(own, machine, frame), own)
-        self.assertEqual(on_machine({"kind": "drilling"}, machine, frame), {"kind": "drilling"})
+        self.assertIs(on_machine(own, machine, frame, (0.0, 0.0)), own)
+        self.assertEqual(on_machine({"kind": "drilling"}, machine, frame, (0.0, 0.0)), {"kind": "drilling"})
 
 
 @unittest.skipIf(importlib.util.find_spec("cadquery") is None, "needs CadQuery")
