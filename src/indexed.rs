@@ -340,6 +340,12 @@ pub struct IndexedSetup {
     pub machine: Option<RotaryMachine>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<NextSetup>,
+    /// The tool the setup before leaves in the spindle, when the first
+    /// operation uses it as it is (the same number and length register): it
+    /// is not changed, so the setup starts where the tool arrives and not at
+    /// its tool-change pose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounted_tool: Option<String>,
     /// Which way the tool points as the run starts, in the setup's
     /// coordinates, when not along its +Z: a program read back, whose first
     /// moves turn the machine from the setup before.

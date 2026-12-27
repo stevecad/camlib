@@ -720,6 +720,7 @@ class CompiledSetup:
             # The program is this setup's alone: turning the machine to the
             # next one is that one's, written by the post.
             config['indexed'].pop('next', None)
+            config['indexed'].pop('mounted_tool', None)
             machine = self._machine(machine)
             if self.rotary is None:
                 header, machine = self._set_up_by_hand(header, machine)
@@ -940,6 +941,15 @@ class Job:
         out = dict(frame=_plain(setup.frame), view=choice['view'])
         if choice['rotary'] is not None:
             out['machine'] = setup.rotary._manifest(choice['rotary']['rotary_rad'])
+        if choice['indexed']:
+            # The tool the setup before leaves in the spindle, where this one goes on with it: not changed again.
+            left, first = (
+                e.operation if isinstance(e, OperationNode) else e
+                for e in (setups[k - 1].operations[-1], setup.operations[0])
+            )
+            held, wanted = ((getattr(o.tool, 'id', o.tool), o.tool_number, o.length_register) for o in (left, first))
+            if held == wanted:
+                out['mounted_tool'] = held[0]
         if k + 1 < len(setups) and choices[k + 1]['indexed']:
             after = setups[k + 1]
             out['next'] = dict(

@@ -341,6 +341,63 @@ class IndexedJob(unittest.TestCase):
         self.assertEqual(source["machine"]["frame"]["z"], (0, 0, 1))
         self.assertEqual(tuple(source["manifest"]["indexed"]["frame"]["z"]), (0, 0, -1))
 
+    def test_a_tool_that_stays_in_the_spindle_is_changed_once(self):
+        # A change that sends Z to machine 200, above where the table turns (150): a setup that goes on with the same
+        # tool starts where that tool arrives, not at the change's pose.
+        away = camlib.ToolChangePosition(gauge_z_mm=200)
+        made = job(rotary=table())
+
+        def drilling(k, setup):
+            drill = camlib.ToolAssembly(
+                "drill6",
+                camlib.Drill("d6", diameter=6, point_angle=118, flute_length=30, overall_length=60),
+                stickout_mm=40,
+                gauge_length_mm=70,
+                holders=(camlib.HolderSection(40, 70, 8, 8),),
+            )
+            hole = camlib.Drilling(
+                "hole",
+                drill,
+                ((20, 0),),
+                depth_z_mm=14,
+                clearance_z_mm=25,
+                feed_mm_min=200,
+                retract_feed_mm_min=400,
+                spindle_rpm=3000,
+                coolant="off",
+                tool_number=1,
+                # The last setup asks for another length register: that is a change.
+                length_register=1 if k < 3 else 2,
+            )
+            return replace(
+                setup, tools=(drill,), operations=(camlib.OperationNode(hole, sources=()),), tool_change=away
+            )
+
+        setups = tuple(drilling(k, s) for k, s in enumerate(made.setups[:3]))
+        made = replace(made, setups=setups, part=None)
+        self.assertEqual(
+            [s.config["indexed"].get("mounted_tool") for s in made.compile().setups], [None, "drill6", "drill6"]
+        )
+        other = replace(made, setups=(*setups, drilling(3, job(rotary=table()).setups[3])))
+        self.assertIsNone(other.compile().setups[3].config["indexed"].get("mounted_tool"))
+        post = example("linuxcnc_rotary_post")
+        tools, settings = self.machine(made.compile().setup("face0"))
+        del settings["dialect"]
+        machine = post.define_machine(
+            "Test mill with a table",
+            tools,
+            made.setups[0].rotary.kinematics,
+            post.rotary_words(decimals=3, axis_tolerance_deg=0.01, wrapped=(False,), inverse_time_decimals=3),
+            rotary_setup=camlib.RotarySetup(start_rotary_deg=(0,)),
+            **dict(settings, tool_change_position_mode="z_home", tool_change_home_z_mm=200),
+        )
+        program = made.post_program(machine=machine, accept={"unchecked_machine"}, executable=engine())
+        self.assertEqual(program.text.count("M6"), 1)
+        self.assertEqual(program.findings, ())
+        # Alone, a setup is a program that has to fetch its tool.
+        alone = made.post_nc("face1", machine=machine, accept={"unchecked_machine"}, executable=engine())
+        self.assertEqual(alone.text.count("M6"), 1)
+
     def turning(self, made):
         """The job's machine: a mill with its table standing at the first setup's angle as the program starts."""
         post = example("linuxcnc_rotary_post")

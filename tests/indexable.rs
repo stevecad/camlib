@@ -1186,6 +1186,7 @@ fn indexed_off_z_dexel_checkpoint_preserves_pending_indexable_ramp_exit() {
     manifest.sweep = SweepOptions::default();
     manifest.verification = None;
     manifest.indexed = Some(IndexedSetup {
+        mounted_tool: None,
         frame,
         view: view_spec,
         stock_before: None,
@@ -1446,6 +1447,7 @@ fn receivers_checkpoint_keeps_pending_ramp_on_indexed_off_z_setups() {
         manifest.sweep = SweepOptions::default();
         manifest.verification = None;
         manifest.indexed = Some(IndexedSetup {
+            mounted_tool: None,
             frame,
             view: view_spec.clone(),
             stock_before: None,

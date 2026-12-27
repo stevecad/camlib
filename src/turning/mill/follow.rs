@@ -133,6 +133,7 @@ impl MillTurnJob {
                 stock_before: None,
                 machine: None,
                 next: None,
+                mounted_tool: None,
                 start_axis: None,
                 mill_turn: Some(Arc::new(self.clone())),
             }),

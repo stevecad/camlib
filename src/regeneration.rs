@@ -750,7 +750,9 @@ fn uncached<C: CancelSignal>(
     crate::part_in_stock::check(producer.manifest(), cancel)?;
     let manifest = producer.manifest().clone();
     let send = |bytes: &[u8]| meter.send(bytes);
-    let mut active: Option<&str> = None;
+    // A setup the machine turns to may start with its tool in the spindle.
+    let mut active: Option<&str> =
+        (manifest.indexed.as_ref()).and_then(|setup| setup.mounted_tool.as_deref());
     for (index, operation) in manifest.operations.iter().enumerate() {
         meter.begin(operation.id(), index)?;
         let changed = active != Some(operation.tool());
