@@ -246,6 +246,8 @@ pub(crate) struct Writer {
     next_id: u64,
     position: Vec3,
     pub(crate) at: Station,
+    /// The angle the operation found the axis at, counted as `at` is.
+    found: f64,
     /// The machine's axis turns only so far (`home`).
     pub(crate) ends: bool,
     out: VecDeque<Motion>,
@@ -278,6 +280,7 @@ impl Writer {
             chord_mm,
             next_id: first_id,
             position: initial,
+            found: at.turn,
             at,
             ends: false,
             out: VecDeque::new(),
@@ -389,22 +392,20 @@ impl Writer {
     }
     /// The tool back along the setup's +Z over the axis, the short way round
     /// and no lower than `clear`. An axis with an end goes back the way it came
-    /// when it was within one turn: it then stands at the turn it was found
-    /// at, with the same room for whatever comes next.
+    /// when it was no more than one turn: it then stands at the turn it was
+    /// found at, with the same room for whatever comes next.
     pub(crate) fn home(&mut self, clear: f64) -> Result<(), String> {
         if self.at.r < clear {
             self.radial(clear, MoveKind::Rapid, None)?;
         }
-        let up = self.axis.up()?;
-        let wound = (self.at.turn - up) / TAU;
-        // Rounding of a whole turn is a whole turn.
-        let turns = if self.ends && wound.abs() < 1. - 1e-9 {
+        let wound = (self.at.turn - self.found) / TAU;
+        let turns = if self.ends && wound.abs() < 1. + 1e-9 {
             0.
         } else {
             wound.round()
         };
         self.rapid(Station {
-            turn: up + TAU * turns,
+            turn: self.found + TAU * turns,
             side: 0.,
             ..self.at
         })
@@ -412,6 +413,7 @@ impl Writer {
     /// Counts the tool's present angle whole turns on: the same place.
     pub(crate) fn renumber(&mut self, turns: f64) {
         self.at.turn += TAU * turns;
+        self.found += TAU * turns;
     }
     pub(crate) fn next(&mut self) -> Option<Motion> {
         self.out.pop_front()
@@ -1570,7 +1572,11 @@ impl RotaryFinishPlan {
                     out.push([[last, turn], [last, turn + sense]]);
                 } else {
                     for (k, x) in xs.iter().enumerate() {
-                        let [a, b] = if whole {
+                        let [a, b] = if whole && op.axis_ends {
+                            // To and fro within one turn: a ring ends where it
+                            // began on the part, so the next one goes back.
+                            way(t0, t0 + sense, k % 2 == 1)
+                        } else if whole {
                             // Every ring the same way: the angle keeps
                             // growing and nothing is unwound.
                             let start = t0 + k as f64 * sense;
@@ -1975,6 +1981,12 @@ impl RotaryRoughPlan {
         match op.rows {
             RotaryRows::Rings => {
                 let count = ((x1 - x0) / op.stepover_mm).ceil().max(1.) as usize;
+                // From where the axis stands, the way asked for (`cut_row`).
+                let [t0, t1] = if whole && op.axis_ends && op.reverse {
+                    [t0 - TAU, t0]
+                } else {
+                    [t0, t1]
+                };
                 for k in 0..=count {
                     let x = x0 + (x1 - x0) * k as f64 / count as f64;
                     // Whole rings all run one way; parts of one to and fro.
@@ -2257,21 +2269,27 @@ impl RotaryRoughPlan {
         let back = self.op.axis_ends
             && self.op.rows == RotaryRows::Along
             && self.report.levels.is_multiple_of(2);
-        let stations = self.at_level(if back {
+        let mut stations = self.at_level(if back {
             self.rows.len() - 1 - self.next
         } else {
             self.next
         });
+        // Whole rings on such an axis go to and fro within one turn: a ring ends
+        // where it began on the part, so it is run from the end the axis is
+        // nearer to.
+        if self.op.axis_ends && self.op.rows == RotaryRows::Rings && self.op.turn_rad.is_none() {
+            let far = |s: &Station| (s.turn - self.writer.at.turn).abs();
+            if far(&stations[stations.len() - 1]) < far(&stations[0]) {
+                stations.reverse();
+            }
+        }
         for [a, b] in self.stretches(&stations) {
             if cancel.is_cancelled() {
                 return Err("rotary roughing cancelled".into());
             }
             // The same places, by the turn the tool is at.
             let at = self.writer.at;
-            // Whole rings wind on whatever the axis: one with an end has no room
-            // for them, and the post says so.
-            let rings = self.op.rows == RotaryRows::Rings && self.op.turn_rad.is_none();
-            let shift = if self.op.axis_ends && !rings {
+            let shift = if self.op.axis_ends {
                 0.
             } else {
                 TAU * ((at.turn - stations[a].turn) / TAU).round()
@@ -2556,6 +2574,17 @@ mod tests {
         .unwrap();
         w.home(30.).unwrap();
         assert_eq!(w.at.turn, 0.);
+        // And after a whole one, which leaves no room for the next.
+        w.go(Station { turn: TAU, ..w.at }, MoveKind::Cut, Some(300.))
+            .unwrap();
+        w.home(30.).unwrap();
+        assert_eq!(w.at.turn, 0.);
+        // Counted a turn on, the same place is where it goes back to.
+        w.renumber(1.);
+        w.go(Station { turn: 4., ..w.at }, MoveKind::Cut, Some(300.))
+            .unwrap();
+        w.home(30.).unwrap();
+        assert_eq!(w.at.turn, TAU);
     }
 
     #[test]

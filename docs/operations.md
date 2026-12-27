@@ -4383,12 +4383,13 @@ places where the part climbs steeper than the ramp are plunged and counted
 (`plunged_entries`).
 
 On a machine whose axis turns only so far (`RotaryJoint.travel_deg`; a job
-knows it from its setup's `rotary=`), rows along the axis and work given a part
-of the turn stay within that turn: a level goes round the other way than the
-one before, and the operation ends at the turn it began at, so an axis that has
-the room for one turn has it for every level and for the operations after. An
-axis without an end takes the short way every time. Whole rings and a helix
-wind on.
+knows it from its setup's `rotary=`), the work stays within one turn: rings go
+to and fro, one ring back over the turn the last one made; rows along the axis
+go round one way on one level and back on the next; and the operation, like a
+wrapped one that makes up to a whole turn, ends at the turn it began at. So an
+axis that has the room for one turn has it for every level and for the
+operations after. An axis without an end winds on and takes the short way every
+time. A finishing helix is as many turns as it has rings and needs that room.
 
 ### Rotary finishing: `RotaryFinishing`
 
