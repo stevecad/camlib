@@ -3979,10 +3979,11 @@ lowest level is then cut once more flat. Each ramp follows a contour proven
 clear at its own level and stays above that level, so it cannot gouge. For
 ball end mills this is what the linking above already does for every island,
 so `ramp=True` changes nothing there; flat and bull-nose end mills keep it. A
-run the containment or an avoid area cuts out of a level is not closed: it ends
-away from where it began, so the next level, and the last flat pass, start with
-a plunge of up to one step into what the ramp before left there, at the plunge
-feed.
+run the containment or an avoid area cuts out of a level is not closed, so it
+goes down along its beginning and back, at 3 degrees or the `RampEntry`'s angle
+and as often as its length needs, and is then cut flat from end to end: the next
+level starts over material already gone, not over the wedge a single descent
+would leave.
 
 In-between levels: between two main levels a ball end mill's plan adds
 sub-levels where the main levels are too far apart along the surface (on a
@@ -4633,6 +4634,9 @@ as `post_nc` does. A tool that stays in the spindle from one setup to the next i
 know where the rotary joints stand as it starts: `Machine.rotary_setup=RotarySetup(start_rotary_deg=...)`, the crash
 model's `initial_rotary_deg`, or an `index_position_mm` for the first setup too, where the program then turns them. A
 program whose first setup starts at that position goes there first (Z, then X and Y), whether or not a joint turns.
+`on_operation` and `on_progress` give each setup's planning as it goes. `on_replay` gives what a player shows: every move
+of the program as read back, index moves included, with the stock after it (`state.changed_rays(update)`: only what the
+move changed), its line in the program and its time; also for a program that is then refused.
 `job.programs()` gives the planned programs to a post of your own, each with a `RotarySetup`: its joint values, its index
 position and the planned way to it (`index_moves`).
 

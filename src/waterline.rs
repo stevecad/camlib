@@ -2811,6 +2811,7 @@ impl WaterlinePlan {
                     self.next_id,
                 );
                 profile.ramp_from = ramp_from;
+                profile.run_ramp_rad = self.ramp_entry.angle_rad;
                 profile.lift_split = self.lift_split.clone();
                 if let Some(limits) = self.op.limits.as_ref().filter(|l| !l.is_empty()) {
                     // The containment holds in the tool centre with

@@ -253,6 +253,16 @@ class DexelStockState(DexelView):
         ):
             raise ProtocolError("stale/foreign run, revision or manifest")
 
+    def changed_rays(self, update):
+        """The rays a move of this run changed (its ``Update``), as they are after it, in two buffers: per ray its
+        axis (0, 1, 2), its index in that grid and its possible and certain interval counts (little-endian u32), then
+        every interval's (start, end) as little-endian f64, in the same order (as ``rays``)."""
+        try:
+            heads, values = self._receiver.changed_rays(update.frame.raw)
+        except ValueError as error:
+            raise ProtocolError(str(error)) from error
+        return memoryview(heads).toreadonly(), memoryview(values).toreadonly()
+
     def _metadata_clone(self):
         return self.clone()
 

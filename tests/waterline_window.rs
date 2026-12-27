@@ -564,3 +564,70 @@ fn unreached_material_reports_only_gaps_in_containment_and_no_window_edge_artifa
         );
     }
 }
+
+/// With `ramp=true` no level after the first starts with a plunge into material, on closed loops and on runs cut out of
+/// them by the containment, and what is left is what the flat levels leave.
+#[test]
+fn a_run_cut_out_by_the_containment_ramps_down_and_never_plunges() {
+    let mut tris = rect_quad(0., 100., 0., 60., 1.);
+    tris.extend(box_prism(12., 36., 20., 40., 1., 9.));
+    tris.extend(frustum([25., 48.], 3., 3., 1., 9., 24));
+    let mesh = SurfaceMesh {
+        version: 1,
+        units: "mm".into(),
+        triangles: tris.into(),
+        surface_error_mm: 0.,
+        source: serde_json::json!({"model": "straight walls"}),
+    };
+    let cancel = never();
+    for shape in [
+        serde_json::json!({"kind": "flat"}),
+        serde_json::json!({"kind": "bull", "corner_radius_mm": 0.5}),
+    ] {
+        for (label, region) in [
+            ("closed", rect_region("all", 2., 2., 60., 58.)),
+            ("cut out", rect_region("part", 2., 10., 27., 50.)),
+            ("two short runs", rect_region("strip", 2., 27., 60., 33.)),
+        ] {
+            let mut left = vec![];
+            for ramp in [false, true] {
+                let m = manifest(shape.clone(), 4., [100., 60., 9.], mesh.clone(), 8.5, 2.5, 2.);
+                let Operation::Waterline(mut op) = m.operations[0].clone() else {
+                    panic!("fixture");
+                };
+                op.limits = Some(Limits { contain: Some(region.clone()), avoid: vec![] });
+                op.ramp = ramp;
+                let spec = m.stock.height().unwrap();
+                let mut plan =
+                    WaterlinePlan::prepare(op, &m.tools[0], spec, m.initial_position_mm, 1, &cancel).unwrap();
+                let tool = m.tools[0].prepare().unwrap();
+                let mut stock = Stock::new(spec.clone()).unwrap();
+                let (mut cuts, mut steepest) = (0, 0f64);
+                while let Some(motion) = plan.next_motion_with_stock(&stock, &cancel).unwrap() {
+                    let delta = stock.preview_sweep(&tool, &motion, 1., m.sweep, &cancel).unwrap();
+                    let (a, b) = (motion.curve.start(), motion.curve.end());
+                    let level = (a[0] - b[0]).hypot(a[1] - b[1]);
+                    if b[2] < a[2] && level == 0. && b[2] < 8.4 && ramp {
+                        let deep = delta.changes().iter().map(|c| c.before.upper_mm - c.after.upper_mm).fold(0., f64::max);
+                        assert!(deep < 0.02, "{label}: plunges {deep} mm into material at Z{}", b[2]);
+                    } else if b[2] < a[2] && level > 0. {
+                        let along = motion.curve.prepare(1e-5).unwrap().length_mm();
+                        steepest = steepest.max(((a[2] - b[2]) / along).asin().to_degrees());
+                    }
+                    cuts += usize::from(motion.kind == MoveKind::Cut);
+                    stock.apply_delta(&delta).unwrap();
+                }
+                assert!(cuts > 0, "{label}");
+                if ramp {
+                    // A closed loop goes down over its whole length; a run at the ramp's own 3 degrees.
+                    let most = if label == "closed" { 4. } else { 3.01 };
+                    assert!(steepest > 0. && steepest <= most, "{label}: {steepest} degrees");
+                }
+                left.push(stock);
+            }
+            for (a, b) in left[0].cells().iter().zip(left[1].cells()) {
+                assert!((a.upper_mm - b.upper_mm).abs() < 0.02, "{label}: {} and {} left", a.upper_mm, b.upper_mm);
+            }
+        }
+    }
+}
