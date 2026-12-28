@@ -815,6 +815,49 @@ fn a_barrel_down_a_curved_wall_with_a_turning_axis() {
 }
 
 #[test]
+fn a_cut_into_many_small_facets_is_as_deep_as_it_is_worked_out() {
+    // A bar of radius 11 along x, 1440 flats round and 60 along, cut 1 mm deep
+    // round it: some 2,000 facets lie under the tool at a time, and all of
+    // them nearly as deep. A flat end's middle is 1 mm under the bar's top. A
+    // ball of radius 3 has its middle 13 from the axis, however it leans.
+    let ring = |k: usize, i: usize| {
+        let (s, c) = (TAU * (k % 1440) as f64 / 1440.).sin_cos();
+        [i as f64 / 2. - 15., 11. * c, 11. * s]
+    };
+    let mut triangles = vec![];
+    for k in 0..1440 {
+        for i in 0..60 {
+            let (a, b) = (ring(k, i), ring(k + 1, i));
+            let (c, d) = (ring(k, i + 1), ring(k + 1, i + 1));
+            triangles.push([a, d, c]);
+            triangles.push([a, b, d]);
+        }
+        triangles.push([[-15., 0., 0.], ring(k + 1, 0), ring(k, 0)]);
+        triangles.push([[15., 0., 0.], ring(k, 60), ring(k + 1, 60)]);
+    }
+    // Facets are inside by 11 (1 - cos 0.125 degrees) = 0.00003.
+    let surface = index(triangles, 0.0001);
+    let step = 1f64.to_radians();
+    for (shape, middle, lean) in [(CutterShape::Flat, 0., 0f64), (CutterShape::Ball, 3., 0.35)] {
+        let tool = assembly(cutter(shape, 6., 12.));
+        let place = |angle: f64| {
+            let (s, c) = angle.sin_cos();
+            let axis = sum(&[(lean.sin(), [1., 0., 0.]), (lean.cos(), [0., c, s])]);
+            (sum(&[(10. + middle, [0., c, s]), (-middle, axis)]), axis)
+        };
+        for k in 0..100 {
+            let (a, b) = (place(k as f64 * step), place((k + 1) as f64 * step));
+            let found = check(&surface, &tool, &swing([a.0, b.0], a.1, b.1));
+            // The way of the middle is a chord: 13 (1 - cos 0.5 degrees) in.
+            assert!(
+                matches!(found, PoseClearance::Gouge { depth_mm, .. } if (0.9998..1.0006).contains(&depth_mm)),
+                "{k}: {found:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn is_clear_matches_check_move_across_verdicts_and_errors() {
     let up = [0., 0., 1.];
     let block = cuboid([-30., -30., -10.], [30., 30., 0.]);

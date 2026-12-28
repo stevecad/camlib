@@ -3291,6 +3291,24 @@ def _split_sphere_caps(shape, cancel):
     return result, cut, notes
 
 
+def _loops_of(edges):
+    """The edges of a wire, in its order but without some of them, as closed loops: each edge goes on at the vertex the
+    one before it ends at. None where they do not close."""
+    from OCP.TopExp import TopExp
+
+    left, loops = list(edges), []
+    while left:
+        loop = [left.pop(0)]
+        while not TopExp.LastVertex_s(loop[-1], True).IsSame(TopExp.FirstVertex_s(loop[0], True)):
+            end = TopExp.LastVertex_s(loop[-1], True)
+            on = next((i for i, edge in enumerate(left) if TopExp.FirstVertex_s(edge, True).IsSame(end)), None)
+            if on is None:
+                return None
+            loop.append(left.pop(on))
+        loops.append(loop)
+    return loops
+
+
 def _turn_sphere_poles_off(shape, max_error_mm, cancel):
     """The solid with each sphere face that holds one of its sphere's poles
     put on the same sphere with its axis turned a quarter turn, so that
@@ -3364,9 +3382,10 @@ def _turn_sphere_poles_off(shape, max_error_mm, cancel):
         # The outer loop first (the face is made from it and the others are
         # added as its holes); OpenCascade lists a face's loops in no order.
         outer = BRepTools.OuterWire_s(face.wrapped)
+        first = 0  # how many of `wires` are of the outer one
         for wire in sorted(face.Wires(), key=lambda w: not w.wrapped.IsSame(outer)):
-            builder = BRepBuilderAPI_MakeWire()
             explorer = BRepTools_WireExplorer(wire.wrapped, face.wrapped)
+            edges = []
             while explorer.More():
                 edge = explorer.Current()
                 # The pole's degenerated edge and the seam are the old
@@ -3376,15 +3395,25 @@ def _turn_sphere_poles_off(shape, max_error_mm, cancel):
                     if spline is None:
                         failed = 'no pcurve within a thousandth of the requested error'
                     curves.append((edge, spline, bound))
-                    builder.Add(edge)
+                    edges.append(edge)
                 explorer.Next()
-            if not builder.IsDone():
-                failed = 'its boundary does not close without the seam'
+            # Where the pole is on the boundary (a slot that ends at the top
+            # of a dome) the seam joins what are two loops without it.
+            loops = _loops_of(edges)
+            for loop in loops or [edges]:
+                builder = BRepBuilderAPI_MakeWire()
+                for edge in loop:
+                    builder.Add(edge)
+                if not builder.IsDone():
+                    failed = 'its boundary does not close without the seam'
+                    break
+                # The loop as the face holds it: a reversed loop's edges run
+                # the other way round it.
+                made = builder.Wire()
+                wires.append(TopoDS.Wire(made.Reversed()) if wire.wrapped.Orientation() == TopAbs_REVERSED else made)
+            if failed is not None:
                 break
-            # The loop as the face holds it: a reversed loop's edges run the
-            # other way round it.
-            made = builder.Wire()
-            wires.append(TopoDS.Wire(made.Reversed()) if wire.wrapped.Orientation() == TopAbs_REVERSED else made)
+            first = first or len(wires)
         if failed is None and not wires:
             failed = 'it has no boundary besides the seam'
         if failed is not None:
@@ -3427,9 +3456,13 @@ def _turn_sphere_poles_off(shape, max_error_mm, cancel):
         # it (all reversed), and which way a hole's loop runs against the
         # outer one is the old parametrization's: each way round is tried,
         # and only a face that checks replaces the original.
-        ways = [wires, [flip(loop) for loop in wires]]
-        if len(wires) > 1:
-            ways += [[wires[0]] + [flip(loop) for loop in wires[1:]], [flip(wires[0])] + wires[1:]]
+        # Of loops the seam had joined either may be the outer one.
+        ways = []
+        for k in range(first):
+            around, holes = wires[k], wires[:k] + wires[k + 1 :]
+            ways += [[around, *holes], [flip(loop) for loop in (around, *holes)]]
+            if holes:
+                ways += [[around] + [flip(loop) for loop in holes], [flip(around)] + holes]
         rebuilt = next((made for made in map(checked, ways) if made is not None), None)
         if rebuilt is None:
             kept.append(f'{where} keeps its pole: the face on the turned sphere did not check')
