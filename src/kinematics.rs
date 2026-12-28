@@ -683,27 +683,39 @@ impl PreparedKinematics {
     /// acceleration bounds per unit of block parameter.
     fn travel_of(&self, from: &Joints, to: &Joints, tip: Vec3) -> (f64, f64) {
         let (mut v, mut a, mut ends) = (0., 0., [tip, tip]);
-        let turn = |k: usize, sign: f64, v: &mut f64, a: &mut f64, ends: &mut [Vec3; 2]| {
-            let j = &self.joints[k];
-            let d = (to.rotary_rad[k] - from.rotary_rad[k]).abs();
-            let reach = (j.distance(ends[0]) + j.distance(ends[1]) + *v) / 2.;
-            *a += d * d * reach + 2. * d * *v;
-            *v += d * reach;
-            *ends = [
-                j.turn(sign * from.rotary_rad[k], ends[0]),
-                j.turn(sign * to.rotary_rad[k], ends[1]),
-            ];
-        };
+        // `across`: the most of the speed that is across the joint's axis. What is
+        // along it neither turns with the joint nor changes the distance from it.
+        let turn =
+            |k: usize, sign: f64, across: f64, v: &mut f64, a: &mut f64, ends: &mut [Vec3; 2]| {
+                let j = &self.joints[k];
+                let d = (to.rotary_rad[k] - from.rotary_rad[k]).abs();
+                let reach = (j.distance(ends[0]) + j.distance(ends[1]) + across) / 2.;
+                *a += d * d * reach + 2. * d * across;
+                *v += d * reach;
+                *ends = [
+                    j.turn(sign * from.rotary_rad[k], ends[0]),
+                    j.turn(sign * to.rotary_rad[k], ends[1]),
+                ];
+            };
         for k in (self.work..self.joints.len()).rev() {
-            turn(k, 1., &mut v, &mut a, &mut ends);
+            let across = v;
+            turn(k, 1., across, &mut v, &mut a, &mut ends);
         }
-        v += norm(sub(to.linear_mm, from.linear_mm));
+        let (head, slide) = (v, sub(to.linear_mm, from.linear_mm));
+        v += norm(slide);
         ends = [
             along(ends[0], from.linear_mm, 1.),
             along(ends[1], to.linear_mm, 1.),
         ];
-        for k in 0..self.work {
-            turn(k, -1., &mut v, &mut a, &mut ends);
+        for (k, joint) in self.joints[..self.work].iter().enumerate() {
+            // The first table joint meets the linear joints' way as it is; what
+            // reaches the next one has turned with this.
+            let across = if k == 0 {
+                head + norm(cross(joint.axis, slide))
+            } else {
+                v
+            };
+            turn(k, -1., across, &mut v, &mut a, &mut ends);
         }
         (v, a)
     }

@@ -524,15 +524,19 @@ from the axis):
     y'' = Δ² K² Rot (x − p) ± 2Δ K Rot x' + Rot x''
 
     |y' | ≤ Δ D + V                                               (3.1)
-    |y''| ≤ Δ² D + 2 Δ V + A                                      (3.2)
+    |y''| ≤ Δ² D + 2 Δ V⊥ + A                                     (3.2)
 
-where `V ≥ sup |x'|`, `A ≥ sup |x''|` and `D ≥ sup_s dist(x(s), axis)`.
-The distance to a line is 1-Lipschitz and `x` moves at most `V` per unit
+where `V ≥ sup |x'|`, `V⊥ ≥ sup |K x'|`, `A ≥ sup |x''|` and
+`D ≥ sup_s dist(x(s), axis)`: `Rot` turns about `u`, so `|K Rot x'| = |K x'|`,
+the part of `x'` across the axis. `V⊥ ≤ V` always; for the first work joint,
+which meets the linear joints' way as it is, `V⊥` is the head joints' `V` plus
+`|K Δq|`. A move along a table's axis while it turns bends nothing. The
+distance to the axis changes only by what is across it, at most `V⊥` per unit
 `s`, so from the two end distances `D0`, `D1`:
 
-    D ≤ (D0 + D1 + V) / 2                                         (3.3)
+    D ≤ (D0 + D1 + V⊥) / 2                                        (3.3)
 
-(the larger of `D0 + sV` and `D1 + (1−s)V` is least at their crossing).
+(the larger of `D0 + sV⊥` and `D1 + (1−s)V⊥` is least at their crossing).
 The step that adds `q` adds `|Δq|` to `V` and nothing to `A`. Run the
 steps with `V = A = 0` at the start; call the final values `V_tip`,
 `A_tip`. The work frame `F` is rigid and changes neither.
@@ -546,7 +550,7 @@ linear interpolation), so:
 > `s`, with `A_tip` from (3.1)-(3.3).                               (3.4)
 
 For one rotary joint and a point at distance `D` from its axis this is the
-familiar `Δ² D / 8` plus `Δ |Δq| / 4`.
+familiar `Δ² D / 8` plus `Δ |K Δq| / 4`.
 
 The same argument gives the tip's speed: `w'(s) − (w1 − w0)` is
 `∫ (w'(s) − w'(σ)) dσ`, at most `A_tip ∫ |s − σ| dσ ≤ A_tip / 2`:

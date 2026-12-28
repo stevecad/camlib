@@ -402,6 +402,52 @@ fn a_block_of_linear_joints_stays_inside_its_bounds() {
     assert!(tight > 0.9, "{tight}");
 }
 
+#[test]
+fn a_slide_along_a_tables_axis_bends_nothing() {
+    // A table about X, skewed a little or not: however far X goes while it turns, the tip's way over the part is as far
+    // from its chord as with X at rest, and the bound says so. Across the axis it counts.
+    for lean in [0f64, 0.3] {
+        let (sin, cos) = lean.sin_cos();
+        let axis = [-cos, sin, 0.];
+        let declared = machine(vec![joint("A", Side::Work, axis, [0., 13., -40.])]);
+        let k = declared.prepare().unwrap();
+        let from = Joints {
+            linear_mm: [10., 20., 30.],
+            rotary_rad: [0.3, 0.],
+        };
+        let bound = |slide: Vec3| {
+            let to = Joints {
+                linear_mm: std::array::from_fn(|i| from.linear_mm[i] + slide[i]),
+                rotary_rad: [0.35, 0.],
+            };
+            let mut off = 0f64;
+            let at = |s: f64| {
+                chain(
+                    &declared,
+                    &Joints {
+                        linear_mm: std::array::from_fn(|i| from.linear_mm[i] + s * slide[i]),
+                        rotary_rad: [0.3 + 0.05 * s, 0.],
+                    },
+                )
+                .0
+            };
+            let (a, b) = (at(0.), at(1.));
+            for i in 0..=100 {
+                let s = f64::from(i) / 100.;
+                let straight: Vec3 = std::array::from_fn(|i| a[i] + s * (b[i] - a[i]));
+                off = off.max(far(at(s), straight));
+            }
+            (k.block_bounds(&from, &to, TOOL).tip_mm, off)
+        };
+        let (rest, off) = bound([0.; 3]);
+        assert!(off <= rest && off > 0.99 * rest, "{off} {rest}");
+        let (along, off) = bound(axis.map(|v| 400. * v));
+        assert!(off <= along && (along - rest).abs() < 1e-9, "{off} {along} {rest}");
+        let (across, off) = bound([400. * sin, 400. * cos, 0.]);
+        assert!(off <= across && across > 10. * rest, "{off} {across}");
+    }
+}
+
 fn motion(curve: Curve, axis: AxisLaw) -> Motion {
     Motion {
         id: 1,

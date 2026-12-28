@@ -656,6 +656,34 @@ class ToolChanges(unittest.TestCase):
                     ['G0 X10 Y5', 'G0 X10 Y5 Z20', 'G1 X20 Y5 Z20 F600'],
                 )
 
+    def test_a_turn_that_keeps_z_after_the_change_names_no_z(self):
+        # The same with the table turning on the way, half a turn while X goes along its axis: one block, and no Z in it.
+        machine = on_linuxcnc(tool_change_position_mode='z_home', tool_change_home_z_mm=200)
+        (joint,) = machine.kinematics.joints
+        middle = [a - b for a, b in zip(joint.point_mm, machine.kinematics.part_to_machine.origin_mm)]
+        r, n = 130 - middle[2], 720
+        at = [
+            (10 * k / n, middle[1] - r * math.sin(math.pi * k / n), middle[2] + r * math.cos(math.pi * k / n))
+            for k in range(n + 1)
+        ]
+        turns = [
+            Motion(
+                k + 1,
+                'round',
+                'mill6',
+                Line(at[k], at[k + 1]),
+                None,
+                'rapid',
+                AxisTurn((0.0, -math.sin(math.pi * k / n), math.cos(math.pi * k / n)), (1.0, 0.0, 0.0), math.pi / n),
+            )
+            for k in range(n)
+        ]
+        begin = (WorkOffset(1), ToolChange('mill6', 1, 1, (0, middle[1], 130)), Spindle(5000))
+        made = Program('part', 'r1', (MILL,), at[0], (*begin, *turns), frame=WorkFrame())
+        lines = post_setups([(made, machine.rotary_setup)], machine).text.splitlines()
+        (block,) = [x for x in lines[lines.index('G43 H1') + 1 :] if x[:2] in ('G0', 'G1')]
+        self.assertRegex(block, r'^G0 X10 Y-?[0-9.]+ A-?180$')
+
 
 class Records(unittest.TestCase):
     """How a program is cut for its replays."""

@@ -192,11 +192,13 @@ def _joint_turn(joint, angle, p):
     return _add(joint.point_mm, _apply(m, _sub(p, joint.point_mm)))
 
 
-def _spread(joint, turned, p0, p1, speed, bend):
+def _spread(joint, turned, p0, p1, speed, bend, across=None):
     """One step of docs/multi-axis.md, 3.2: the bounds of a point's first and second derivative after a joint turning
-    by ``turned`` radians, from (3.1)-(3.3). Returns (speed, bend, greatest distance from the joint's axis)."""
-    reach = (_joint_distance(joint, p0) + _joint_distance(joint, p1) + speed) / 2
-    return turned * reach + speed, turned * turned * reach + 2 * turned * speed + bend, reach
+    by ``turned`` radians, from (3.1)-(3.3). ``across``: the most of its speed that is across the joint's axis (None:
+    all of it). Returns (speed, bend, greatest distance from the joint's axis)."""
+    across = speed if across is None else across
+    reach = (_joint_distance(joint, p0) + _joint_distance(joint, p1) + across) / 2
+    return turned * reach + speed, turned * turned * reach + 2 * turned * across + bend, reach
 
 
 def _joints_bound(kin, q0, r0, q1, r1, gauge):
@@ -208,14 +210,20 @@ def _joints_bound(kin, q0, r0, q1, r1, gauge):
     reach = [0.0] * len(kin.joints)
     order = [i for i, j in enumerate(kin.joints) if j.side == 'head'][::-1]
     order += [None, *(i for i, j in enumerate(kin.joints) if j.side == 'work')]
+    across = None
     for i in order:
         if i is None:
             p0, p1 = _add(p0, q0), _add(p1, q1)
+            table = next((j for j in kin.joints if j.side == 'work'), None)
+            if table is not None:
+                # The first table joint meets the linear joints' way as it is.
+                across = speed + _joint_distance(replace(table, point_mm=q0), q1)
             speed += math.dist(q0, q1)
             continue
         j = kin.joints[i]
         a, b = math.radians(r0[i]), math.radians(r1[i])
-        speed, bend, reach[i] = _spread(j, abs(b - a), p0, p1, speed, bend)
+        speed, bend, reach[i] = _spread(j, abs(b - a), p0, p1, speed, bend, across)
+        across = None
         sign = 1 if j.side == 'head' else -1
         p0, p1 = _joint_turn(j, sign * a, p0), _joint_turn(j, sign * b, p1)
     return bend, reach
@@ -2258,11 +2266,11 @@ class RotaryPostEngine(PostEngine):
             return asked
         return value - sum(self.post.feed_rounding('per_minute')) * unit
 
-    def _timed_lines(self, row, words, rotary, seconds, tip, speed=None, room=math.inf):
+    def _timed_lines(self, row, words, rotary, seconds, tip, speed=None, room=math.inf, axes=(0, 1, 2)):
         """A G1 block to ``tip`` that takes ``seconds``: by inverse time where the control has it, else by its feed rule
         from the way between the words as they are written, which is the way the control times. ``speed``: of a block
         that turns no joint, whose F is that speed whatever the words round to. ``room``: how many times faster than
-        that the block may run before it breaks a limit of the machine."""
+        that the block may run before it breaks a limit of the machine. ``axes``: the linear ones it names."""
         post, rw, d = self.post, self.rw, self.decoder
         self._stepped_down = False
 
@@ -2271,7 +2279,7 @@ class RotaryPostEngine(PostEngine):
             self._stepped_down = kept != asked
             return write(kept)
 
-        letters = (0, 1, 2)
+        letters = axes
         turned = bool(rotary)
         if self.mode == 'cylindrical':
             letters = self._surface_axes(words)
@@ -3265,10 +3273,15 @@ class RotaryPostEngine(PostEngine):
                 speed = min(speed, highest)
                 room = highest / speed
         row = _Row([])
+        # An axis still where the tool change put it, and kept there while the others turn, gets no word: as in
+        # _through_hook, its value would be brought through a work offset that is never exact.
+        axes = (0, 1, 2)
+        if self.mode == 'joints' and rotary:
+            axes = tuple(i for i in axes if not (post._placed[i] and abs(words[i] - d.position[i]) <= _SAME))
         if rapid:
-            lines = post.block(post.on_straight, True, (0, 1, 2), list(words), tuple(rotary), None)
+            lines = post.block(post.on_straight, True, axes, [words[i] for i in axes], tuple(rotary), None)
         else:
-            lines = self._timed_lines(row, words, rotary, seconds, tip, speed, room)
+            lines = self._timed_lines(row, words, rotary, seconds, tip, speed, room, axes)
         if row.lines:
             self._rows.append(row)
         read = d.read(lines, self._context(motion.kind, motion.feed_mm_min))

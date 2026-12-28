@@ -440,7 +440,9 @@ impl Writer {
         let bend = reach * turn * turn + 2. * shift * turn;
         // A piece turns a quarter at most: far under the half turn at which
         // the shortest way from one tool axis to the next is not decided.
-        let count = (bend / (8. * self.chord_mm))
+        // A hair inside it: a lowering that allows the same joins the pieces to
+        // one block again, with its own rounding.
+        let count = (bend / (8. * self.chord_mm * (1. - 1e-6)))
             .sqrt()
             .max(turn / FRAC_PI_2)
             .ceil()
