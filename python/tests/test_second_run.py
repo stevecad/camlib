@@ -38,7 +38,7 @@ START = (5.0, 0.0, 50.0)
 OEM = dict(tool_change="M6", spindle_cw="M3", spindle_ccw="M4", spindle_off="M5", coolant_off="M9", flood="M8")
 WORD = re.compile(r"([A-Z])([-+]?(?:\d+\.?\d*|\.\d+))")
 # Blocks whose axis letters are the parameters of a setting.
-SETTINGS = ("G52", "G100", "G92", "TRANS")
+SETTINGS = ("G52", "G100", "G92", "G92.1", "G50.1", "TRANS")
 # The tool's gauge length: with its offset cancelled, a Z word is the gauge line's.
 LENGTH = 60.0
 

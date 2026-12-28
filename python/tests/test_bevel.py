@@ -249,7 +249,8 @@ def settings(**change):
 
 
 def words_of(line):
-    return {w: float(v) for w, v in re.findall(r"([A-Z]+)([+-]?[0-9.]+)", line)}
+    code = re.sub(r"\([^)]*\)", " ", line)
+    return {w: float(v) for w, v in re.findall(r"([A-Z]+)([+-]?[0-9.]+)", code)}
 
 
 # LinuxCNC.
