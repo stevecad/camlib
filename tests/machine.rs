@@ -1863,3 +1863,217 @@ fn a_lathe_s_last_tool_swings_away_in_its_own_envelope_on_a_second_run() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].bodies.contains(&"@index".into()) && found[0].bodies.contains(&"steady".into()));
 }
+
+/// One tool on the same lathe goes from (radius 40, z 20) to z 14 and back,
+/// past a fixed body from `lo` to `hi`. Everything the check finds.
+fn lathe_pass(tool: TurningTool, lo: Vec3, hi: Vec3) -> Vec<Finding> {
+    let start = [40., 0., 20.];
+    let setup = TurnSetup {
+        part: TurnProfile {
+            points: vec![[0., 0., 0.], [15., 0., 0.], [15., -40., 0.]],
+        },
+        bore: None,
+        chuck_z_mm: -55.,
+        grip: None,
+        tools: vec![TurnToolSetting {
+            tool,
+            number: 1,
+            offset: 1,
+            carriage_to_tip_mm: None,
+        }],
+        operations: vec![
+            serde_json::from_value(json!({"kind": "face", "id": "first", "tool": "one", "z_mm": 0.,
+                "stepdown_mm": 1., "feed_mm_rev": 0.1, "rpm": 1000.}))
+            .unwrap(),
+        ],
+        clearance_mm: 2.,
+        tolerance_mm: 1e-3,
+        feed_per_rev: false,
+        face_grooves: vec![],
+        controlled_point: Default::default(),
+        tool_change: Default::default(),
+    };
+    let mut lathe = model();
+    lathe.id = "synthetic-lathe".into();
+    lathe.process = Process::Turning;
+    lathe.axes = std::array::from_fn(|k| Axis {
+        drive: if k == 1 { Drive::Fixed } else { Drive::Head },
+        min_mm: if k == 1 { 0. } else { -300. },
+        max_mm: if k == 1 { 0. } else { 300. },
+    });
+    lathe.initial_axes_mm = [100., 0., 60.];
+    lathe.initial_tool = Some("one".into());
+    lathe.tools = vec![ToolCalibration {
+        tool: "one".into(),
+        length_register: 1,
+        body_solids: vec![],
+        gauge_offset_min_mm: [60., 0., 40.],
+        gauge_offset_max_mm: [60., 0., 40.],
+    }];
+    let body = |id: &str, component: &str, lo, hi| Body {
+        id: id.into(),
+        component: component.into(),
+        mount: Mount::Fixed,
+        solids: vec![box_(lo, hi)],
+        indexed_solids: Default::default(),
+    };
+    lathe.bodies = vec![
+        body("chuck", "chuck", [-30., -30., -90.], [30., 30., -61.]),
+        body("stop", "tailstock", lo, hi),
+    ];
+    lathe.absent_components = ["turret", "other_tools", "quill", "steady_rest", "bed", "enclosure"]
+        .map(|c| (c.to_string(), "synthetic lathe without one".to_string()))
+        .into();
+    lathe.allowed_contacts = vec![];
+    // Round the tool where it is changed, Z15 and up.
+    lathe.tool_change_routes = [(
+        "one".to_string(),
+        ToolRoute {
+            reference: "synthetic complete indexing envelope".into(),
+            before_index_mm: vec![],
+            index_envelopes: vec![box_([-75., -20., -45.], [60., 20., 22.])],
+            replaces: vec!["@tool".into()],
+            after_index_mm: vec![],
+        },
+    )]
+    .into();
+    let definition = json!({"machine": {
+        "frame": WorkFrame::identity(), "work_to_machine": lathe.work_to_machine, "work_offset": 1,
+        "tools": [{"tool": "one", "length_register": 1}],
+        "dialect": {"axes": ["X", "Y", "Z"], "parentheses_comments": true, "x_diameter": true,
+            "tool_change": "lathe_t",
+            "commands": [{"effect": "rapid", "code": "G0"}, {"effect": "linear", "code": "G1"}]},
+    }});
+    let manifest = StreamManifest {
+        stock: RunStockSpec::Turn(TurnStockSpec {
+            version: 1,
+            units: "mm".into(),
+            z_min_mm: -60.,
+            z_max_mm: 2.,
+            outer_radius_mm: 20.,
+            bore_radius_mm: 0.,
+            cell_mm: 0.1,
+            max_cells: 10_000,
+            sections: vec![],
+        }),
+        tools: setup.proxy_tools(),
+        initial_position_mm: start,
+        turning: Some(setup),
+        ..manifest()
+    };
+    let there = [40., 0., 14.];
+    let go = |id, start, end| {
+        Some(Motion {
+            id,
+            operation: "first".into(),
+            tool: "one".into(),
+            kind: MoveKind::Rapid,
+            curve: Curve::Line { start, end },
+            feed_mm_min: None,
+            axis: Default::default(),
+        })
+    };
+    let change = Event::ToolChange {
+        tool: "one".into(),
+        number: 1,
+        length_register: 1,
+        position_after_mm: start,
+    };
+    let (mut lines, mut checked) = (vec![], vec![]);
+    for (blocks, motion, change) in [
+        (vec!["T0101", "G0 X80 Z20"], None, Some(change)),
+        (vec!["G0 Z14"], go(1, start, there), None),
+        (vec!["G0 Z20"], go(2, there, start), None),
+    ] {
+        let first = lines.len() + 1;
+        for text in blocks {
+            lines.push(camlib::post::Line {
+                number: lines.len() + 1,
+                event_index: Some(checked.len()),
+                operation: None,
+                motion_id: None,
+                text: text.into(),
+                holds_axes: false,
+            });
+        }
+        checked.push(camlib::post::Checked {
+            event_index: checked.len(),
+            line_interval: [first, lines.len()],
+            motion,
+            deviation_bound_mm: None,
+            control_effects: change.map(|e| vec![e]),
+            cycle_event_index: None,
+            opens_cycle: false,
+            seconds: None,
+            axis_move: None,
+            machine_mm: None,
+            offset_turns: None,
+        });
+    }
+    let mut s = Session::new(lathe, manifest, &definition, &NEVER).unwrap();
+    s.chunk(&lines, &checked, &NEVER).unwrap();
+    let report = s.finish(2, &NEVER).unwrap();
+    assert!(report.complete);
+    report.findings.clone()
+}
+
+/// Two inserts with 0.8 in nose radius, its centre (0.8, 0.8) from the tip,
+/// and the edge toward the chuck 17.5 degrees off X toward it (35 degrees,
+/// neutral) or 5 degrees off X away from it (80 degrees at 95). By hand, with
+/// n that edge's outward normal it is where n (x - 0.8, z - 0.8) = 0.8:
+/// - n = (-0.30071, -0.95372): at x 2, z -0.41718. The far end of the edge is
+///   at z -3.57, and a box round the insert is down there at every x.
+/// - n = (0.08716, -0.99619): at x 9, z 0.71435, and a box is at z 0.
+///
+/// A stop whose corner is 0.15 off the edge is passed, though the box is over
+/// it; one 0.02 inside the edge is refused.
+#[test]
+fn a_lathe_tool_is_checked_as_it_is_and_not_as_its_box() {
+    let one = |included, approach: f64| {
+        let mut t = outside_tool("one", 1, [0.; 2]).tool;
+        t.insert = Insert::iso_turning(included, approach, 12., 0.8).unwrap();
+        t.holder = Holder::rectangle(&t.insert, 0.8, TurnSide::Outer, 20., 100., 0.).unwrap();
+        let body = t.body.as_mut().unwrap().insert.as_mut().unwrap();
+        body.edge_deg = approach - 90.;
+        t
+    };
+    for (included, approach, [low, high], x, edge, cos) in [
+        (35., 72.5, [30., 42.], 2_f64, -0.41718, 0.95372),
+        (80., 95., [49., 51.5], 9., 0.71435, 0.99619),
+    ] {
+        let slope = f64::to_radians(approach - 90.);
+        let worked = 0.8 + (slope.sin() * (x - 0.8) - 0.8) / slope.cos();
+        assert!((worked - edge).abs() < 2e-5, "{worked}");
+        let pass = |off: f64| {
+            let top = 14. + worked - off / cos;
+            lathe_pass(one(included, approach), [low, -2., 4.], [high, 2., top])
+        };
+        let found = pass(0.15);
+        assert!(found.is_empty(), "{included}: {found:?}");
+        let found = pass(-0.02);
+        assert!(found.iter().any(|f| f.kind == "machine_contact"), "{included}: {found:?}");
+        for f in &found {
+            assert_eq!(f.status, Status::Uncertain, "{f:?}");
+            assert!(f.bodies.contains(&"@tool".into()) && f.bodies.contains(&"stop".into()), "{f:?}");
+        }
+    }
+}
+
+/// A bar of radius 20 is round: a body whose corner is 16 from its axis along
+/// X and along Y is 22.6 from the axis, and one at 14.1 is at 19.94, in it.
+#[test]
+fn a_body_beside_a_turned_bar_is_held_to_the_circle() {
+    let beside = |at: f64| {
+        let tool = outside_tool("one", 1, [0.; 2]).tool;
+        lathe_pass(tool, [at, at, -30.], [30., 30., -10.])
+    };
+    let found = beside(16.);
+    assert!(found.is_empty(), "{found:?}");
+    let found = beside(14.1);
+    assert!(found.iter().any(|f| f.kind == "machine_stock_contact"), "{found:?}");
+    // It stands there on the second run too.
+    for f in &found {
+        assert_eq!(f.status, Status::Uncertain, "{f:?}");
+        assert!(f.bodies.contains(&"stop".into()) && f.bodies.contains(&"@stock".into()), "{f:?}");
+    }
+}

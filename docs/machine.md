@@ -125,9 +125,15 @@ Milling tool/holder outer enclosures come from the existing `ToolAssembly`;
 `body_solids` must be empty (a holder given as a model reaches the assembly as
 its swept envelope: `camlib.tools.holder_sections_from_mesh`). Native turning
 geometry shares the planner's hand,
-seat, bore and controlled-point transforms; a turning holder given as a model
-([Tool bodies from a model](operations.md#tool-bodies-from-a-model)) is
-enclosed by the box of each of its slices. For curved face-grooving tools,
+seat, bore and controlled-point transforms: a turning tool is checked as the
+convex solids it is made of, the insert with its clearance as its seat tilts it,
+the holder's outline over its width and a bar, or each slice of a holder given as a
+model ([Tool bodies from a model](operations.md#tool-bodies-from-a-model)). Each
+solid encloses its piece and passes none of its faces by more than
+`options.spatial_resolution_mm` (0.001 mm at the finest), so straight edges are where
+they are and a nose or a round insert has a few planes round it. A drill is its half
+section turned about the axis, and its chuck, drawn from the axis out, stands on both
+sides of it. For curved face-grooving tools,
 whose axisymmetric stock envelope does not locate the physical blade in 3D,
 supply a complete tip-relative convex `body_solids` enclosure. Such custom
 bodies are checked against stock conservatively too: their overlap cannot be
@@ -192,10 +198,11 @@ Continuous separation uses convex face normals and edge cross products.
 Linear relative translation is clipped over the whole time interval; curves
 use interval displacement bounds and bounded subdivision. Point evaluations
 can establish collision witnesses, never whole-path clearance. Tool prisms
-circumscribe the native rotational sections; curved profiles and turning body
-boxes may enclose extra space. Lathe machine-body/stock checks enclose each
-radial stock bin with a box, including its bore and any removed ring: these
-conservative bounds can refuse a physically clear case. They cannot prove a
+circumscribe the native rotational sections; curved profiles and the planes round
+a turning tool's arcs may enclose extra space. Lathe machine-body/stock checks
+enclose the bar, over each length of one radius, with the prism round it (in strips
+across Y on a machine with rotary joints), including its bore and any removed ring:
+these conservative bounds can refuse a physically clear case. They cannot prove a
 physical collision merely because their outer bounds overlap. Milling stock
 lower bounds can establish definite machine-body penetration. Unresolved
 contact, tangency and budget exhaustion are uncertain and refused by default.
@@ -319,7 +326,7 @@ difference of the two tools' offsets, and the program's first block takes it the
 and index envelope are examined from there, and over that rapid every body: the
 turret with its other tools, what the slide carries, the tailstock, a steady rest,
 guards. The planner has held the tool's own shape to the new bar, the part and the
-chuck. Here its enclosing boxes are held to the bar, as over any rapid of a lathe.
+chuck. Here its enclosing solids are held to the bar, as over any rapid of a lathe.
 What is found asks for a start further from the work, since a lathe setup ends
 where it starts.
 
