@@ -4254,6 +4254,15 @@ two faces, so give it: `ContactCurve(points, normals)` with the direction
 halfway between them. With `rest_threshold_mm` it cleans the inside corners a
 larger cutter left.
 
+A half-round groove is cut whole in one pass by a ball of its own radius: the
+curve down its bottom, `SurfaceAxis()`, and the normals given
+(`ContactCurve(points, normals)`), for the ones a mesh gives are not exact enough
+for a cutter that touches both walls. The mesh's facets stand in such a ball by up to
+their error, and that is allowed for, measured square to the wall
+([8.4](multi-axis.md#84-the-global-check)); a ball too large for the groove by more
+than that and a quarter of `path_error_mm` is refused with how deep it would cut. Give the
+mesh a `surface_error_mm` of half of `path_error_mm` or less.
+
 ### Engraving and V grooves: `depth_mm`
 
 ```python

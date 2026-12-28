@@ -8,7 +8,7 @@ use camlib::{
     multiaxis::{
         contact::Contact,
         contour::MultiaxisContourOperation,
-        field::{AxisField, Lean, Placer, TILT_ERROR_DEG},
+        field::{AxisField, Blocked, Lean, Placer, TILT_ERROR_DEG},
         finish::{AxisMachine, CutContact, MultiaxisFinishOperation, MultiaxisPlan, Unreachable},
         passes::{ContactCurve, ContactPattern, ContactSeed},
         smooth::{JointLimit, joints},
@@ -1073,6 +1073,235 @@ fn avoid_preserves_blocked_reason_when_tilt_limit_cannot_clear() {
         .unwrap_err();
     assert_eq!(limited, expected);
     assert!(!placer.clear(([0., 0., 0.], base), ([0., 0., 0.], base), &NEVER).unwrap());
+}
+
+/// The middle line of a half-round trough at `u` from 0 to 1: a point of it,
+/// the way out of the part there and the way along it.
+type Line = fn(f64) -> [Vec3; 3];
+fn straight_line(u: f64) -> [Vec3; 3] {
+    [[20. * u, 0., 0.], [0., 0., 1.], [1., 0., 0.]]
+}
+/// A level ring of radius 20.
+fn ring_line(u: f64) -> [Vec3; 3] {
+    let (s, c) = (u % 1. * std::f64::consts::TAU).sin_cos();
+    [[20. * c, 20. * s, 0.], [0., 0., 1.], [-s, c, 0.]]
+}
+/// Over a dome of radius 40.
+fn dome_line(u: f64) -> [Vec3; 3] {
+    let (s, c) = (0.4 * (u - 0.5)).sin_cos();
+    [[40. * s, 0., 40. * c], [s, 0., c], [c, 0., -s]]
+}
+/// The trough of radius `r` round a line at `turn` from its bottom (positive
+/// to the left of the way along), and the normal there.
+fn in_trough([middle, out, ahead]: [Vec3; 3], r: f64, turn: f64) -> (Vec3, Vec3) {
+    let (s, c) = turn.sin_cos();
+    let normal = step(out.map(|v| c * v), cross(out, ahead), -s);
+    (step(middle, normal, -r), normal)
+}
+/// The trough's mesh, `n` cells along it and `m` round it from wall top to
+/// wall top, with how far its facets are from it: `off` gives a point's distance
+/// from the line. And the curve down its bottom with the trough's own normals.
+fn trough(
+    line: Line,
+    off: fn(Vec3) -> f64,
+    r: f64,
+    n: usize,
+    m: usize,
+) -> (SurfaceMesh, ContactCurve) {
+    let at = |i: usize, j: usize| {
+        let turn = std::f64::consts::PI * (j as f64 / m as f64 - 0.5);
+        in_trough(line(i as f64 / n as f64), r, turn).0
+    };
+    let mut triangles = vec![];
+    for i in 0..n {
+        for j in 0..m {
+            let [a, b, c, d] = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+            triangles.extend([[a, b, c], [a, c, d]]);
+        }
+    }
+    let mut error = 0f64;
+    for [a, b, c] in &triangles {
+        for i in 0..=8 {
+            for j in 0..=8 - i {
+                let p = step(*a, step(*b, *a, -1.), i as f64 / 8.);
+                let p = step(p, step(*c, *a, -1.), j as f64 / 8.);
+                error = error.max((off(p) - r).abs());
+            }
+        }
+    }
+    let (points_mm, normals) = (0..=n)
+        .map(|i| in_trough(line(i as f64 / n as f64), r, 0.))
+        .unzip();
+    let curve = ContactCurve {
+        points_mm,
+        normals: Some(normals),
+    };
+    (mesh(triangles, 1.02 * error), curve)
+}
+/// Troughs of radius 3: straight, round in a ring, and over a dome.
+fn troughs() -> [(&'static str, Line, fn(Vec3) -> f64, usize); 3] {
+    [
+        ("straight", straight_line, |p| p[1].hypot(p[2]), 20),
+        ("round", ring_line, |p| (p[0].hypot(p[1]) - 20.).hypot(p[2]), 240),
+        ("dome", dome_line, |p| (p[0].hypot(p[2]) - 40.).hypot(p[1]), 40),
+    ]
+}
+fn down_the_trough(surface: SurfaceMesh, curve: ContactCurve) -> MultiaxisContourOperation {
+    let mut op = groove(surface, vec![], 0., 0.);
+    (op.depth_mm, op.width_error_mm) = (None, None);
+    op.curves = vec![curve];
+    op.path_error_mm = 0.01;
+    op
+}
+
+#[test]
+fn a_half_round_groove_is_cut_whole_by_a_ball_of_its_own_radius() {
+    let r = 3.;
+    for (name, line, off, n) in troughs() {
+        let (surface, curve) = trough(line, off, r, n, 36);
+        let error = surface.surface_error_mm;
+        assert!((0.002..0.006).contains(&error), "{name}: {error}");
+        let op = down_the_trough(surface, curve);
+        let most = op.path_error_mm + error;
+        let stock = block([-24., -24., -4.], [24., 24., 41.]);
+        let run = cut_groove(op.clone(), &ball(), &stock);
+        assert_eq!(run.report["unreached"], 0, "{name}");
+        assert_eq!(run.report["cuts"], 1, "{name}");
+
+        // Against the trough's own equation: the ball's centre stays on its
+        // line, and every place of its wall, up to the top of both sides, has
+        // been touched and not cut into.
+        let poses = every_place(&run);
+        let centres: Vec<Vec3> = poses.iter().map(|(tip, a)| step(*tip, *a, r)).collect();
+        let astray = centres.iter().map(|c| off(*c)).fold(0f64, f64::max);
+        let [mut deepest, mut left] = [0f64; 2];
+        for i in 1..60 {
+            for j in 0..=36 {
+                let turn = (5. * j as f64 - 90.).to_radians();
+                let (x, _) = in_trough(line(i as f64 / 60.), r, turn);
+                let gap = centres
+                    .iter()
+                    .map(|c| size(step(*c, x, -1.)) - r)
+                    .fold(f64::INFINITY, f64::min);
+                (deepest, left) = (deepest.max(-gap), left.max(gap));
+            }
+        }
+        println!(
+            "{name}: mesh error {error:.5}, lift {}, centre off its line {astray:.5}, cut into the wall {deepest:.5}, left on it {left:.5}, {} moves",
+            run.report["max_lift_mm"],
+            cuts(&run).count()
+        );
+        // The places are 0.05 mm apart, which leaves 0.0001 itself.
+        assert!(astray <= most, "{name}: {astray}");
+        assert!(deepest <= most && left <= most + 2e-4, "{name}: {deepest} {left}");
+        // It stands on the bottom: the walls do not push it up.
+        assert!(run.report["max_lift_mm"].as_f64().unwrap() < 1e-9, "{name}");
+
+        // A ball 0.02 mm larger, on the bottom, is 0.02 mm in both walls at
+        // their top.
+        let large = tool(CutterShape::Ball, 2. * (r + 0.02), 12., 6.);
+        let said = no_groove(op, &large, &stock);
+        println!("{name}: {said}");
+        let deep: f64 = said
+            .split("would cut ")
+            .nth(1)
+            .and_then(|s| s.split(' ').next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("{name}: {said}"));
+        assert!((0.02 - 5e-5..=0.02 + most).contains(&deep), "{name}: {deep}");
+    }
+}
+
+fn placer(tool: ToolAssembly, part: &SurfaceMesh, allowance_mm: f64) -> Placer {
+    Placer {
+        tool: tool.prepare().unwrap(),
+        part: ObliqueSurface::new(part, &NEVER).unwrap(),
+        machine: None,
+        allowance_mm,
+        path_error_mm: 0.01,
+        surface_error_mm: part.surface_error_mm,
+        clearance_mm: 0.5,
+        groove: None,
+    }
+}
+
+#[test]
+fn how_deep_a_cutter_is_counts_square_to_the_wall_however_steep() {
+    // The ball stands 3 mm over a level floor, and a wall that rises at
+    // `slope` degrees is `deep` in it, square to the wall. The mesh may be
+    // 0.003 off and the path 0.01: up to 0.0055 may be the facets.
+    let up = [0., 0., 1.];
+    let set = |slope: f64, deep: f64| {
+        let (s, c) = slope.to_radians().sin_cos();
+        let touched = [s * (3. - deep), 0., 3. - c * (3. - deep)];
+        let at = |along: f64, y: f64| step([touched[0], y, touched[2]], [c, 0., s], along);
+        let [a, b, e, d] = [at(-1., -5.), at(5., -5.), at(5., 5.), at(-1., 5.)];
+        let mut part = plate(9., [-9., 9.]).triangles.as_ref().clone();
+        part.extend([[a, b, e], [a, e, d]]);
+        let contact = Contact::new([0.; 3], up, [0., 1., 0.]).unwrap();
+        placer(ball(), &mesh(part, 0.003), 0.).place(&contact, up, &NEVER).unwrap()
+    };
+    for slope in [30., 60., 85., 90.] {
+        // Along the axis 0.002 is 0.023 at 85 degrees and 0.11 at 90.
+        let stands = set(slope, 0.002).unwrap_or_else(|why| panic!("{slope}: {why}"));
+        println!("{slope} degrees, 0.002 deep: raised {:.5}", stands.lift_mm);
+        assert!(stands.lift_mm <= 0.013, "{slope}: {}", stands.lift_mm);
+        if slope == 90. {
+            assert_eq!(stands.lift_mm, 0.);
+        }
+        // A real cut is one on every slope.
+        for deep in [0.02, 0.5] {
+            match set(slope, deep) {
+                Err(Blocked::Gouge(found)) => {
+                    assert!((found - deep).abs() < 1e-5, "{slope}: {found}");
+                }
+                other => panic!("{slope}, {deep}: {other:?}"),
+            }
+        }
+    }
+    // On a wall straight up no lift makes room, and 0.008 is no facet.
+    let Err(Blocked::Gouge(found)) = set(90., 0.008) else {
+        panic!("0.008 mm into an upright wall");
+    };
+    assert!((found - 0.008).abs() < 1e-5, "{found}");
+
+    // The level bottom itself, for a contact that is under it.
+    let level = placer(ball(), &mesh(plate(9., [-9., 9.]).triangles.to_vec(), 0.003), 0.);
+    let under = |z: f64| {
+        let contact = Contact::new([0., 0., -z], up, [0., 1., 0.]).unwrap();
+        level.place(&contact, up, &NEVER).unwrap()
+    };
+    assert!((under(0.002).unwrap().lift_mm - 0.002).abs() < 1e-9);
+    let Err(Blocked::Gouge(found)) = under(0.02) else {
+        panic!("0.02 mm into a level bottom");
+    };
+    assert!((found - 0.02).abs() < 1e-5, "{found}");
+}
+
+#[test]
+fn stock_to_leave_and_a_coarse_mesh_count_in_a_half_round_groove() {
+    let up = [0., 0., 1.];
+    let off = |p: Vec3| p[1].hypot(p[2]);
+    let contact = Contact::new([10., 0., -3.], up, [1., 0., 0.]).unwrap();
+    let set = |radius: f64, m: usize, allowance: f64| {
+        let (surface, _) = trough(straight_line, off, 3., 20, m);
+        let tool = tool(CutterShape::Ball, 2. * radius, 12., 5.);
+        placer(tool, &surface, allowance).place(&contact, up, &NEVER).unwrap()
+    };
+    // 0.1 mm left all round is a ball of 2.9; one of 2.92 leaves 0.08 on the
+    // walls, though it cuts none of the part.
+    let placed = set(2.9, 36, 0.1).unwrap();
+    assert!((placed.tip[2] + 2.9).abs() < 1e-9, "{placed:?}");
+    let Err(Blocked::Gouge(deep)) = set(2.92, 36, 0.1) else {
+        panic!("a ball too large for what it leaves");
+    };
+    assert!((0.02 - 1e-6..0.024).contains(&deep), "{deep}");
+    // Twelve facets round the groove are 0.026 mm off it: whether that is the
+    // part or its mesh cannot be told, and it is the mesh that is named.
+    match set(3., 12, 0.) {
+        Err(Blocked::Unproven(why)) => assert!(why.contains("finer mesh"), "{why}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// A V-bit: `angle` degrees at its point, 6 mm wide.

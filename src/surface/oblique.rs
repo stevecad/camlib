@@ -178,6 +178,16 @@ pub enum PoseClearance {
     Unproven { at: f64, reason: String },
 }
 
+/// The cutting part as a filled solid.
+fn filled(cutter: &PreparedCutter) -> Result<&Solid, String> {
+    cutter.solid().ok_or_else(|| {
+        format!(
+            "cutter {}: a beam or an indexable cutter has no filled profile to rest on a surface; use a flat, ball, bull-nose, barrel or tapered ball cutter",
+            cutter.definition().id
+        )
+    })
+}
+
 fn cancelled(cancel: &impl CancelSignal) -> Result<(), String> {
     if cancel.is_cancelled() {
         Err("surface check along a tool axis cancelled".into())
@@ -997,12 +1007,7 @@ impl ObliqueSurface {
         axis: Vec3,
         allowance_mm: f64,
     ) -> Result<Option<ObliqueContact>, String> {
-        let solid = cutter.solid().ok_or_else(|| {
-            format!(
-                "cutter {}: a beam or an indexable cutter has no filled profile to rest on a surface; use a flat, ball, bull-nose, barrel or tapered ball cutter",
-                cutter.definition().id
-            )
-        })?;
+        let solid = filled(cutter)?;
         if !(allowance_mm.is_finite() && (0. ..=1e6).contains(&allowance_mm)) {
             return Err(format!(
                 "allowance_mm {allowance_mm} must be finite and not negative"
@@ -1094,6 +1099,57 @@ impl ObliqueSurface {
             point: add(base, frame.direction(rest.point)),
             normal: frame.direction(normal),
         }))
+    }
+
+    /// Whether the cutting part, standing at `pose` and grown by
+    /// `allowance_mm`, comes no deeper than `depth_mm` into the surface as
+    /// meshed, measured square to its own side. Decided as `check_move`
+    /// decides it, on the core of the grown cutter: at a sharp corner that
+    /// asks for more (`Solid::core`), never for less.
+    pub(crate) fn admits(
+        &self,
+        cutter: &PreparedCutter,
+        pose: &PoseMove,
+        allowance_mm: f64,
+        depth_mm: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let real = filled(cutter)?.grown(allowance_mm);
+        let error = self.surface_error;
+        let body = Body {
+            name: "cutting part",
+            real,
+            proven: real
+                .core(depth_mm + error, cutter.top_share())
+                .unwrap_or(real),
+            need: error,
+            tolerance: Some(depth_mm + error),
+            exact: true,
+        };
+        let mut check = Check {
+            pose,
+            fixed: pose.fixed_axis(),
+            guard: self.guard(pose.pose(0.)?.tip),
+            tests: 0,
+            max_tests: usize::MAX,
+            cancel,
+        };
+        Ok(self.prove(&body, &mut check)?.is_none())
+    }
+
+    /// How deep the surface as meshed comes into the cutting part, grown by
+    /// `allowance_mm`, with its tip at `tip`: the greatest distance of a point
+    /// of the surface from the cutter's side. Negative: how near it comes.
+    pub(crate) fn depth(
+        &self,
+        cutter: &PreparedCutter,
+        tip: Vec3,
+        axis: Vec3,
+        allowance_mm: f64,
+    ) -> Result<f64, String> {
+        let axis = unit(axis, "the tool axis")?;
+        let solid = filled(cutter)?.grown(allowance_mm);
+        Ok(self.deepest(&solid, &Pose { tip, axis }).0)
     }
 
     fn guard(&self, near: Vec3) -> f64 {
