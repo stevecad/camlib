@@ -2082,6 +2082,15 @@ fn a_body_beside_a_turned_bar_is_held_to_the_circle() {
 /// at X 1, Y 2 (its words X0.0394 Y0.0787: 1.00076, 1.99898 mm), as decoded:
 /// the change to t1, the block that names X and Y, and the way down.
 fn in_inches(m: Model, start: Vec3, names: &str) -> Result<Report, String> {
+    in_inches_after(m, start, names, None)
+}
+/// The same with the change going to a tool table's pose, `table`.
+fn in_inches_after(
+    m: Model,
+    start: Vec3,
+    names: &str,
+    table: Option<Vec3>,
+) -> Result<Report, String> {
     let mut definition = definition(&m);
     definition["machine"]["output_units"] = json!("inch");
     definition["machine"]["decimals"] = json!(4);
@@ -2092,6 +2101,11 @@ fn in_inches(m: Model, start: Vec3, names: &str) -> Result<Report, String> {
     });
     let mut stock = manifest();
     stock.initial_position_mm = start;
+    stock.tool_change = table.map(|tip| {
+        ToolChangePose::Table(TablePose {
+            tips_mm: [("t1".to_string(), tip)].into(),
+        })
+    });
     let line = |number: usize, event_index: Option<usize>, text: &str| camlib::post::Line {
         number,
         event_index,
@@ -2168,6 +2182,19 @@ fn a_start_no_word_says_exactly_is_where_it_was_declared_until_a_block_names_it(
         let mut low = m.clone();
         low.initial_axes_mm[2] = 60.001;
         assert!(in_inches(low, words, names).is_err());
+    }
+    // A tool table's pose is taken the same way, and a pose beside its words by
+    // less than the check's own tolerance too: the next move starts at the words.
+    for beside in [0.00076, 5e-6] {
+        let pose = [words[0] - beside, words[1], 35.];
+        let mut m = model();
+        m.initial_axes_mm = [pose[0], pose[1], 60.];
+        m.initial_tool = None;
+        let report = in_inches_after(m.clone(), words, names, Some(pose)).unwrap();
+        assert!(report.complete && report.findings.is_empty(), "{beside}");
+        // Farther than half a step it is another place.
+        let far = [pose[0] - 0.0015, pose[1], 35.];
+        assert!(in_inches_after(m, words, names, Some(far)).is_err());
     }
     // The head's side is at X 0 where the machine stands and at 0.00076 where
     // the word sends it. A guard up to X 0.0004 beside it is in its way there.

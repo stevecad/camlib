@@ -661,7 +661,10 @@ named is refused. A start that no word says (10 mm in inches is `X0.3937`,
 9.99998 mm) is read where its words put it, within half a step of the output
 (`GCodeDecoder.stand_where_named`). The machine check has it where the machine
 is declared to stand until a block names it, and follows the half step the block
-then moves it.
+then moves it. The pose a tool table gives the program's first tool
+(`ToolSetting.position_after_mm`) is read the same way, wherever the setup starts:
+the replay's moves set out from where the words have it, and every later change to
+that tool leaves it at the pose itself.
 
 A lathe has no such choice to make: after its first tool is in place X and Z go
 to the start by their words, always. Run again, the change finds the turret

@@ -692,8 +692,14 @@ class PostedRun(RecordedRun):
                 owner.segmented = True
             self._ahead = []
             start = tuple(begin['decoded_initial_position_mm'])
+            # The decoded start, where the replay sets out from elsewhere (`_first_tool_stands`).
+            self._decoded_start = None
             if getattr(machine, 'kinematics', None) is not None:
                 start = self._first_pose(start, options)
+            elif self._table_off_words(options.get('tool_change'), start):
+                begins = self._first_tool_stands(options['tool_change'], start)
+                if begins != start:
+                    start, self._decoded_start = begins, start
             super().__init__(
                 stock,
                 self._source_header.tools,
@@ -721,6 +727,39 @@ class PostedRun(RecordedRun):
             if axis is not None and options.get('indexed') is not None:
                 options['indexed'] = dict(options['indexed'], start_axis=axis)
             return tuple(motion.curve.start)
+        return start
+
+    def _table_off_words(self, change, start):
+        """Whether a program that begins with one of these tools has it beside its table pose, since no word of the
+        output says that pose's X or Y (``GCodeDecoder.stand_where_named``), and not where the replay starts
+        anyway."""
+        tips = getattr(change, 'tips_mm', None)
+        decoder = self._engine.decoder
+        if tips is None or decoder is None:
+            return False
+
+        def stands(tool, tip):
+            return tuple((decoder.stand_on_words if tool in decoder.beams else decoder.stand_where_named)(tip))
+
+        return any(stands(tool, tip) not in (tuple(tip), start) for tool, tip in tips)
+
+    def _first_tool_stands(self, change, start):
+        """Where the program's own words have its first tool after its change, up to half a step of the output beside
+        its table pose: the replay's moves set out from there. The table holds the declared pose, which every later
+        change to the tool leaves it at. ``start`` where the words say the pose. Posts as far as that change and keeps
+        the chunks for the journal."""
+        machine = self._engine.machine
+        half = 0.5 * (25.4 if machine.output_units == 'inch' else 1.0) * 10.0**-machine.decimals * (1 + 1e-9)
+        self._leading = self._engine.consume_events(self._events, cancel=self._post_cancel)
+        for chunk in self._leading:
+            self._ahead.append(chunk)
+            effects = (e for c in chunk.data['checked'] for e in c.get('control_effects') or ())
+            event = next((e for e in effects if e['kind'] == 'tool_change'), None)
+            if event is None:
+                continue
+            tip, at = change.tip(event['tool']), tuple(event['position_after_mm'])
+            near = tip is not None and at[2] == tip[2] and all(abs(at[k] - tip[k]) <= half for k in (0, 1))
+            return at if near and at != tuple(tip) else start
         return start
 
     def _describe_error(self, text):
@@ -761,6 +800,8 @@ class PostedRun(RecordedRun):
             )
             if self._avoid:
                 manifest['avoid'] = self._avoid
+            if self._decoded_start is not None:
+                manifest['decoded_initial_position_mm'] = list(self._decoded_start)
             for key in ('nominal_normal_acceleration', 'nominal_axis_feed', 'motion_scheduling'):
                 if key in self._begin.data:
                     manifest[key] = self._begin.data[key]
@@ -1327,9 +1368,13 @@ class PostedRun(RecordedRun):
 
             return unchecked_machine(self._second_run(manifest))
         # Configuration errors are actionable errors, never clear results.
+        stock = self.wait_ready().payload.tobytes()
+        if "decoded_initial_position_mm" in manifest:
+            # The machine itself starts where the setup does.
+            stock = _encode(dict(json.loads(stock), initial_position_mm=manifest["decoded_initial_position_mm"]))
         session = native.MachineCrashSession(
             _encode(model).decode(),
-            self.wait_ready().payload.tobytes().decode(),
+            stock.decode(),
             _encode(manifest["definition"]).decode(),
         )
         if manifest.get("avoid"):

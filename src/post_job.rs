@@ -244,6 +244,8 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
     };
 
     // The posted program replayed on the stock with the setup's checks.
+    let tool_change = replay_tool_change(&machine, &header)?;
+    let begins = first_tool_stands(&machine, tool_change.as_ref(), &chunks);
     let replay = StreamManifest {
         version: 1,
         run: RunIdentity {
@@ -255,12 +257,12 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
         // must start from the same material.
         initial_stock: manifest.initial_stock.clone(),
         tools: header.tools.clone(),
-        initial_position_mm: decoded_initial,
+        initial_position_mm: begins.unwrap_or(decoded_initial),
         sweep: manifest.sweep,
         operations: vec![],
         verification: (manifest.verification.clone())
             .map(|checks| checks.of_posted(&manifest.operations)),
-        tool_change: replay_tool_change(&machine, &header)?,
+        tool_change,
         rapid_retracts: true,
         turning: None,
         end_position: None,
@@ -366,9 +368,14 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
     let avoid = (manifest.operations.first())
         .and_then(|op| op.limits())
         .map_or(vec![], |limits| limits.avoid.clone());
+    // The machine itself starts where the setup does.
+    let from_start = StreamManifest {
+        initial_position_mm: decoded_initial,
+        ..replay
+    };
     let machine_report = check_machine(
         &machine,
-        &replay,
+        &from_start,
         avoid,
         &engine.definition,
         &chunks,
@@ -875,6 +882,38 @@ fn replay_tool_change(
         })),
         _ => None,
     })
+}
+
+/// `PostedRun._first_tool_stands`: where the program's own words have its
+/// first tool after a change to a table pose no word says exactly
+/// (`GCodeDecoder.stand_where_named`), up to half a step of the output beside
+/// it in X and Y. The replay's moves set out from there: the table holds the
+/// declared pose, which every later change to the tool leaves it at. None
+/// where the words say the pose.
+fn first_tool_stands(
+    machine: &Machine,
+    change: Option<&ToolChangePose>,
+    chunks: &[Output],
+) -> Option<Vec3> {
+    let Some(ToolChangePose::Table(table)) = change else {
+        return None;
+    };
+    let mut effects = (chunks.iter())
+        .flat_map(|o| &o.chunk.checked)
+        .filter_map(|c| c.control_effects.as_deref())
+        .flatten();
+    let (tool, at) = effects.find_map(|e| match e {
+        Event::ToolChange {
+            tool,
+            position_after_mm,
+            ..
+        } => Some((tool, *position_after_mm)),
+        _ => None,
+    })?;
+    let tip = *table.tips_mm.get(tool)?;
+    let half = 0.5 * machine.unit() * 10f64.powi(-(machine.decimals as i32));
+    let near = (0..2).all(|k| (at[k] - tip[k]).abs() <= half * (1. + 1e-9));
+    (at != tip && at[2] == tip[2] && near).then_some(at)
 }
 
 /// `PostedRun.check_machine`.

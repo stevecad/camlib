@@ -1797,7 +1797,8 @@ impl Session {
         }) {
             return Err("decoded change differs from bound stock-replay tool-change pose".into());
         }
-        if (0..2).any(|j| !near(j, 0.)) {
+        // (However little beside: the next move starts exactly there.)
+        if self.word_mm > 0. && (0..2).any(|j| !self.named[j] && apart[j] != 0.) {
             self.replay.stand_at(tip);
         }
         self.check_route(self.axes, false, self.how, at, cancel)?;

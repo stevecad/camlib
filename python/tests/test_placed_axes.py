@@ -133,6 +133,49 @@ class StartPoseTest(unittest.TestCase):
         self.assertEqual(plain(source), json.loads(path.with_suffix('.json').read_text()))
         self.assertEqual(released.text, path.with_suffix('.nc').read_text())
 
+    def test_a_table_pose_no_word_says_and_the_setup_does_not_start_at(self):
+        # In inches at four decimals the change position's X 10 is X0.3937, read as 9.99998, and Y 20 is Y0.7874, 19.99996.
+        # The program names both there before the tool comes down, so its moves set out from those, and the replay had
+        # the tool 0.00002 beside them at the pose of the table: every such program was refused.
+        for x, y in ((10.0, 20.0), (9.999985, 25.4), (25.4, 50.8)):
+
+            def table(tool, home, at=(x, y)):
+                return camlib.ToolChangeTable({tool.id: (*at, home[2])})
+
+            job, m, home = facing_from_home(tool_change=table)
+            tool = job.setups[0].tools[0]
+            declared = m.crash_model
+            route = declared.tool_change_routes[tool.id]
+            there = replace(route, before_index_mm=((None, None, 0.0), (ORIGIN[0] + x, ORIGIN[1] + y, 0.0)))
+            m = replace(
+                m,
+                output_units='inch',
+                decimals=4,
+                tool_change_position_mode='table',
+                tools=(ToolSetting.for_tool(tool, number=1, length_register=1, position_after_mm=(x, y, home[2])),),
+                crash_model=replace(declared, tool_change_routes={tool.id: there}),
+            )
+            with self.subTest(x=x, y=y):
+                released = job.post_nc('top', machine=m)
+                over = f'G0 X{x / 25.4:.4f} Y{y / 25.4:.4f}'.replace('.0000', '')
+                self.assertEqual(motion_blocks(released.text)[0], over)
+                self.assertEqual(released.machine['status'], 'clear', released.machine)
+                self.assertTrue(released.machine['complete'])
+                self.assertEqual((tuple(released.findings), released.premises), ((), ()))
+                rust = post_job(post_job_input(job, 'top', machine=m))
+                self.assertTrue(rust['released'], rust.get('refused'))
+                self.assertEqual(rust['program'], released.text)
+                self.assertEqual(rust['machine']['status'], 'clear')
+                # The machine starts where the setup does, and the tool where the change's words have it.
+                with job.post('top', machine=m) as run:
+                    run.wait()
+                    stands = run.posting_manifest().get('decoded_initial_position_mm')
+                    start = json.loads(run.wait_ready().payload.tobytes())['initial_position_mm']
+                    first = run.posted_motion(0)
+                self.assertEqual(stands, None if x == 25.4 else list(home))
+                if stands is not None:
+                    self.assertEqual(start, first['motion']['curve']['start'])
+
     def test_python_hooks_and_native_formatter_write_the_same_blocks(self):
         job, m, _ = facing_from_home()
         native = job.post_nc('top', machine=m).text
