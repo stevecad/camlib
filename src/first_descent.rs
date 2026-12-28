@@ -32,9 +32,8 @@ impl StartRoom {
     /// on a machine with rotary axes: none for the program's own words.
     pub fn new(machine: &Value, place: Option<&WorkFrame>) -> Option<Self> {
         let given = |v: &Value, key: &str| v.get(key).filter(|v| !v.is_null()).cloned();
-        let vector = |v: &Value, key: &str| -> Option<Vec3> {
-            serde_json::from_value(given(v, key)?).ok()
-        };
+        let vector =
+            |v: &Value, key: &str| -> Option<Vec3> { serde_json::from_value(given(v, key)?).ok() };
         let model = given(machine, "crash_model")?;
         let mut error = [
             vector(&model, "work_error_min_mm")?,
@@ -44,10 +43,7 @@ impl StartRoom {
         let mut travel = [[0.; 2]; 3];
         for (k, limits) in travel.iter_mut().enumerate() {
             let axis = axes.get(k)?;
-            *limits = [
-                axis.get("min_mm")?.as_f64()?,
-                axis.get("max_mm")?.as_f64()?,
-            ];
+            *limits = [axis.get("min_mm")?.as_f64()?, axis.get("max_mm")?.as_f64()?];
         }
         let (frame, ways) = match given(machine, "kinematics") {
             None => {
@@ -97,10 +93,8 @@ impl StartRoom {
     pub fn may_name(&self, position: Vec3, margin_mm: f64) -> [bool; 2] {
         let f = &self.frame;
         let inside = |k: usize| {
-            let at = f.origin_mm[k]
-                + f.x[k] * position[0]
-                + f.y[k] * position[1]
-                + f.z[k] * position[2];
+            let at =
+                f.origin_mm[k] + f.x[k] * position[0] + f.y[k] * position[1] + f.z[k] * position[2];
             self.travel[k][0] + margin_mm <= at + self.error[0][k]
                 && at + self.error[1][k] <= self.travel[k][1] - margin_mm
         };
@@ -364,8 +358,7 @@ mod tests {
         }
     }
     fn follow(blocks: &[(&str, Event)]) -> Result<bool, String> {
-        let mut descent =
-            FirstDescent::new(&definition(), &WorkFrame::identity(), false).unwrap();
+        let mut descent = FirstDescent::new(&definition(), &WorkFrame::identity(), false).unwrap();
         for (text, event) in blocks {
             let lines: Vec<String> = text.lines().map(String::from).collect();
             if descent.follow(&lines, &[], std::slice::from_ref(event), 0.01)? {
@@ -408,7 +401,10 @@ mod tests {
         // A traverse at that height names them; going up is no descent.
         let over = went([0., 0., 50.], [9., 9., 50.]);
         assert_eq!(
-            follow(&[("G0 X9 Y9", over), ("G0 Z2", went([9., 9., 50.], [9., 9., 2.]))]),
+            follow(&[
+                ("G0 X9 Y9", over),
+                ("G0 Z2", went([9., 9., 50.], [9., 9., 2.]))
+            ]),
             Ok(true)
         );
         let up = went([0., 0., 50.], [0., 0., 60.]);
@@ -448,9 +444,9 @@ mod tests {
                 descent.follow(&lines, &[], std::slice::from_ref(&probe), 0.01),
                 Ok(false)
             );
-            moves
-                .iter()
-                .try_fold(false, |_, e| descent.follow(&[], &[], std::slice::from_ref(e), 0.01))
+            moves.iter().try_fold(false, |_, e| {
+                descent.follow(&[], &[], std::slice::from_ref(e), 0.01)
+            })
         };
         let macros = "G65 P9810 Z5. F1000.\nG65 P9811 X20. Y0. S1. Q2.";
         let down = went([0., 0., 50.], [0., 0., 5.]);
