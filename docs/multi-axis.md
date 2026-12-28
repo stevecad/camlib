@@ -2379,8 +2379,8 @@ prove, which is today's rule.
 | Q6 | How LinuxCNC configurations switch between identity and tool-centre-point kinematics was not read (it is per configuration). | A declared dialect command pair; refuse tool-centre-point posting when it is not declared. |
 | Q7 | How the tolerance is shared. | Checks run on the lowered motion (3.1), so the lowering tolerance is not part of the gouge budget; it only decides the plan's fidelity. Keep three separate declared values: `Machine.tolerance_mm` (decode and lowering), `SweepOptions.axis_error_mm` (stock bounds), `Options.gouge_tolerance_mm` (the proof). |
 | Q8 | Rotary word decimals. | A required dialect field; 10.6 makes the post refuse a program whose rounding exceeds the tolerance, so a coarse rotary word is found before export. |
-| Q9 | The speed of the general sweep and proof. | Unknown until built. Packages 7, 9 and 10 each add a benchmark workload and are judged on it (AGENTS.md rule 7); nothing in this plan claims a speed. |
-| Q10 | Bevel heads' controllers. | Answered for EDGE Connect ([multi-axis-controllers.md](multi-axis-controllers.md), 6) and LinuxCNC; both are posted. Another control needs its own manual. |
+| Q9 | The speed of the general sweep and proof. | Built, and measured by the benchmark workloads of each package (`bench/`), which every change is judged on (AGENTS.md rule 7). |
+| Q10 | Bevel heads' controllers. | Answered for EDGE Connect ([multi-axis-controllers.md](multi-axis-controllers.md), 6) and LinuxCNC, and for a laser head on a SINUMERIK 840D sl ([posts.md](posts.md), "Bevel heads"); all are posted. Another control needs its own manual. |
 | Q11 | ISO 841 was not opened. | The engine cites NIST's statement of the same convention and declares every axis vector explicitly, so nothing depends on the standard's text. Buy it only if a customer contract names it. |
 
 ---

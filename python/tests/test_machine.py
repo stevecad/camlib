@@ -498,16 +498,18 @@ class MachineLatheAndPersistenceTest(unittest.TestCase):
         # block after T0101 takes the turret from the one to the other, along with what the slide carries 100 behind:
         # at X54 it is over Z164 to Z168, where the first run never has it that far out.
         import camlib
-        from test_turning import SHAFT, cnmg
+        from test_turning import SHAFT, cnmg, tool
         from test_turning_tool_change import BLADE, TURNING_TOOL, machine, posts, two_tools
         from camlib.turning import TurnToolChange
 
+        first = cnmg()
+        second = tool('second', first.insert, nose_radius_mm=first.nose_radius_mm, width_mm=20, length_mm=100)
         plan = two_tools(
             TurnToolChange.carriage_kept(),
             profile=SHAFT,
             tools=(
-                camlib.TurnToolSetting(cnmg(), 1, 1, carriage_to_tip_mm=TURNING_TOOL),
-                camlib.TurnToolSetting(replace(cnmg(), id='second'), 2, 2, carriage_to_tip_mm=BLADE),
+                camlib.TurnToolSetting(first, 1, 1, carriage_to_tip_mm=TURNING_TOOL),
+                camlib.TurnToolSetting(second, 2, 2, carriage_to_tip_mm=BLADE),
             ),
             operations=(
                 camlib.TurnFace('face', 'cnmg', 0, feed_mm_rev=0.15, rpm=1000),

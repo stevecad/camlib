@@ -413,7 +413,10 @@ fn a_tool_changed_beside_the_work_goes_over_it_before_it_comes_down() {
         let mut motions = vec![];
         camlib::regeneration::run_uncached(&mut producer, &AtomicBool::new(false), |frame| {
             match u16::from_le_bytes([frame[10], frame[11]]) {
-                1 => motions.push(receiver.accept(frame, DEFAULT_FRAME_LIMIT)?),
+                1 | 11 => motions.push(receiver.accept(frame, DEFAULT_FRAME_LIMIT)?),
+                9 => {
+                    receiver.accept_control(frame, DEFAULT_FRAME_LIMIT)?;
+                }
                 4 => receiver.accept_end(frame, DEFAULT_FRAME_LIMIT)?,
                 _ => {}
             }
