@@ -567,17 +567,34 @@ def interpret_rotary(program, *, tool_length_mm, offset_mm, start, wrapped=()):
 def compare_rotary(test, done, moves, letters):
     """Assert that the interpreter's `moves` (`interpret_rotary`) are the blocks camlib's decoder read from the same
     program: `done`, a `RotaryProgram`, whose blocks hold machine positions, rotary angles and times; `letters`, the
-    rotary joints' words in order. A coordinate the decoder does not know yet (before the first G53) is not compared."""
+    rotary joints' words in order. A coordinate the decoder does not know yet (before the first G53) is not compared.
+
+    The interpreter's machine need not stand where the plan starts. An axis is compared from the first block that moves
+    it, in the plan or in the interpreter, and every axis from the first feed on: before a cut the program sends the
+    axes it has not named to their work position. The decoder reads that block as one that goes nowhere, so it is no
+    block of ``done``; here it must be a feed that ends where the decoder's next block starts."""
     blocks = [b for setup in done.setups for b in setup["blocks"]]
+    moves = list(moves)
+    for n, block in enumerate(blocks):
+        if len(moves) > len(blocks) and moves[n]["kind"] == "feed":
+            angles = dict(zip(letters, block.rotary_start))
+            starts = (*block.start, *(angles.get(letter, 0.0) for letter in "ABC"))
+            if all(v is None or abs(g - v) <= 4 * PRINTED_MM for g, v in zip(moves[n]["end"], starts)):
+                del moves[n]
     test.assertEqual(len(moves), len(blocks))
+    known, at = [False] * 6, None
     for n, (block, move) in enumerate(zip(blocks, moves)):
         where = f"block {n + 1} of the decoder: {block}"
         test.assertEqual(move["kind"], "traverse" if block.rapid else "feed", where)
         angles = {letter: angle for letter, angle in zip(letters, block.rotary_end)}
+        before = {letter: angle for letter, angle in zip(letters, block.rotary_start)}
         planned = (*block.end, *(angles.get(letter, 0.0) for letter in "ABC"))
-        for got, want in zip(move["end"], planned):
-            if want is not None:
+        started = (*block.start, *(before.get(letter, 0.0) for letter in "ABC"))
+        for i, (got, want, begun) in enumerate(zip(move["end"], planned, started)):
+            known[i] |= not block.rapid or begun != want or at is not None and abs(at[i] - got) > 2 * PRINTED_MM
+            if want is not None and known[i]:
                 test.assertAlmostEqual(got, want, delta=4 * PRINTED_MM, msg=where)
+        at = move["end"]
         if not block.rapid:
             # The feed is printed to four decimals, and so are the ends.
             test.assertAlmostEqual(move["seconds"], block.seconds, delta=1e-3 * block.seconds + 1e-3, msg=where)

@@ -1380,7 +1380,8 @@ class ToolCentrePoint(unittest.TestCase):
         moves = (move(1, (0, 0, 50.8), (0, 0, 25.4)), move(2, (0, 0, 25.4), (25.4, 0, 25.4), 5000, 'cut'))
         p = program('line', WorkFrame(), moves, start=(0, 0, 50.8))
         done = post_setups([(p, RotarySetup(start_rotary_deg=(0,)))], machine)
-        self.assertEqual([numbers(line)['F'] for line in done.lines if line.startswith('G1 ')], [196.8503])
+        # The axes sent to the work before the cut, and the cut: neither above the highest feed.
+        self.assertEqual([numbers(line)['F'] for line in done.lines if line.startswith('G1 ')], [196.8503] * 2)
 
 
 # The time of a block of 0.0973 and 0.0964 mm at 900 mm/min.

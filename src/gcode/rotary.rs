@@ -756,10 +756,13 @@ mod tests {
                 "M10",
             ],
         ));
-        for line in &mut want {
-            if *line == "G1 X10. F1200." {
-                *line = "G1 X12. F1200.";
-            }
+        // Y and Z, still where M6 left them, go to the work before the cut.
+        for (plain, turned) in [
+            ("G1 Y0. Z3. F1200.", "G1 Y0. Z10. F1200."),
+            ("G1 X10. Y0. Z3. F1200.", "G1 X12. Y0. Z10. F1200."),
+        ] {
+            let k = want.iter().position(|l| *l == plain).unwrap();
+            want[k] = turned;
         }
         let got: Vec<&str> = report["program"].as_str().unwrap().lines().collect();
         assert_eq!(got, want);

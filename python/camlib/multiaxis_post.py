@@ -2203,8 +2203,9 @@ class RotaryPostEngine(PostEngine):
         if math.dist(over, start) > _SAME:
             self._move_own(row, start, (0, 1, 2))
 
-    def _move_own(self, row, tip, axes, hold=True):
-        """A clear move of the engine's own to a tip position, at the present angles."""
+    def _move_own(self, row, tip, axes, hold=True, feed_mm_min=None):
+        """A clear move of the engine's own to a tip position, at the present angles: a rapid where that runs straight,
+        or at ``feed_mm_min``."""
         d, post = self.decoder, self.post
         words = self._words_for(tip)
         if hold and not post.prefix:
@@ -2215,8 +2216,12 @@ class RotaryPostEngine(PostEngine):
         # One word is one machine axis only where the words are machine
         # directions; that rapid is straight on any control.
         single = moved <= 1 and not post.prefix and (self.mode == 'joints' or d.table_plane)
-        rapid = single or self._rapid_runs_straight()
-        feed = None if rapid else post.feed_word(self._clear_feed())
+        rapid = feed_mm_min is None and (single or self._rapid_runs_straight())
+        if feed_mm_min is not None:
+            feed_mm_min = self._at_most(
+                post.feed_word, min(feed_mm_min, self._clear_feed()), self.machine.max_feed_mm_min
+            )
+        feed = None if rapid else post.feed_word(self._clear_feed() if feed_mm_min is None else feed_mm_min)
         if not rapid and post.feed_mode == 'inverse':
             self._own(row, post.block(post.on_feed_mode, 'per_minute'))
         lines = post.block(post.on_straight, rapid, axes, [words[i] for i in axes], (), feed)
@@ -2695,7 +2700,9 @@ class RotaryPostEngine(PostEngine):
         if self.mode != 'joints' or not any(placed) or motion.kind in _TRAVERSES:
             return
         row = _Row([])
-        self._move_own(row, self.decoder.tip, tuple(i for i in range(3) if placed[i]), hold=False)
+        # At the cut's feed: with the real work offset off the declared one there may be stock on the way.
+        axes = tuple(i for i in range(3) if placed[i])
+        self._move_own(row, self.decoder.tip, axes, hold=False, feed_mm_min=motion.feed_mm_min)
         if row.lines:
             self._rows.append(row)
 
