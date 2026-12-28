@@ -14,21 +14,41 @@
 //! tool is held to the blank by its own profile, and to the setup's scene and
 //! the first operation's avoid areas, which are no bodies of the machine.
 //!
+//! A lathe's turret turns where the last run put its last tool away, so the
+//! first tool, and the turret with it, starts off the start position by the
+//! difference of the two tools' offsets. Its bodies, the other tools, the
+//! tailstock and the guards among them, are examined over that way, and the
+//! tool beside the new bar by the solids that enclose it, as over a rapid of
+//! the first run. (The planner has held the tool's own shape to the bar, the
+//! part and the chuck, `TurningJob::run_again`.)
+//!
 //! An axis the program's words sent somewhere is off the work by nothing on
 //! either run: both go through the same work offset. One a machine position
 //! put there (a tool change's route, the end route, G53) is off by the
 //! offset's declared error until a block names it, as `Session::exact` has it
-//! for the first run.
+//! for the first run. One that the last tool's length put there is off by
+//! that one's error and the first one's own.
+//!
+//! On a table that is turned, the part is off by the offset's error `e`
+//! turned with it, `R e`, and an axis by `e` where the offset stands still or
+//! by `R e` where the control turns it (docs/multi-axis.md, 6.4): the tool is
+//! off the part by `(R - I) e` or by nothing. Where the control turned it by
+//! `R'` and the table has turned on since, it is off by `(R - R') e` until a
+//! block names the axis (`Stands`). All that is examined here goes by the
+//! same rule (`rotary::Loose`).
 //!
 //! With rotary joints the same is done from their last angles, over the
 //! program's machine positions (G53) and the turns it makes before its first
 //! tool. A program that turns none of them back rests on them standing where
 //! it was told they do (`RotarySetup.start_rotary_deg`, a premise its post
 //! states), and is not followed: where they stand then is the operator's.
-use super::*;
+use super::{carried::Stands, *};
 use crate::{
     limits::AvoidArea,
-    machine::{geometry::dot, rotary::STILL_MM},
+    machine::{
+        geometry::dot,
+        rotary::{Follows, Put, STILL_MM},
+    },
     second_run::{self, Around, Met, Opening, Passage, Story, Way, go, near, spot},
     verification::Scene,
 };
@@ -99,17 +119,13 @@ struct Stand {
     /// The first run's, after the same blocks.
     first_axes: Vec3,
     first_rotary: [f64; 2],
-    /// How far the first tool's tip may be from there because another one's
-    /// length put the spindle where it is.
-    apart: f64,
+    how: Stands,
 }
 /// Where a stretch of the way ends.
 struct Goal {
     axes: Vec3,
     rotary: [f64; 2],
-    /// The axes that then stand at a machine position.
-    exact: [Option<f64>; 3],
-    apart: f64,
+    how: Stands,
 }
 
 impl Session {
@@ -145,9 +161,18 @@ impl Session {
         } = again;
         let mark = self.report.findings.len();
         let around = Around::new(scene.as_ref(), &avoid)?;
+        let turning = manifest.turning.is_some();
         self.replay = StreamProducer::new(manifest)?;
+        let mut how = Stands {
+            put: match &self.carried {
+                Some(c) => c.put(&self.exact),
+                None => put(&self.exact),
+            },
+            lent: [None; 3],
+        };
         if let Some(c) = &mut self.carried {
             c.begin_again(&frame);
+            c.stand(how);
         }
         let route = (self.prepared.model.tool_change_routes)
             .get(&first)
@@ -159,9 +184,14 @@ impl Session {
             // The program's own last block takes the spindle there.
             self.axes[2] = z;
             self.exact[2] = Some(z);
+            how.put[2] = Put::Machine;
         }
         self.axes = self.inside(self.axes);
-        let remedy = self.way_out(&around, &opening, tip, [&first, &last])?;
+        let remedy = if turning {
+            second_run::PUT_AWAY.into()
+        } else {
+            self.way_out(&around, &opening, tip, [&first, &last])?
+        };
         let end = self.stands_at(self.axes, &last)?;
         let mut story = Story {
             first: &first,
@@ -170,6 +200,7 @@ impl Session {
             start: end,
             skipped: false,
             remedy,
+            holder: if turning { "turret" } else { "spindle" },
         };
 
         // The next blank, with the last tool where the run left it.
@@ -177,9 +208,25 @@ impl Session {
         // Machine positions named before there is a tool.
         for to in &opening.axes {
             let from = self.report.findings.len();
+            let stood = self.carried.as_ref().map_or([0.; 2], Carried::rotary);
+            let turns = (0..2).any(|k| to.rotary_rad[k].is_some_and(|v| v != stood[k]));
+            let held = if turns { how.turned(stood) } else { how };
+            let there = held.sent(
+                to.linear_mm.map(|v| v.is_some()),
+                &to.linear_mm,
+                Follows::Unknown,
+            );
+            if let Some(c) = &mut self.carried {
+                c.follow_words(Some([how, there]));
+            }
             self.failed = false;
             let moved = self.axis_move(to, &on_second_run(), cancel);
             self.failed = true;
+            how = there;
+            if let Some(c) = &mut self.carried {
+                c.follow_words(None);
+                c.stand(how);
+            }
             moved?;
             self.retell(mark, from, &story, true);
             first_rotary = std::array::from_fn(|k| to.rotary_rad[k].unwrap_or(first_rotary[k]));
@@ -203,6 +250,7 @@ impl Session {
             self.active = Some(last.clone());
             if let Some(c) = &mut self.carried {
                 c.stand_at(base.1);
+                c.stand(how);
             }
             story.skipped = false;
             if kept
@@ -213,15 +261,14 @@ impl Session {
                 let mut up = Goal {
                     axes: [self.axes[0], self.axes[1], z],
                     rotary: base.1,
-                    exact: self.exact,
-                    apart: 0.,
+                    how,
                 };
-                up.exact[2] = Some(z);
+                up.how.put[2] = Put::Machine;
                 if !near(self.axes, up.axes) {
-                    self.follow(&first, &around, &up, true, &story, mark, cancel)?;
+                    self.follow(&first, &around, &how, &up, true, &story, mark, cancel)?;
                 }
                 self.axes = up.axes;
-                self.exact = up.exact;
+                self.exact[2] = Some(z);
             }
             story.skipped = kept && moves;
             if !kept {
@@ -230,36 +277,44 @@ impl Session {
                 self.retell(mark, from, &story, true);
             }
             story.start = self.stands_at(self.axes, &first)?;
-            // The last tool's length put the spindle where it stands, unless
-            // the change's route or the end code did.
-            let apart = if first != last && self.exact[2].is_none() {
-                self.length_error(&last)?
-            } else {
-                0.
+            // The last tool's length put the axes where they stand, but for
+            // those the change's route or the end code sent there.
+            let how = match self.carried.as_ref().and_then(Carried::stood) {
+                Some(stood) => stood,
+                None => Stands {
+                    put: put(&self.exact),
+                    lent: self.lent(&first, &last, &put(&self.exact))?,
+                },
             };
             let mut stand = Stand {
                 axes: self.axes,
                 rotary: base.1,
                 first_axes: self.axes_at(&first, tip, first_rotary)?,
                 first_rotary,
-                apart,
+                how,
             };
             // Without a change it stands where the run before ended.
             if !kept && !near(stand.axes, stand.first_axes) {
                 let here = Goal {
                     axes: stand.axes,
                     rotary: stand.rotary,
-                    exact: self.exact,
-                    apart,
+                    how,
                 };
-                self.follow(&first, &around, &here, false, &story, mark, cancel)?;
+                self.follow(&first, &around, &how, &here, false, &story, mark, cancel)?;
             }
             for way in &opening.ways {
                 stand = self.follow_way(&first, &around, stand, way, &story, mark, cancel)?;
             }
             let columns = self.word_ways();
             let off: Vec3 = sub(stand.axes, stand.first_axes);
-            if opening.cut_down && (0..2).any(|k| dot(off, columns[k]).abs() > 1e-6) {
+            if turning {
+                if opening.cut_down && !near(stand.axes, stand.first_axes) {
+                    let at = self.stands_at(stand.axes, &first)?;
+                    let start = self.stands_at(stand.first_axes, &first)?;
+                    let detail = story.off_start(&at, &start);
+                    self.tell("program", Status::Uncertain, detail, mark)?;
+                }
+            } else if opening.cut_down && (0..2).any(|k| dot(off, columns[k]).abs() > 1e-6) {
                 let at = self.stands_at(stand.axes, &first)?;
                 let start = self.stands_at(stand.first_axes, &first)?;
                 self.tell(
@@ -302,19 +357,26 @@ impl Session {
                 self.exact[k]
             }
         });
+        let turns = rotary != stand.rotary;
+        let follows =
+            (self.carried.as_ref()).map_or(Follows::Unknown, |c| c.rule(way.offset_turns));
+        let held = if turns {
+            stand.how.turned(stand.rotary)
+        } else {
+            stand.how
+        };
         let next = Stand {
             axes: go(stand.axes, first_axes, way.named, &columns),
             rotary,
             first_axes,
             first_rotary,
-            apart: if sent[2] { 0. } else { stand.apart },
+            how: held.sent(sent, &way.placed, follows),
         };
-        let turns = rotary != stand.rotary;
         let was = near(stand.axes, stand.first_axes) && still(stand.rotary, stand.first_rotary);
         let is = near(next.axes, first_axes) && still(rotary, first_rotary);
         // Where both runs stand together before and after, the block's move
-        // is the first run's.
-        if (turns || !near(stand.axes, next.axes)) && !(was && is) {
+        // is the first run's, unless the machine is only said to stand there.
+        if (turns || !near(stand.axes, next.axes)) && !(was && is && !stand.how.stray()) {
             self.axes = stand.axes;
             if let Some(c) = &mut self.carried {
                 c.stand_at(stand.rotary);
@@ -322,10 +384,18 @@ impl Session {
             let to = Goal {
                 axes: next.axes,
                 rotary,
-                exact,
-                apart: stand.apart,
+                how: next.how,
             };
-            self.follow(first, around, &to, !way.straight, story, mark, cancel)?;
+            self.follow(
+                first,
+                around,
+                &stand.how,
+                &to,
+                !way.straight,
+                story,
+                mark,
+                cancel,
+            )?;
         }
         if way.keeps_level && dot(sub(stand.axes, stand.first_axes), columns[2]) < -1e-6 {
             let low = self.stands_at(stand.axes, first)?;
@@ -336,17 +406,19 @@ impl Session {
         self.exact = exact;
         if let Some(c) = &mut self.carried {
             c.stand_at(rotary);
+            c.stand(next.how);
         }
         Ok(next)
     }
 
-    /// The first tool from where the machine stands to `to`, against
-    /// everything declared.
+    /// The first tool from where the machine stands, its axes put there as
+    /// `how` says, to `goal`, against everything declared.
     #[allow(clippy::too_many_arguments)]
     fn follow(
         &mut self,
         first: &str,
         around: &Around,
+        how: &Stands,
         goal: &Goal,
         rapid: bool,
         story: &Story<'_>,
@@ -356,9 +428,11 @@ impl Session {
         let own = rapid && self.prepared.model.rapid_mode == RapidMode::AxisIndependent;
         let (to, rotary) = (goal.axes, goal.rotary);
         let from = self.report.findings.len();
+        let turning = self.replay.manifest().turning.is_some();
+        let ends = [*how, goal.how];
         let turns = if let Some(c) = &mut self.carried {
             let turns = c.rotary() != rotary;
-            c.follow_words(Some((goal.exact, goal.apart)));
+            c.follow_words(Some(ends));
             let done = self.carried_joints(to, rotary, own, None, &on_second_run(), cancel);
             if let Some(c) = &mut self.carried {
                 c.follow_words(None);
@@ -366,12 +440,16 @@ impl Session {
             done?;
             turns
         } else {
-            // The tool against the blank follows, by its own profile.
-            let path = self.second_path(to, own, goal.apart);
-            self.check_path(&path, on_second_run(), true, cancel)?;
+            // A mill's tool against the blank follows, by its own profile.
+            let path = self.second_path(to, own, &ends);
+            self.check_path(&path, on_second_run(), !turning, cancel)?;
             false
         };
         self.retell(mark, from, story, !story.skipped);
+        if turning {
+            // Its bodies are all there is to a lathe.
+            return Ok(());
+        }
         // The scene, the avoid areas and a height-field blank are upright in
         // the setup, and so is the tool while the joints hold it there.
         let (frame, _) = self.placement(first)?;
@@ -383,7 +461,7 @@ impl Session {
             to: self.tip_at(to, first)?,
             // Machine X and Y in the setup's coordinates.
             own: own.then_some([[frame.x[0], frame.y[0]], [frame.x[1], frame.y[1]]]),
-            slack: self.slack(first, goal)?,
+            slack: self.slack(first, &ends)?,
         };
         let stock = match &self.carried {
             None => Some(self.replay.stock()?),
@@ -419,25 +497,27 @@ impl Session {
             self.retell(mark, from, story, true);
             return Ok(());
         }
-        let path = self.second_path(self.axes, false, 0.);
+        let how = Stands {
+            put: put(&self.exact),
+            lent: [None; 3],
+        };
+        let path = self.second_path(self.axes, false, &[how; 2]);
+        let turning = self.replay.manifest().turning.is_some();
         let mut work = Budget {
             remaining: self.prepared.model.options.max_axis_tests,
             cancel,
         };
         for body in self.bodies()? {
-            if body.id != "@tool" && !self.allowed(&body.id, "@stock") {
+            if (turning || body.id != "@tool") && !self.allowed(&body.id, "@stock") {
                 self.check_stock(&body, &path, &on_second_run(), &mut work)?;
             }
         }
         self.retell(mark, from, story, true);
+        if turning {
+            return Ok(());
+        }
         let tool = self.tools.get(last).ok_or("machine tool missing")?;
-        let here = Goal {
-            axes: self.axes,
-            rotary: [0.; 2],
-            exact: self.exact,
-            apart: 0.,
-        };
-        let still = Passage::still(self.tip_at(self.axes, last)?, self.slack(last, &here)?);
+        let still = Passage::still(self.tip_at(self.axes, last)?, self.slack(last, &[how; 2])?);
         let found: Vec<Met> =
             Around::default().met(Some(self.replay.stock()?), tool, &still, cancel)?;
         for met in found {
@@ -566,45 +646,65 @@ impl Session {
         )
     }
     /// The machine from where it stands to `to`, its axes off by what put
-    /// each of them there (`Session::error`). `apart`: Goal's.
-    fn second_path(&self, to: Vec3, own: bool, apart: f64) -> Path {
+    /// each of them there (`Session::error`), at the start and there.
+    fn second_path(&self, to: Vec3, own: bool, ends: &[Stands; 2]) -> Path {
+        let (command, apart) = Stands::over(ends);
         Path {
             absolute: false,
-            error: [0., 0., apart],
+            error: apart,
+            lent: command.lent,
             exact_start: self.exact,
             exact_rest: self.exact,
             ..Path::absolute(self.axes, to, own)
         }
     }
     /// How far, in XY and in Z, `tool`'s tip may be from where it is said to
-    /// be beside the work, on its way to `goal`.
-    fn slack(&self, tool: &str, goal: &Goal) -> Result<[f64; 2], String> {
+    /// be beside the work, between the two of `ends`. Its setup stands
+    /// upright on the machine, turned about Z at most.
+    fn slack(&self, tool: &str, ends: &[Stands; 2]) -> Result<[f64; 2], String> {
         let m = &self.prepared.model;
-        // The offset may stand still while a table turns the part under it:
-        // the two errors then add.
-        let turned = (self.carried.as_ref()).is_some_and(|c| c.rotary() != [0.; 2]);
-        let size = |k: usize| {
-            let most = m.work_error_min_mm[k]
-                .abs()
-                .max(m.work_error_max_mm[k].abs());
-            if turned {
-                2. * most
-            } else if self.exact[k].is_some() || goal.exact[k].is_some() {
-                most
-            } else {
-                0.
-            }
+        let gauge = gauge_error(self.calibration(tool)?);
+        let off: Vec3 = if let Some(c) = &self.carried {
+            c.beside_work(&self.prepared, gauge, ends)
+        } else {
+            // What stands on the machine's own table is off as it is.
+            let (command, apart) = Stands::over(ends);
+            let most = |low: Vec3, high: Vec3, k: usize| low[k].abs().max(high[k].abs());
+            std::array::from_fn(|k| {
+                let (exact, lent) = (command.exact[k], command.lent[k]);
+                let work = most(m.work_error_min_mm, m.work_error_max_mm, k);
+                let own = most(gauge[0], gauge[1], k);
+                apart[k] + if exact { work } else { 0. } + if exact || lent { own } else { 0. }
+            })
         };
-        let mut z = size(2) + goal.apart;
-        if self.exact[2].is_some() || goal.exact[2].is_some() {
-            z += self.length_error(tool)?;
-        }
-        Ok([size(0).hypot(size(1)), z])
+        Ok([off[0].hypot(off[1]), off[2]])
     }
-    /// How far `tool`'s length may be from its nominal one.
-    fn length_error(&self, tool: &str) -> Result<f64, String> {
-        let [low, high] = gauge_error(self.calibration(tool)?);
-        Ok(low[2].abs().max(high[2].abs()))
+    /// How far the length of `last` may have each axis from its place, for
+    /// `first`, which is there in its stead; none for an axis at a machine
+    /// position (`put`) and for one and the same tool.
+    fn lent(&self, first: &str, last: &str, put: &[Put; 3]) -> Result<[Option<f64>; 3], String> {
+        if first == last {
+            return Ok([None; 3]);
+        }
+        let error = gauge_error(self.calibration(last)?);
+        let off: Vec3 = match &self.carried {
+            Some(c) => c.lent(&self.prepared, error),
+            None => std::array::from_fn(|k| error[0][k].abs().max(error[1][k].abs())),
+        };
+        Ok(std::array::from_fn(|k| {
+            (put[k] != Put::Machine).then_some(off[k])
+        }))
+    }
+    /// On a second run, the active tool is where `last` stood.
+    pub(super) fn lend(&mut self, last: Option<&str>) -> Result<(), String> {
+        let stood = self.carried.as_ref().and_then(Carried::stood);
+        if let (Some(mut how), Some(first), Some(last)) = (stood, self.active.clone(), last) {
+            how.lent = self.lent(&first, last, &how.put)?;
+            if let Some(c) = &mut self.carried {
+                c.stand(how);
+            }
+        }
+        Ok(())
     }
     /// The same axes, inside their travel where only the rounding of a
     /// position worked out from the work's has them beyond it.
@@ -641,6 +741,9 @@ impl Session {
     fn stands_at(&self, axes: Vec3, tool: &str) -> Result<String, String> {
         Ok(if self.carried.is_some() {
             format!("machine {}", spot(axes))
+        } else if self.replay.manifest().turning.is_some() {
+            let [x, _, z] = self.tip_at(axes, tool)?;
+            format!("work X{x:.3} (radius) Z{z:.3}")
         } else {
             format!("work {}", spot(self.tip_at(axes, tool)?))
         })
@@ -656,6 +759,13 @@ impl Session {
             [f.x, f.y, f.z]
         }
     }
+}
+/// How axes without rotary joints were put where they are.
+fn put(exact: &[Option<f64>; 3]) -> [Put; 3] {
+    exact.map(|e| match e {
+        Some(_) => Put::Machine,
+        None => Put::Offset(Follows::Unknown),
+    })
 }
 fn still(a: [f64; 2], b: [f64; 2]) -> bool {
     (0..2).all(|k| (a[k] - b[k]).abs() <= SAME_RAD)

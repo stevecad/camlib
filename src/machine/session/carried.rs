@@ -12,7 +12,7 @@ use super::*;
 use crate::machine::{
     geometry::cross,
     rotary::{
-        Command, Follows, Loose, Meeting, Query, Rigid, Role, STILL_MM, STILL_RAD, StockTree,
+        Command, Follows, Loose, Meeting, Put, Query, Rigid, Role, STILL_MM, STILL_RAD, StockTree,
         Target, Track, between, corners, mapped, norm, place_of,
     },
 };
@@ -58,10 +58,59 @@ pub(super) struct Carried {
     seconds: Option<f64>,
     /// The stock's enclosing boxes and how many moves were made before them.
     tree: Option<(u64, StockTree)>,
-    /// A route is blocks of the program run again (`Session::run_again`): the
-    /// axes that stand at a machine position as it ends, and how far the
-    /// length of another tool may have the spindle from its place.
-    words: Option<([Option<f64>; 3], f64)>,
+    /// On a second run (`Session::run_again`): how the axes stand, and at the
+    /// two ends of the stretch being examined where it changes that.
+    stood: Option<Stands>,
+    words: Option<[Stands; 2]>,
+}
+/// How the linear axes were put where they stand on a second run, when the
+/// move that did it is not the one being examined.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Stands {
+    pub put: [Put; 3],
+    /// Those the length of another tool than the one now at work put there,
+    /// and how far that one may be from its nominal one along each.
+    pub lent: [Option<f64>; 3],
+}
+impl Stands {
+    /// What the axes carry of the errors between two such places.
+    pub fn over(ends: &[Self; 2]) -> (Command, Vec3) {
+        let lent = ends.map(|s| s.lent.map(|l| l.is_some()));
+        (
+            Command::stands(&ends.map(|s| s.put), &lent),
+            std::array::from_fn(|k| ends.iter().filter_map(|s| s.lent[k]).fold(0., f64::max)),
+        )
+    }
+    /// Whether an axis carries an error the first run has not at the same
+    /// place: another tool's, or that of a table since turned.
+    pub fn stray(&self) -> bool {
+        self.put.iter().any(|p| matches!(p, Put::Turned { .. }))
+            || self.lent.iter().flatten().any(|e| *e > 0.)
+    }
+    /// After a block that sent the axes `named` to work positions, or to
+    /// machine ones where `placed` has them.
+    pub fn sent(mut self, named: [bool; 3], placed: &[Option<f64>; 3], follows: Follows) -> Self {
+        for k in (0..3).filter(|k| named[*k]) {
+            self.put[k] = if placed[k].is_some() {
+                Put::Machine
+            } else {
+                Put::Offset(follows)
+            };
+            self.lent[k] = None;
+        }
+        self
+    }
+    /// After the work turned on from `rotary` while the axes stood.
+    pub fn turned(mut self, rotary: [f64; 2]) -> Self {
+        for put in &mut self.put {
+            if let Put::Offset(follows) = *put
+                && follows != Follows::Machine
+            {
+                *put = Put::Turned { rotary, follows };
+            }
+        }
+        self
+    }
 }
 /// A finding before it is attributed.
 struct Draft {
@@ -219,6 +268,7 @@ impl Carried {
             named: [None; 3],
             stands: Follows::Unknown,
             tree: None,
+            stood: None,
             words: None,
         }))
     }
@@ -237,10 +287,76 @@ impl Carried {
     pub fn stand_at(&mut self, rotary: [f64; 2]) {
         self.rotary = rotary;
     }
-    /// The routes to come are blocks of the program (`Carried::words`), or
-    /// again between machine positions.
-    pub fn follow_words(&mut self, words: Option<([Option<f64>; 3], f64)>) {
-        self.words = words;
+    /// On a second run: how the axes stand now, for what is examined there.
+    pub fn stand(&mut self, how: Stands) {
+        self.stood = Some(how);
+    }
+    pub fn stood(&self) -> Option<Stands> {
+        self.stood
+    }
+    /// The routes to come end with the axes put there as `ends` has it, or
+    /// (none) leave them as they stand.
+    pub fn follow_words(&mut self, ends: Option<[Stands; 2]>) {
+        self.words = ends;
+    }
+    /// How the axes were put where the program leaves them, those `exact` at
+    /// machine positions.
+    pub fn put(&self, exact: &[Option<f64>; 3]) -> [Put; 3] {
+        let offset = Put::Offset(if self.spinning {
+            Follows::Workpiece
+        } else {
+            self.stands
+        });
+        exact.map(|e| if e.is_some() { Put::Machine } else { offset })
+    }
+    /// What a block's positions are measured from, by whether the control
+    /// turns the offset (`Checked::offset_turns`).
+    pub fn rule(&self, turns: Option<bool>) -> Follows {
+        match turns {
+            // A turned part's error runs along the spindle's axis alone.
+            _ if self.spinning => Follows::Workpiece,
+            Some(true) => Follows::Workpiece,
+            Some(false) => Follows::Machine,
+            None => Follows::Unknown,
+        }
+    }
+    /// How far a tool's gauge offset, `error` from nominal, may have each
+    /// linear axis from its place.
+    pub fn lent(&self, prepared: &Prepared, error: [Vec3; 2]) -> Vec3 {
+        let rig = &prepared.rig;
+        if rig.work < rig.turns.len() {
+            // A head that swings may have pointed it anywhere.
+            return [norm(largest(&error)); 3];
+        }
+        largest(&mapped(&rig.held(&self.tool, &self.rotary)[1], &error))
+    }
+    /// How far a tool with the gauge error `gauge` may be from its place
+    /// beside the work, along each machine axis, while the axes go from the
+    /// one of `ends` to the other with the rotary joints still.
+    pub fn beside_work(&self, prepared: &Prepared, gauge: [Vec3; 2], ends: &[Stands; 2]) -> Vec3 {
+        let (rig, m) = (&prepared.rig, &prepared.model);
+        let (command, apart) = Stands::over(ends);
+        let loose = Loose::new(
+            rig,
+            &self.tool,
+            &[self.rotary; 2],
+            [m.work_error_min_mm, m.work_error_max_mm],
+            gauge,
+            apart,
+            command,
+            false,
+        );
+        let part = Role {
+            slide: rig.slide(rig.mount(Mount::Workpiece)),
+            workpiece: true,
+            tip: false,
+        };
+        let tool = Role {
+            slide: rig.slide(rig.spindle()),
+            workpiece: false,
+            tip: true,
+        };
+        largest(&loose.between(part, tool))
     }
     /// The program begins again in its first setup, at `frame` in the part,
     /// on a new blank. The joints stay where they are.
@@ -249,7 +365,7 @@ impl Carried {
         self.bored = Bored::default();
         self.tree = None;
         self.seconds = None;
-        self.follows = Follows::Unknown;
+        self.follows = self.rule(None);
         self.named = [None; 3];
         self.stands = Follows::Unknown;
     }
@@ -263,13 +379,7 @@ impl Carried {
     }
     /// What the next record's blocks measure their positions from.
     pub fn state_offset(&mut self, turns: Option<bool>, named: Option<[Option<f64>; 3]>) {
-        self.follows = match turns {
-            // A turned part's error runs along the spindle's axis alone.
-            _ if self.spinning => Follows::Workpiece,
-            Some(true) => Follows::Workpiece,
-            Some(false) => Follows::Machine,
-            None => Follows::Unknown,
-        };
+        self.follows = self.rule(turns);
         self.named = named.unwrap_or_default();
     }
     /// The linear joints as a rigid image of the program's coordinates with
@@ -557,25 +667,26 @@ impl Session {
             track = track.spinning(rig);
             rotary = [[0.; 2], [TAU; 2]];
         }
-        // Blocks of the program go through its work offset, and an axis they
-        // do not name stands where the last run's put it.
-        let (command, apart) = match c.words {
-            None => (Command::MACHINE, 0.),
-            Some((rest, apart)) => (
-                Command::between(Follows::Unknown, &[self.exact, rest]),
-                apart,
-            ),
+        // On a second run the axes stand where words put them, and its blocks
+        // send them on through the work offset.
+        let (command, apart) = match c.words.or(c.stood.map(|s| [s; 2])) {
+            None => (Command::MACHINE, [0.; 3]),
+            Some(ends) => Stands::over(&ends),
         };
-        let loose = Loose::new(
+        let mut loose = Loose::new(
             rig,
             &c.tool,
             &rotary,
             [m.work_error_min_mm, m.work_error_max_mm],
             gauge,
-            [apart; 3],
+            apart,
             command,
-            independent && c.words.is_some(),
+            independent,
         );
+        if c.spinning {
+            // The spindle turns, and the slides wait for no angle of it.
+            loose.lag = 0.;
+        }
         let moving = to != self.axes || turned != c.rotary;
         let bodies = match bodies {
             Some(b) => b,
@@ -1315,6 +1426,10 @@ impl Session {
     }
 }
 
+/// The most either end of an interval is from zero, along each axis.
+fn largest(range: &[Vec3; 2]) -> Vec3 {
+    std::array::from_fn(|k| range[0][k].abs().max(range[1][k].abs()))
+}
 /// The gauge offset's error as the tool carries it, in machine directions.
 pub(super) fn tool_error(tool: &Rigid, error: [Vec3; 2]) -> [Vec3; 2] {
     mapped(&tool.turn, &error)

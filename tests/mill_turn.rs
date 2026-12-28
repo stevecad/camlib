@@ -438,6 +438,7 @@ fn live(tool: ToolAssembly, number: u32, station: Station) -> LiveTool {
         number,
         offset: number,
         station,
+        carriage_to_tip_mm: None,
     }
 }
 fn lathe() -> LatheAxes {
@@ -1409,10 +1410,11 @@ fn what_turns_with_the_chuck_is_where_c_puts_it() {
 /// The start position is close in, where the turret cannot index: the long
 /// face tool, 50 before the turret's middle, would swing through the chuck.
 /// With a safe position declared the tool goes out there first, every change
-/// is made there, and it comes back at the end.
+/// is made there, and it comes back at the end: with the tool it began with,
+/// or the turret would index close in when the program is run again.
 #[test]
 fn tools_are_changed_at_the_declared_safe_position() {
-    let two_tools = |change: Option<[f64; 2]>, independent: bool| {
+    let two_tools = |change: Option<[f64; 2]>, independent: bool, back: bool| {
         let mut j = down_to(19., -10., 0.);
         let mut second = down_to(19.5, -20., PI).operations.remove(0);
         if let MillTurnOperation::Mill { operation, .. } = &mut second
@@ -1421,6 +1423,15 @@ fn tools_are_changed_at_the_declared_safe_position() {
             (op.id, op.tool) = ("second".into(), "keymill".into());
         }
         j.operations.push(second);
+        if back {
+            let mut third = down_to(19.5, -25., PI).operations.remove(0);
+            if let MillTurnOperation::Mill { operation, .. } = &mut third
+                && let Operation::SuppliedToolpath(op) = &mut **operation
+            {
+                op.id = "third".into();
+            }
+            j.operations.push(third);
+        }
         j.turning.initial_position_mm = [30., 5.];
         j.tool_change_position_mm = change;
         j.machine.independent_rapids = independent;
@@ -1430,13 +1441,18 @@ fn tools_are_changed_at_the_declared_safe_position() {
         }
         j
     };
-    let e = plan(&two_tools(None, false), &never).err().unwrap();
+    let e = plan(&two_tools(None, false, true), &never).err().unwrap();
     assert!(
         e.contains("tool face") && e.contains("chuck") && e.contains("tool_change_position_mm"),
         "{e}"
     );
+    let e = plan(&two_tools(Some([40., 30.]), false, false), &never).err().unwrap();
+    assert!(
+        e.contains("run again") && e.contains("tool face") && e.contains("initial_position_mm"),
+        "{e}"
+    );
     for independent in [false, true] {
-        let j = two_tools(Some([40., 30.]), independent);
+        let j = two_tools(Some([40., 30.]), independent, true);
         let run = plan(&j, &never).unwrap();
         let ways: Vec<(Vec3, Vec3)> = run
             .events
@@ -1473,7 +1489,7 @@ fn tools_are_changed_at_the_declared_safe_position() {
                 _ => None,
             })
             .collect();
-        assert_eq!(changes, [("cross", near), ("keymill", far)]);
+        assert_eq!(changes, [("cross", near), ("keymill", far), ("cross", far)]);
         replay(&j, run.events.clone(), &never).unwrap();
         // The way out left out: the change would be made close in again.
         let mut short = run.events;
@@ -1831,4 +1847,211 @@ fn holes_of_the_face_are_fine_bored_by_c_and_x() {
         }
     }
     replay(&j, run.events, &never).unwrap();
+}
+
+// Where a tool change finds the new tool.
+
+/// A cross cut with the radial tool, then one on the face with the axial one,
+/// and (`back`) the cross tool once more, with no turning. The start is
+/// (radius 40, z 20) before a bar of radius 20 with its front at z 0.
+fn cross_then_face(back: bool) -> MillTurnJob {
+    let mut j = down_to(19., -10., 0.);
+    let place = Place::Face {
+        angles_rad: vec![0.],
+        path: FacePath::Joints,
+    };
+    let points = [[10., 0., 5.], [10., 0., -0.5], [12., 0., -0.5], [12., 0., 5.]];
+    let mut face = supplied("face", &points, place).operations.remove(0);
+    let mut again = down_to(19., -20., 0.).operations.remove(0);
+    for (op, id) in [(&mut face, "on-the-face"), (&mut again, "back")] {
+        if let MillTurnOperation::Mill { operation, .. } = op
+            && let Operation::SuppliedToolpath(op) = &mut **operation
+        {
+            op.id = id.into();
+        }
+    }
+    j.operations.push(face);
+    if back {
+        j.operations.push(again);
+    }
+    j
+}
+/// The offsets of the two tools: the face tool's tip is `apart`, [radius, z],
+/// from the cross tool's as the turret stands.
+fn offsets(j: &mut MillTurnJob, apart: [f64; 2]) {
+    for t in &mut j.live_tools {
+        t.carriage_to_tip_mm = match t.tool.id.as_str() {
+            "cross" => Some([-60., -40.]),
+            "face" => Some([-60. + apart[0], -40. + apart[1]]),
+            _ => None,
+        };
+    }
+}
+fn refused(j: &MillTurnJob) -> String {
+    plan(j, &never).err().expect("the change is refused")
+}
+
+/// The face tool's cutter is 2 in radius and points at the chuck. Its tip
+/// comes from (40 + a, 20 + b) to (40, 20), so the cutter is over the bar
+/// where 40 + a - 2 < 20 and 20 + b < 0; the holder, 3 wider, starts 20 up
+/// the tool, in front of it.
+#[test]
+fn a_live_tool_is_checked_from_where_its_offset_puts_it() {
+    let at = |a: f64, b: f64| {
+        // With the cross tool at both ends only its own change is new.
+        let mut j = cross_then_face(true);
+        j.turning.tool_change = TurnToolChange::CarriageKept;
+        offsets(&mut j, [a, b]);
+        j
+    };
+    for (a, b) in [(-17.9, -20.1), (-18.1, -19.9), (0., -30.), (10., 10.)] {
+        let j = at(a, b);
+        let run = plan(&j, &never).unwrap_or_else(|e| panic!("{a} {b}: {e}"));
+        replay(&j, run.events, &never).unwrap();
+    }
+    let e = refused(&at(-18.1, -20.1));
+    assert!(
+        e.contains("tool change to \"face\"")
+            && e.contains("touch the stock")
+            && e.contains("carriage_to_tip_mm")
+            && e.contains("where \"cross\" was parked")
+            && e.contains("tool_change_position_mm"),
+        "{e}"
+    );
+    // The chuck's face is at z -35.
+    assert!(refused(&at(0., -55.1)).contains("the chuck"));
+    // What is checked is the program, not its planner.
+    let clear = plan(&at(0., 0.), &never).unwrap();
+    assert!(replay(&at(-18.1, -20.1), clear.events, &never).is_err());
+    // An offset the change needs is asked for by name.
+    let mut j = at(0., 0.);
+    j.live_tools[2].carriage_to_tip_mm = None;
+    let e = refused(&j);
+    assert!(e.contains("\"face\"") && e.contains("LiveTool(carriage_to_tip_mm="), "{e}");
+}
+
+/// Run again, the program finds the face tool parked at the start, and the
+/// cross tool's tip is off it the other way: (40 - a, 20 - b). It points at
+/// the spindle, 3 in radius, so it is in the new bar where 40 - a < 20 and
+/// 20 - b - 3 < 0.
+#[test]
+fn the_first_live_tool_is_checked_where_a_second_run_finds_it() {
+    let at = |a: f64, b: f64| {
+        let mut j = cross_then_face(false);
+        j.turning.tool_change = TurnToolChange::CarriageKept;
+        offsets(&mut j, [a, b]);
+        j
+    };
+    for (a, b) in [(20.1, 16.9), (19.9, 17.1), (0., 0.)] {
+        plan(&at(a, b), &never).unwrap_or_else(|e| panic!("{a} {b}: {e}"));
+    }
+    let e = refused(&at(20.1, 17.1));
+    assert!(
+        e.contains("run again for the next part")
+            && e.contains("to \"cross\"")
+            && e.contains("new bar")
+            && e.contains("initial_position_mm"),
+        "{e}"
+    );
+    // With one tool in the whole program it is where it was.
+    let mut alone = down_to(19., -10., 0.);
+    alone.turning.tool_change = TurnToolChange::CarriageKept;
+    offsets(&mut alone, [20.1, 17.1]);
+    plan(&alone, &never).unwrap();
+}
+
+/// Within a bound the new tip may be anywhere in the box about the parked
+/// one: the lathe tool, the radial and the axial one alike.
+#[test]
+fn a_bound_for_the_turret_holds_every_station() {
+    let within = |mut j: MillTurnJob, r: f64, z: f64| {
+        j.turning.tool_change = TurnToolChange::CarriageKeptWithin {
+            tip_within_mm: [r, z],
+        };
+        j
+    };
+    // Radial and axial: the wider of the two decides, as worked out above.
+    for (r, z) in [(17.9, 30.), (30., 16.9)] {
+        plan(&within(cross_then_face(false), r, z), &never)
+            .unwrap_or_else(|e| panic!("{r} {z}: {e}"));
+    }
+    let e = refused(&within(cross_then_face(false), 18.1, 20.1));
+    assert!(e.contains("\"face\"") && e.contains("tip_within_mm"), "{e}");
+    let e = refused(&within(cross_then_face(false), 20.1, 17.1));
+    assert!(e.contains("run again") && e.contains("\"cross\""), "{e}");
+    // A lathe tool between live ones.
+    let [face, rough] = face_and_rough();
+    let turned_first = job(vec![face, rough, cross_hole(0.)]);
+    plan(&within(turned_first.clone(), 15., 12.), &never).unwrap();
+    let e = refused(&within(turned_first, 25., 25.));
+    assert!(e.contains("tip_within_mm"), "{e}");
+    // Offsets that are further apart than the bound make it false.
+    let mut j = within(cross_then_face(false), 10., 10.);
+    offsets(&mut j, [12., 0.]);
+    assert!(refused(&j).contains("more than the tool change's stated bound"));
+}
+
+/// At a machine position each tool's tip is its own offset from there, on
+/// every run alike.
+#[test]
+fn a_change_at_a_machine_position_is_checked_from_there() {
+    let at = |r: f64, z: f64| {
+        let mut j = cross_then_face(false);
+        j.turning.tool_change = TurnToolChange::MachinePosition {
+            position_mm: [r, z],
+        };
+        offsets(&mut j, [0., 0.]);
+        j
+    };
+    // Far out, whatever the two differ by; and with the tips at (100, 60).
+    plan(&at(160., 100.), &never).unwrap();
+    // The first tool's tip at (15, -10): in the bar on the first run too.
+    let e = refused(&at(75., 30.));
+    assert!(e.contains("\"cross\"") && e.contains("radius 75, z 30"), "{e}");
+    assert!(!e.contains("run again"), "{e}");
+}
+
+/// The declared lathe asked about the second run: the turret turns where the
+/// program put its last tool away, which is the start position and not the
+/// tool change position farther out.
+#[test]
+fn the_declared_lathe_is_asked_where_a_second_run_changes_its_first_tool() {
+    let lathe = |start: [f64; 2], back: bool| {
+        let mut j = cross_then_face(back);
+        if !back {
+            j.operations.swap(0, 1);
+        }
+        j.turning.initial_position_mm = start;
+        j.tool_change_position_mm = Some([45., 40.]);
+        let first = j.operations[0].tool().to_string();
+        on_a_lathe(j, &first, &STATIONS, vec![])
+    };
+    // The face tool reaches 50 toward the chuck from the turret's middle, and
+    // its front is at z -35. The program ends with the cross tool, whose tip
+    // is level with the middle: parked at z 5 the turret swings the face tool
+    // round at z -45 when it is run again. The first run indexes at z 40.
+    let e = refused(&lathe([40., 5.], false));
+    assert!(
+        e.contains("run again for the next part")
+            && e.contains("tool face")
+            && e.contains("chuck")
+            && e.contains("initial_position_mm"),
+        "{e}"
+    );
+    plan(&lathe([40., 20.], false), &never).unwrap();
+    // The same tool first and last: the turret does not turn there.
+    plan(&lathe([40., 5.], true), &never).unwrap();
+
+    // Offsets stated twice are the same ones.
+    let mut j = lathe([40., 20.], false);
+    j.turning.tool_change = TurnToolChange::CarriageKept;
+    offsets(&mut j, [0., -50.]);
+    plan(&j, &never).unwrap();
+    offsets(&mut j, [0., -40.]);
+    assert!(refused(&j).contains("state the same in both"));
+    j.turning.tool_change = TurnToolChange::CarriageKeptWithin {
+        tip_within_mm: [10., 45.],
+    };
+    offsets(&mut j, [0., 0.]);
+    assert!(refused(&j).contains("more than the tool change's stated bound"));
 }

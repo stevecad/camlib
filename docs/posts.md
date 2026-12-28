@@ -787,7 +787,7 @@ Pass it with `job.post(..., post=MyShopPost)`. See
 
 ### Run again for the next part
 
-The release of a mill's program (`Job.post_nc`, `PostedRun.export`, the Rust
+The release of a program (`Job.post_nc`, `PostedRun.export`, the Rust
 post) follows its second run from where the first one ends to where both stand at
 the same place (`src/second_run.rs`). Nothing of the job is simulated again. The
 way is made of what is known already:
@@ -836,8 +836,10 @@ and the finding asks for an end over the start.
 
 The program itself is the same whatever is found. Not followed are:
 
-- lathes: the planner checks the first tool on the next bar
-  ([Operations](operations.md#the-first-tool-on-the-next-part));
+- lathes without a crash model: the planner checks the first tool on the next bar
+  ([Operations](operations.md#the-first-tool-on-the-next-part)), and with one the
+  machine's other bodies are followed too ([more](machine.md#the-second-run)).
+  Mill-turn jobs have [their own check](mill-turn.md#where-a-change-finds-the-new-tool);
 - plasma and laser tables: the head runs above the sheet between cuts, at a
   height that is its controller's, and finds the sheet anew at every pierce;
 - a program that ends at a machine position of its own (`G53`) which is not where

@@ -835,6 +835,8 @@ pub(super) struct Loose {
     path: Vec3,
     /// What the linear joints' own positions carry of the two errors.
     command: Command,
+    /// The rotation of `Command::turned`, for each joint that has one.
+    stood: [Option<[Vec3; 3]>; 3],
     /// The program may hold the tool's length itself (a head that swivels):
     /// its joints then carry nothing of the gauge offset's error.
     leaning: bool,
@@ -865,6 +867,28 @@ pub(super) struct Command {
     /// work offset has a part in, and at both.
     pub exact: [bool; 3],
     pub always: [bool; 3],
+    /// Per joint: at one end at least it stands where the offset has it as
+    /// the work is turned then.
+    pub offset: [bool; 3],
+    /// Per joint: at one end at least it stands where the offset put it with
+    /// the work at these angles (`Put::Turned`).
+    pub turned: [Option<[f64; 2]>; 3],
+    /// Per joint: at one end at least the length of another tool than the
+    /// one at work put it there, and at both.
+    pub lent: [bool; 3],
+    pub lent_always: [bool; 3],
+}
+/// How a linear joint that stands still was put where it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Put {
+    /// To a machine position, which no work offset has a part in.
+    Machine,
+    /// To a work position, with the work as it is turned now.
+    Offset(Follows),
+    /// To a work position, with the work at `rotary`, by a control that turns
+    /// the offset with it (`follows`: or may). The work has turned on since,
+    /// and its own error with it.
+    Turned { rotary: [f64; 2], follows: Follows },
 }
 impl Command {
     /// Machine positions throughout.
@@ -872,6 +896,10 @@ impl Command {
         follows: Follows::Machine,
         exact: [true; 3],
         always: [true; 3],
+        offset: [false; 3],
+        turned: [None; 3],
+        lent: [false; 3],
+        lent_always: [false; 3],
     };
     /// Work positions throughout.
     pub fn work(follows: Follows) -> Self {
@@ -879,6 +907,44 @@ impl Command {
             follows,
             exact: [false; 3],
             always: [false; 3],
+            offset: [true; 3],
+            ..Self::MACHINE
+        }
+    }
+    /// A move between two places the joints stand still at, each put there
+    /// as `put` says and `lent` another tool's length or not.
+    pub fn stands(put: &[[Put; 3]; 2], lent: &[[bool; 3]; 2]) -> Self {
+        let at = |of: &dyn Fn(usize) -> bool| of(0) || of(1);
+        let machine = |e: usize, k: usize| put[e][k] == Put::Machine;
+        // One that may stand where it was put without the turn is, as far as
+        // that goes, where a control that turns no offset has it.
+        let rule = |p: &Put| match p {
+            Put::Offset(follows) => Some(*follows),
+            Put::Turned {
+                follows: Follows::Unknown,
+                ..
+            } => Some(Follows::Unknown),
+            _ => None,
+        };
+        let mut rules = put.iter().flatten().filter_map(rule);
+        let first = rules.next().unwrap_or(Follows::Machine);
+        Self {
+            follows: if rules.all(|f| f == first) {
+                first
+            } else {
+                Follows::Unknown
+            },
+            exact: std::array::from_fn(|k| at(&|e| machine(e, k))),
+            always: std::array::from_fn(|k| machine(0, k) && machine(1, k)),
+            offset: std::array::from_fn(|k| at(&|e| rule(&put[e][k]).is_some())),
+            turned: std::array::from_fn(|k| {
+                put.iter().find_map(|p| match p[k] {
+                    Put::Turned { rotary, .. } => Some(rotary),
+                    _ => None,
+                })
+            }),
+            lent: std::array::from_fn(|k| at(&|e| lent[e][k])),
+            lent_always: std::array::from_fn(|k| lent[0][k] && lent[1][k]),
         }
     }
     /// A move whose joints are `exact` at its start and at its end.
@@ -888,6 +954,8 @@ impl Command {
             follows,
             exact: std::array::from_fn(|k| at(0, k) || at(1, k)),
             always: std::array::from_fn(|k| at(0, k) && at(1, k)),
+            offset: std::array::from_fn(|k| !(at(0, k) && at(1, k))),
+            ..Self::MACHINE
         }
     }
 }
@@ -975,6 +1043,8 @@ impl Loose {
             lag,
             path,
             command,
+            stood: (command.turned)
+                .map(|r| r.map(|r| rig.turned(rig.mount(Mount::Workpiece), &r).turn)),
             leaning: rig.work < rig.turns.len(),
             turned: {
                 let most = |k: usize| rotary[0][k].abs().max(rotary[1][k].abs());
@@ -1009,7 +1079,9 @@ impl Loose {
     /// workpiece's turns with it. The commanded axes' turns only where the
     /// control turns the offset (`Follows`): otherwise the two cancel with
     /// the joints at zero, and are up to twice the error apart at half a
-    /// turn. An axis at a machine position carries neither.
+    /// turn. An axis at a machine position carries neither, and one that
+    /// another tool's length put there nothing of this one's (what it carries
+    /// of the other's is `path`).
     pub fn between(&self, a: Role, b: Role) -> [Vec3; 2] {
         let slide = sub(b.slide, a.slide);
         let own = f64::from(b.workpiece) - f64::from(a.workpiece);
@@ -1025,24 +1097,34 @@ impl Loose {
                     .unwrap_or([0.; 2])
             };
             let commanded = !c.always[k];
-            let turns = commanded && c.follows != Follows::Machine;
-            let stands = commanded && c.follows != Follows::Workpiece;
+            let turns = c.offset[k] && c.follows != Follows::Machine;
+            let stands = c.offset[k] && c.follows != Follows::Workpiece;
             let untouched = c.exact[k];
             // The program that holds the length itself is one of the kind
             // whose words are the machine's axes.
-            let unmeasured = untouched || stands && self.leaning;
+            let unmeasured = untouched || c.lent[k] || stands && self.leaning;
+            let measured = commanded && !c.lent_always[k];
             let by = slide[k];
             let (work, gauge) = match &self.held {
                 Some([turned, spindle]) => {
                     let w = |own, straight| carried(turned, &self.work, k, own, straight);
                     let g = |own| carried(spindle, &self.gauge, k, own, 0.);
+                    // The part's error as it is turned now, the axis' as it
+                    // was then.
+                    let apart = self.stood[k].map_or([0.; 2], |then| {
+                        let one: [Vec3; 3] = std::array::from_fn(|j| {
+                            std::array::from_fn(|i| own * turned[j][i] + by * then[j][i])
+                        });
+                        carried(&one, &self.work, k, 1., 0.)
+                    });
                     (
                         over(&[
                             (turns, w(by + own, 0.)),
                             (stands, w(own, by)),
                             (untouched, w(own, 0.)),
+                            (self.stood[k].is_some(), apart),
                         ]),
-                        over(&[(commanded, g(by - tip)), (unmeasured, g(-tip))]),
+                        over(&[(measured, g(by - tip)), (unmeasured, g(-tip))]),
                     )
                 }
                 None => {
@@ -1056,9 +1138,10 @@ impl Loose {
                                 within(((by + own).abs() + own.abs() * self.turned) * p),
                             ),
                             (untouched, within(own.abs() * p)),
+                            (self.stood[k].is_some(), within((by.abs() + own.abs()) * p)),
                         ]),
                         over(&[
-                            (commanded, within((by - tip).abs() * q)),
+                            (measured, within((by - tip).abs() * q)),
                             (unmeasured, within(tip.abs() * q)),
                         ]),
                     )
@@ -1717,5 +1800,123 @@ pub(super) fn place_of(rig: &Rig, joints: &Joints) -> String {
         linear
     } else {
         format!("{linear}, {}", rig.angles(&joints.rotary_rad))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How far a tool on the head is from its place beside a clamp on the
+    /// table, along each axis, over every corner of the offset's error `e`:
+    /// the axes off by `axis` of it, and the clamp by `R e`. The bound asked
+    /// for has to be that, no less and no more.
+    #[test]
+    fn the_offset_s_error_beside_a_turned_part_is_what_the_control_does_with_it() {
+        let axis = mul([1., 2., 2.], 1. / 3.);
+        let rig = Rig {
+            turns: vec![Turn {
+                word: "A".into(),
+                side: Side::Work,
+                axis,
+                point: [5., -3., 8.],
+                travel: None,
+                rate: 1.,
+            }],
+            work: 1,
+            slides: [[0.; 3], [1.; 3]],
+            place: Rigid::identity(),
+            gauge: [0.; 3],
+            tool: Rigid::identity(),
+            prepared: None,
+        };
+        let range = [[-0.1, -0.02, -0.05], [0.04, 0.2, 0.]];
+        let gauge = [[0., 0., -0.03], [0., 0., 0.01]];
+        let corners: Vec<Vec3> = corners(range[0], range[1]).to_vec();
+        let part = Role {
+            slide: [0.; 3],
+            workpiece: true,
+            tip: false,
+        };
+        let tool = Role {
+            slide: [1.; 3],
+            workpiece: false,
+            tip: true,
+        };
+        let same = |bound: [Vec3; 2], want: [Vec3; 2], what: &str| {
+            for (a, b) in bound.iter().flatten().zip(want.iter().flatten()) {
+                assert!((a - b).abs() < 1e-12, "{what}: {bound:?} is not {want:?}");
+            }
+        };
+        let bound = |ends: [Put; 3], lent: [bool; 3], now: f64| {
+            let command = Command::stands(&[ends; 2], &[lent; 2]);
+            Loose::new(
+                &rig,
+                &Rigid::identity(),
+                &[[now, 0.]; 2],
+                range,
+                gauge,
+                [0.; 3],
+                command,
+                false,
+            )
+            .between(part, tool)
+        };
+        let turned = |angle: f64, e: Vec3| rotate(axis, angle, e);
+        for (now, then) in [(0., 0.9), (2., -0.4), (PI, 0.), (0.7, 0.7)] {
+            // The least and the most of it, along each axis.
+            let want = |ways: &[&dyn Fn(Vec3) -> Vec3]| {
+                let mut out = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
+                for e in &corners {
+                    for way in ways {
+                        let off = sub(way(*e), turned(now, *e));
+                        for k in 0..3 {
+                            out[0][k] = out[0][k].min(off[k]);
+                            out[1][k] = out[1][k].max(off[k]);
+                        }
+                    }
+                }
+                out
+            };
+            let still = |e: Vec3| e;
+            let with_it = |e: Vec3| turned(now, e);
+            let before = |e: Vec3| turned(then, e);
+            let nowhere = |_: Vec3| [0.; 3];
+            let left = |follows| Put::Turned {
+                rotary: [then, 0.],
+                follows,
+            };
+            for (put, ways) in [
+                (Put::Machine, &[&nowhere as &dyn Fn(Vec3) -> Vec3][..]),
+                (Put::Offset(Follows::Machine), &[&still]),
+                (Put::Offset(Follows::Workpiece), &[&with_it]),
+                (Put::Offset(Follows::Unknown), &[&still, &with_it]),
+                (left(Follows::Workpiece), &[&before]),
+            ] {
+                let mut want = want(ways);
+                if put == Put::Machine {
+                    // Its own length counts there too, the other way round.
+                    want = [sub(want[0], gauge[1]), sub(want[1], gauge[0])];
+                }
+                same(
+                    bound([put; 3], [false; 3], now),
+                    want,
+                    &format!("{put:?} at {now}"),
+                );
+            }
+            // Not known: at least all that either would be.
+            let loose = bound([left(Follows::Unknown); 3], [false; 3], now);
+            let least = want(&[&still, &before]);
+            for k in 0..3 {
+                assert!(loose[0][k] <= least[0][k] + 1e-12 && loose[1][k] >= least[1][k] - 1e-12);
+            }
+            // Another tool's length put Z there: this one's is not in it.
+            let lent = bound(
+                [Put::Offset(Follows::Workpiece); 3],
+                [false, false, true],
+                now,
+            );
+            same(lent, [[0., 0., -0.01], [0., 0., 0.03]], "lent");
+        }
     }
 }

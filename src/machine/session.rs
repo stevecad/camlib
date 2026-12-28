@@ -27,6 +27,9 @@ struct Path {
     dogleg: bool,
     absolute: bool,
     error: Vec3,
+    /// The machine axes that the length of another tool than the active one
+    /// put where the path starts; `error` has how far that one may be off.
+    lent: [bool; 3],
     /// For a decoded move, the machine axes still at a declared machine-axis
     /// position at its start, and those still there for the rest of it
     /// (`travel::curve_calibrated_exact`); the travel rule holds them
@@ -47,6 +50,7 @@ impl Path {
             dogleg,
             absolute: true,
             error: [0.; 3],
+            lent: [false; 3],
             exact_start: [None; 3],
             exact_rest: [None; 3],
         }
@@ -542,20 +546,18 @@ impl Session {
         };
         // An axis no block has commanded yet stands at a machine position,
         // which the two errors have no part in: nothing cancels on it.
-        let still = |commanded: Vec3, own: f64| {
-            std::array::from_fn(|k| {
-                if path.exact_start[k].is_some() {
-                    own
-                } else {
-                    commanded[k]
-                }
-            })
+        // Where another tool's length has it, this one's cancels nothing
+        // either.
+        let exact = path.exact_start.map(|e| e.is_some());
+        let unmeasured: [bool; 3] = std::array::from_fn(|k| exact[k] || path.lent[k]);
+        let still = |on: [bool; 3], commanded: Vec3, own: f64| {
+            std::array::from_fn(|k| if on[k] { own } else { commanded[k] })
         };
         let (a, b) = (
             interval_add(interval_scaled(cw, range), interval_scaled(cg, gauge)),
             interval_add(
-                interval_scaled(still(cw, w), range),
-                interval_scaled(still(cg, -tip), gauge),
+                interval_scaled(still(exact, cw, w), range),
+                interval_scaled(still(unmeasured, cg, -tip), gauge),
             ),
         );
         let e: [Vec3; 2] = [
@@ -1413,6 +1415,7 @@ impl Session {
             dogleg,
             absolute: false,
             error: coordinate_error,
+            lent: [false; 3],
             exact_start,
             exact_rest,
         };
@@ -1469,7 +1472,21 @@ impl Session {
         for p in points {
             let to = std::array::from_fn(|k| p[k].unwrap_or(self.axes[k]));
             let dogleg = self.prepared.model.rapid_mode == RapidMode::AxisIndependent;
-            self.check_route(to, dogleg, at.clone(), cancel)?;
+            // On a second run it may set out from work positions.
+            let ends = (self.carried.as_ref())
+                .and_then(Carried::stood)
+                .map(|now| [now, now.sent(p.map(|v| v.is_some()), p, Default::default())]);
+            if let Some(c) = &mut self.carried {
+                c.follow_words(ends);
+            }
+            let checked = self.check_route(to, dogleg, at.clone(), cancel);
+            if let Some(c) = &mut self.carried {
+                c.follow_words(None);
+                if let Some([_, there]) = ends {
+                    c.stand(there);
+                }
+            }
+            checked?;
             self.axes = to;
             // A declared waypoint puts an axis at that machine position; an
             // axis it retains stays as it was.
@@ -1534,7 +1551,7 @@ impl Session {
         self.active = Some(tool.into());
         let new = self.bodies();
         self.active = saved.clone();
-        for (state, bodies) in [(saved, old), (Some(tool.into()), new?)] {
+        for (state, bodies) in [(saved.clone(), old), (Some(tool.into()), new?)] {
             for b in bodies {
                 if again || !r.replaces.contains(&b.id) {
                     continue;
@@ -1589,6 +1606,7 @@ impl Session {
             self.check_bodies(&retained, &path, at, false, &mut work)?;
         }
         self.active = Some(tool.into());
+        self.lend(saved.as_deref())?;
         at.route = Some(format!("tool_change:{tool}:after_index"));
         self.waypoints(&r.after_index_mm, at, cancel)
     }

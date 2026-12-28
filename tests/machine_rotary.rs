@@ -1443,3 +1443,84 @@ fn an_offset_along_another_axis_is_not_turned_onto_this_one() {
     assert_eq!(run(Some(true)), Status::Uncertain);
     assert_eq!(run(None), Status::Uncertain);
 }
+
+/// What a second run finds of an avoid area `gap` beside the cutter (radius
+/// 1) at Y0, on its way level from the end over to the start, which the first
+/// run goes round above. The offset is known to 0.1 in Y.
+fn level_again(m: &Model, frame: &WorkFrame, blocks: Vec<(Line, Checked)>, gap: f64) -> Status {
+    let mut m = m.clone();
+    m.work_error_min_mm = [0., -0.1, 0.];
+    m.work_error_max_mm = [0., 0.1, 0.];
+    m.initial_axes_mm = [-20., 0., 60.];
+    let letters = json!({"axes": ["X", "Y", "Z"], "parentheses_comments": true,
+        "commands": [{"effect": "rapid", "code": "G0"}]});
+    let start = [-20., 0., 35.];
+    let mut s = session_of(&m, frame, start, letters).unwrap();
+    let area: camlib::limits::AvoidArea = serde_json::from_value(json!({
+        "top_z_mm": 40.,
+        "region": {"version": 1, "units": "mm", "name": "area", "boundary_error_mm": 0.,
+            "components": [{"outer": {"vertices": [
+                [-2., 1. + gap, 0.], [2., 1. + gap, 0.], [2., 8., 0.], [-2., 8., 0.]]}}]},
+    }))
+    .unwrap();
+    s.keep_off(vec![area]);
+    let moves = blocks.iter().filter(|(_, c)| c.motion.is_some()).count();
+    read(&mut s, blocks).unwrap();
+    let r = s.finish(moves as u64, &NEVER).unwrap();
+    assert!(r.complete);
+    assert!(
+        r.findings
+            .iter()
+            .all(|f| f.kind == "second_run" && f.bodies.contains(&"avoid_area_1".into())),
+        "{r:?}"
+    );
+    r.status
+}
+fn first_change(n: usize) -> (Line, Checked) {
+    let change = Event::ToolChange {
+        tool: "t1".into(),
+        number: 1,
+        length_register: 1,
+        position_after_mm: [-20., 0., 35.],
+    };
+    posted(n, "T1 M6", None, vec![change], None, None)
+}
+
+/// On a turned table the part is off by the offset's error turned with it.
+/// The axes are off by the error as it was measured where the offset stands
+/// still, and by the turned one where the control turns the offset: the tool
+/// is off the part by twice the error or by nothing (6.4).
+#[test]
+fn a_second_run_on_a_turned_table_is_off_by_what_the_offset_does() {
+    let status = |angle: f64, turns: Option<bool>, gap: f64| {
+        let flip = if angle == 0. { 1. } else { -1. };
+        let frame = WorkFrame {
+            origin_mm: [0.; 3],
+            x: [1., 0., 0.],
+            y: [0., flip, 0.],
+            z: [0., 0., flip],
+        };
+        let places = [
+            [-20., 0., 35.],
+            [-19., 0., 35.],
+            [-19., 0., 45.],
+            [20., 0., 45.],
+            [20., 0., 35.],
+        ];
+        let words = ["G0 X-19 Y0 Z35", "G0 Z45", "G0 X20", "G0 Z35"];
+        let moves = words.iter().zip(places.windows(2)).enumerate();
+        let blocks = std::iter::once(first_change(1))
+            .chain(moves.map(|(k, (text, p))| told(k + 2, text, p[0], p[1], turns, None)))
+            .collect();
+        level_again(&trunnion(angle, vec![]), &frame, blocks, gap)
+    };
+    for turns in [Some(false), Some(true), None] {
+        // The table at zero: the errors are one and the same.
+        assert_eq!(status(0., turns, 0.02), Status::Clear, "{turns:?}");
+        // Twice the error is all there can be.
+        assert_eq!(status(PI, turns, 0.21), Status::Clear, "{turns:?}");
+    }
+    assert_eq!(status(PI, Some(true), 0.02), Status::Clear);
+    assert_eq!(status(PI, Some(false), 0.19), Status::Uncertain);
+    assert_eq!(status(PI, None, 0.19), Status::Uncertain);
+}

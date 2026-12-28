@@ -52,6 +52,11 @@ Premises (declared, not checked on the machine):
   two decimals, "M219 R123.45" (Lathe Operator's Manual, 2023, pp. 235-236 and 429). Where the bar's edge points at
   that angle depends on how the bar is set in its holder.
 - After T0505 the new tool's X and Z are said in full: its offset puts its tip somewhere else than the last tool's.
+- The turret turns where it stands: "you must position X or Z to a safe location prior to a tool change" (p. 172),
+  "Completes the tool change at this position" (p. 385). So the job says how far apart the tips are
+  (``MillTurnJob(tool_change=TurnToolChange.carriage_kept(...))``) or is checked on a crash_model, and each new tool is
+  checked from there. With Settings 337 to 339 (Safe Tool Change Location) set, the control moves the turret there "for
+  every tool change" (p. 475): ``tool_change_in_place=False`` and ``TurnToolChange.machine_position(...)``.
 - A repeated G195 stroke in one hole is not said to enter the thread already cut: peck tapping is refused.
 """
 
@@ -410,6 +415,7 @@ class HaasMillTurnMachine(MillTurnMachine):
     program_number: int
     c_axis_codes: tuple | None
     cylinder_y_positive: bool | None = None
+    tool_change_in_place: bool = True
 
     post = HaasMillTurnPost
     decoder = HaasMillTurnDecoder
@@ -420,6 +426,8 @@ class HaasMillTurnMachine(MillTurnMachine):
 
     def __post_init__(self):
         super().__post_init__()
+        if type(self.tool_change_in_place) is not bool:
+            raise ValueError("tool_change_in_place is False with Settings 337 to 339 set, else True")
         if type(self.program_number) is not int or not 1 <= self.program_number <= 99999:
             raise ValueError("program_number is 1 to 99999 (O and five digits)")
         if self.c_axis_codes not in (None, ("M154", "M155")):

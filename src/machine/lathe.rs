@@ -492,7 +492,8 @@ impl Lathe {
     /// whichever way it turns, and the new tool's tip then brought to `tip`,
     /// from where its own offset has put it. `from`: the tool before it and
     /// its tip; none at the start, where the model says how the machine
-    /// stands.
+    /// stands. `again`: at the start of a second run, where the program's
+    /// last tool was put away.
     #[allow(clippy::too_many_arguments)]
     pub fn change<C: CancelSignal>(
         &mut self,
@@ -500,11 +501,17 @@ impl Lathe {
         to: &str,
         tip: Vec3,
         c: Option<f64>,
+        again: bool,
         stock: LatheStock<'_>,
         made: u64,
         cancel: &C,
     ) -> Result<(), String> {
         let k = self.station(to)?;
+        let far = if again {
+            "start and end the program (initial_position_mm)"
+        } else {
+            "declare a tool_change_position_mm"
+        };
         let any = c.is_none();
         let c = c.unwrap_or(0.);
         let m = &self.prepared.model;
@@ -549,7 +556,7 @@ impl Lathe {
                 cancel,
             )
             .map_err(|e| {
-                format!("indexing the turret to {to:?} where it stands: {e}; declare a tool_change_position_mm farther from the work")
+                format!("indexing the turret to {to:?} where it stands: {e}; {far} farther from the work")
             })?;
         }
         let there = self.joints(k, tip, c);
@@ -569,7 +576,10 @@ impl Lathe {
             made,
             cancel,
         )
-        .map_err(|e| format!("bringing {to:?} to the tool change position after the index: {e}"))
+        .map_err(|e| {
+            let place = if again { "start" } else { "tool change" };
+            format!("bringing {to:?} to the {place} position after the index: {e}")
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

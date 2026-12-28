@@ -304,12 +304,33 @@ with that run's last tool, and the stock is the one the program began with:
   the blank by its own profile, and to the scene's bodies and the first
   operation's avoid areas, which no crash model has.
 
+A lathe is followed the same way. Its turret stands where the last run put its last
+tool away, and turns there: the first tool's tip is off the start position by the
+difference of the two tools' offsets, and the program's first block takes it there
+([Operations](operations.md#the-first-tool-on-the-next-part)). The declared route
+and index envelope are examined from there, and over that rapid every body: the
+turret with its other tools, what the slide carries, the tailstock, a steady rest,
+guards. The planner has held the tool's own shape to the new bar, the part and the
+chuck. Here its enclosing boxes are held to the bar, as over any rapid of a lathe.
+What is found asks for a start further from the work, since a lathe setup ends
+where it starts.
+
 `program_end_route_mm` is what M30 moves: a control that sends Z home at the end
 of the program is clear by that. The work offset's error counts on an axis that
-stands at a machine position, until a block names it, and a tool's length where
+stands at a machine position, until a block names it, and both tools' lengths where
 another one's put the spindle. An axis the program's own words sent somewhere is
 beside the work as exactly as on the first run, so a clamp that run passed closely
 is passed as closely again.
+
+On a table that is turned the part is off by the offset's error turned with it. The
+axes are off by the error as it was measured where the offset stands still, so the
+tool is off the part by up to twice the error (nothing at zero, all of it at half a
+turn), and by the turned one where the control turns the offset (tool centre point,
+`G254`), so nothing is left. Which it is comes from the posted block
+([Multi-axis machining](multi-axis.md), 6.4); where that is not known either is
+allowed for. An axis that such a control placed before the table turned on keeps the
+error as it was turned then, until a block names it. The machine's bodies, the
+scene and the avoid areas are all held to the same bound.
 Findings are in the report with the route `second_run` and no motion ID. They are
 gated like the others: a violation where the machine certainly passes there, else
 `uncertain`.

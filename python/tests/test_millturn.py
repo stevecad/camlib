@@ -3,6 +3,7 @@ engraved round its diameter in one job; posted for LinuxCNC (C a rotary axis) an
 back, and refused when one mode word is wrong. Positions are checked here from the words of the program by arithmetic
 of the test's own."""
 
+from dataclasses import replace
 import importlib.util
 import json
 import itertools
@@ -38,6 +39,7 @@ from camlib.planar import Boundary, Component, PlanarRegion
 from camlib.playback import Cursor, Player, RecordedRun
 from camlib.simulation import SimulationError
 from camlib.tools import BoringBar, Cutter, HolderSection, ToolAssembly
+from camlib.turning import TurnToolChange
 from test_deep_levels import mill as deep_mill, pocket_part
 from test_turning import SHAFT, cnmg
 
@@ -117,6 +119,9 @@ def job(*operations, on=None, **changes):
         cell_size_mm=0.5,
         tolerance_mm=0.005,
     )
+    if "crash_model" not in changes:
+        # The machine model calibrates every tool. Without one the job says how far apart their tips are.
+        values["tool_change"] = TurnToolChange.carriage_kept(tip_within_mm=(5, 10))
     values.update(changes)
     return MillTurnJob(**values)
 
@@ -971,6 +976,66 @@ class MillTurnTest(unittest.TestCase):
                 posted.export(path)
             self.assertFalse(path.exists())
             self.assertTrue(posted.export(path, accept={"unchecked_machine"}).exists())
+
+    def test_a_program_says_where_its_changes_leave_each_new_tool(self):
+        # The turret turns where it stands (Haas 96-8910 rev. T, p. 172 and 385), so the new tip is off by the two
+        # tools' offsets, and the rapid the post writes from there is checked by what the job states.
+        operations = (*turned(), hole("cross-hole", "cross", ((0, -10),), -12, Radial((90,))))
+        kept, at = TurnToolChange.carriage_kept, TurnToolChange.machine_position
+        for control, on in ((linuxcnc, axes()), (haas, axes(**HAAS_AXES))):
+            with self.subTest(control.__name__):
+                with self.assertRaisesRegex(ValueError, r"changes tools \(cnmg, cross\).*nothing says where"):
+                    job(*operations, on=on, tool_change=None).plan().post(control(on))
+                # One tool is where it was.
+                job(*turned(), on=on, tool_change=None).plan().post(control(on))
+                # The words are the same whatever is stated, and with the machine declared nothing more is asked.
+                text = job(*operations, on=on).plan().post(control(on)).text
+                modelled = job(*operations, on=on, crash_model=lathe(on, (40, 20))).plan().post(control(on))
+                self.assertEqual(modelled.text, text)
+                tools = (camlib.TurnToolSetting(cnmg(), 1, 1, carriage_to_tip_mm=(-60, -40)),)
+                live = (LiveTool(TOOLS[0].tool, 5, 5, "radial", carriage_to_tip_mm=(-70, -20)),)
+                exact = job(*operations, on=on, tools=tools, live_tools=live, tool_change=kept())
+                self.assertEqual(exact.plan().post(control(on)).text, text)
+        # Where the control goes to a place of its own first (Settings 337 to 339, p. 475) the machine says so too.
+        fixed = replace(exact, tool_change=at(100, 60)).plan()
+        with self.assertRaisesRegex(ValueError, "turns the turret where it stands"):
+            fixed.post(haas())
+        self.assertEqual(fixed.post(haas(tool_change_in_place=False)).text, text)
+        with self.assertRaisesRegex(ValueError, "takes it to a place of its own"):
+            exact.plan().post(haas(tool_change_in_place=False))
+        with self.assertRaisesRegex(ValueError, "TurnToolChange.machine_position"):
+            job(*operations, on=on, tool_change=None).plan().post(haas(tool_change_in_place=False))
+        with self.assertRaisesRegex(TypeError, "TurnToolChange"):
+            job(*operations, tool_change="carriage_kept").plan()
+
+    def test_a_tool_change_too_close_to_the_work_is_refused_for_every_station(self):
+        # The start is 20 off the bar and 18 before its front. A tool 25 closer both ways stands in the bar.
+        cross = hole("cross-hole", "cross", ((0, -10),), -12, Radial((90,)))
+        face = hole("face-hole", "face", ((5, 0),), -3, Face(), clearance=5)
+        wide = TurnToolChange.carriage_kept(tip_within_mm=(25, 25))
+        # Run again, the program finds its first tool that far from the last one, and a new bar.
+        with self.assertRaisesRegex(ValueError, 'run again for the next part.*"cnmg".*new bar.*tip_within_mm'):
+            job(*turned(), cross, tool_change=wide).plan()
+        for operation, tool, station in ((cross, TOOLS[0].tool, "radial"), (face, TOOLS[3].tool, "axial")):
+            with self.subTest(station):
+                number = 5 if station == "radial" else 8
+                settings = dict(
+                    tools=(camlib.TurnToolSetting(cnmg(), 1, 1, carriage_to_tip_mm=(-60, -40)),),
+                    tool_change=TurnToolChange.carriage_kept(),
+                )
+
+                def offset(radius, z):
+                    return (LiveTool(tool, number, number, station, carriage_to_tip_mm=(radius, z)),)
+
+                # The new tip at (5, -5), in the shaft of radius 10 that is turned by then.
+                with self.assertRaisesRegex(ValueError, f'tool change to "{tool.id}".*stock.*carriage_to_tip_mm'):
+                    job(*turned(), operation, live_tools=offset(-95, -65), **settings).plan()
+                # Out at (65, 45) it is clear, and the lathe tool is at (15, -5) in the new bar when it is run again.
+                with self.assertRaisesRegex(ValueError, 'run again.*"cnmg"'):
+                    job(*turned(), operation, live_tools=offset(-35, -15), **settings).plan()
+                job(*turned(), operation, live_tools=offset(-65, -35), **settings).plan()
+                with self.assertRaisesRegex(ValueError, "LiveTool\\(carriage_to_tip_mm="):
+                    job(*turned(), operation, **settings).plan()
 
     def test_a_long_tool_beside_the_one_that_cuts_is_named(self):
         # A drill 45 long points at the chuck 12 degrees from the turning tool, as far out on the turret: facing to the
