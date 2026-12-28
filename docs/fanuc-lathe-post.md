@@ -75,7 +75,13 @@ declared on the setup and the machine (see
 Which of these your control and turret do (how the geometry offset is
 applied, and whether the tool-change routine moves an axis) is in FANUC's
 manual and the machine builder's documentation: check it there, camlib
-assumes none.
+assumes none. FANUC gives two ways, by bit 4 (LGT) of parameter No. 5002
+(B-64604EN-1/01, 5.1.5, p. 144-145): with LGT = 0 the geometry offset is a
+shift of the coordinate system, "started ... when a T code is specified",
+and no axis moves, so the new tool's point is not where the old one's was
+(the second or third row above). Only with LGT = 1 and LWM (bit 6) = 0 does
+the tool move by the offset at the T code (the first row). With LGT = 1 and
+LWM = 1 it moves with the next axis command, which is the third row's rapid.
 
 With `tool_change_tip_within_mm` each `T<tt><oo>` after the first is
 followed by the rapid of the new tool's tip to the job's start position

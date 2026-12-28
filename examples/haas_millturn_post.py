@@ -30,6 +30,9 @@ What the manual rules out, and the post or the planner refuses:
   two axes is not stated, and the lathe has no G93 (G-code list, p. 298-303). Run it in G112 or G107. C alone, under a
   tool on the spindle's centre, turns by G0, as between the cuts on p. 227.
 
+A G50 S holds the spindle whatever sets its speed ("The control will not allow the spindle to exceed the S address value",
+p. 326), so a speed above the limit of an earlier cut gets "another G50" with the machine's own maximum first (p. 327).
+
 Premises (declared, not checked on the machine):
 - ``c_axis_codes``: ("M154", "M155") for software that has them, None for software that engages the C axis by itself.
 - ``cylinder_y_positive``: whether a positive Y under G107 turns C positive. The manual does not say; prove it on the
@@ -67,6 +70,8 @@ class HaasMillTurnPost(MillTurnPost):
         super().__init__(machine, plan)
         self.cylinder = None
         self.last_tap = None
+        # The G50 limit in force once a cut has set one, and whether G96 is.
+        self.limit_rpm, self.surface = None, False
 
     def begin(self):
         self.plane, self.feed_mode = "xz", self.feed_per_minute
@@ -93,6 +98,7 @@ class HaasMillTurnPost(MillTurnPost):
     def on_surface_speed(self, event):
         self._speed(event["max_rpm"], self.machine.max_spindle_rpm, "spindle")
         self.rpm = event["max_rpm"]
+        self.limit_rpm, self.surface = round(event["max_rpm"]), True
         speed = event["m_min"] / (0.3048 if self.machine.output_units == "inch" else 1)
         return [
             f"G50 S{round(event['max_rpm']):d}",
@@ -100,8 +106,16 @@ class HaasMillTurnPost(MillTurnPost):
         ]
 
     def on_spindle(self, event):
+        if not event["rpm"]:
+            return super().on_spindle(event)
         # Whole revolutions a minute.
-        return super().on_spindle(dict(event, rpm=round(event["rpm"]))) if event["rpm"] else super().on_spindle(event)
+        rpm = round(event["rpm"])
+        blocks = super().on_spindle(dict(event, rpm=rpm))
+        if self.limit_rpm is not None and rpm > self.limit_rpm:
+            self.limit_rpm = math.floor(self.machine.max_spindle_rpm)
+            blocks = [*(["G97"] if self.surface else []), f"G50 S{self.limit_rpm:d}", *blocks]
+        self.surface = False
+        return blocks
 
     def on_coolant(self, event):
         if event["mode"] == "mist":
@@ -320,7 +334,12 @@ class HaasMillTurnDecoder(MillTurnDecoder):
         if self.machine.c_axis_codes is None and ("M3" in codes or "M4" in codes):
             # Turning disengages the C axis, and where it stood is lost.
             self.c_axis, self.c = False, None
-        return super().spindle(codes, values, mode)
+        events = super().spindle(codes, values, mode)
+        held = self.css_limit
+        for event in events:
+            if event["do"] == "spindle" and held is not None and event["rpm"] > held:
+                raise ValueError(f"the spindle is held to the last G50 S ({held:g}): S{event['rpm']:g} is above it")
+        return events
 
     def targets(self, values):
         if self.cylinder is None:

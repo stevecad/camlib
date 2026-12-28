@@ -7018,7 +7018,8 @@ the insert against the part with the setup's `tolerance_mm`: keep the chord
 tolerance below it, or the lowered program is refused as cutting into the
 part. The [Centroid CNC12 lathe post](centroid-lathe-post.md)
 is a complete controller example (diameter X, T0101, G96/G50, G99, G32), as
-is the [FANUC lathe post](fanuc-lathe-post.md) (G-code system A).
+are the [FANUC lathe post](fanuc-lathe-post.md) (G-code system A) and the
+[Haas lathe post](haas-lathe-post.md) (Next Generation Control).
 
 From CAD: `camlib.cadquery.turning_section(solid)` returns the `profile` and
 `bore` of a solid turned about its Z axis (front face toward +Z), lines and

@@ -9,6 +9,7 @@ import itertools
 import math
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import camlib
@@ -579,6 +580,28 @@ class MillTurnTest(unittest.TestCase):
         line = trace("line", "face", [[(-4, 0), (4, 0)]], 0, -1, 3, Face())
         with self.assertRaisesRegex(ValueError, "the tailstock"):
             job(*turned(), line, on=axes(bodies=(centre,))).plan()
+
+    def test_a_haas_speed_above_an_earlier_g50_lifts_it_first(self):
+        # "The control will not allow the spindle to exceed the S address value" of the last G50, G96 or not
+        # (96-8910 rev. T, p. 326): a drill after a cut held to 1500 rpm would run at 1500.
+        post = object.__new__(HAAS.HaasMillTurnPost)
+        post.machine = SimpleNamespace(max_spindle_rpm=4000, output_units="mm")
+        post.limit_rpm, post.surface = None, False
+        steady = dict(direction="cw", rpm=1200)
+        self.assertEqual(post.on_spindle(steady), ["G97 S1200 M3"])
+        cut = dict(m_min=200, max_rpm=1500, direction="cw")
+        self.assertEqual(post.on_surface_speed(cut), ["G50 S1500", "G96 S200 M3"])
+        self.assertEqual(post.on_spindle(dict(steady, rpm=2400)), ["G97", "G50 S4000", "G97 S2400 M3"])
+        self.assertEqual(post.on_spindle(dict(steady, rpm=3000)), ["G97 S3000 M3"])
+        self.assertEqual(post.on_surface_speed(cut), ["G50 S1500", "G96 S200 M3"])
+        self.assertEqual(post.on_spindle(steady), ["G97 S1200 M3"])
+        # Read back, a program that leaves the limit in force is refused.
+        decoder = object.__new__(HAAS.HaasMillTurnDecoder)
+        decoder.machine = SimpleNamespace(c_axis_codes=("M154", "M155"), output_units="mm")
+        decoder.css, decoder.css_limit, decoder.c_axis = None, 1500.0, False
+        self.assertEqual(decoder.spindle(["G97", "M3"], {"S": 1200.0}, None)[0]["rpm"], 1200)
+        with self.assertRaisesRegex(ValueError, "held to the last G50 S .1500.: S2400 is above it"):
+            decoder.spindle(["G97", "M3"], {"S": 2400.0}, None)
 
     def test_a_haas_lathe_refuses_what_its_manual_rules_out(self):
         on = axes(**HAAS_AXES)
