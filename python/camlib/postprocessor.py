@@ -277,6 +277,11 @@ def _uncommented(line, parentheses):
     return None if depth else ''.join(out)
 
 
+# The moves that keep off the work, or leave it: an axis they do not move may
+# stay where the controller placed it.
+_TRAVERSES = ('rapid', 'shift', 'retract')
+
+
 def _axis_words(line, dialect):
     """The work axes a block may write: those whose address letter appears in
     it outside a comment, the rule of the machine check (``axis_words`` in
@@ -2087,6 +2092,21 @@ class PostProcessor(_TransactionCopy):
                 ),
                 None,
             )
+        if name == 'on_motion':
+            self._send_to_work(args[0])
+        elif name in ('on_beam_start', 'on_beam_mark', 'on_beam_power') or (
+            name == 'on_beam' and args[0].power_percent != 0
+        ):
+            # The beam goes through the sheet where it fires.
+            self._name_work((0, 1), *self._traverse(), fires=True)
+            self._fires = True
+        elif name == 'on_cutter_compensation' and args[0].side != 'off':
+            if not getattr(self, '_fires', False) and not self.machine.dialect.compensation_with_move:
+                # Its block stands alone, and the control joins it with the
+                # move after it: no other block goes between the two.
+                self._name_work((0, 2) if self._turns() else (0, 1, 2), *self._traverse())
+        elif name in ('on_begin', 'on_tool_change'):
+            self._fires = False
         returned = getattr(self, name)(*args)
         if returned is not None:
             if isinstance(returned, str):
@@ -2109,6 +2129,63 @@ class PostProcessor(_TransactionCopy):
         ):
             raise ValueError(f'{name} emitted no blocks')
         return self._lines[:]
+
+    def _send_to_work(self, motion):
+        """Before a cut, send the axes that still stand where the controller
+        placed them, and that the cut does not move, to their work position.
+        The part is where the controller's actual work offset has it, and the
+        placed position is not: a cut below the start pose would otherwise be
+        made wherever the spindle stands. A block of its own, so that the tool
+        is over the work before it goes into it; it moves nothing where the
+        offset is as declared. An axis whose position is not a word of the
+        machine is written in the cut's own block instead. A beam is over its
+        work since it fired, and its height is its controller's: it gets no
+        word here."""
+        position = getattr(self, 'position_mm', None)
+        if (
+            position is None
+            or motion.kind in _TRAVERSES
+            or motion.feed_mm_min is None
+            or getattr(self, '_fires', False)
+        ):
+            return
+        half = 0.5 * (25.4 if self.machine.output_units == 'inch' else 1) * 10**-self.machine.decimals
+        axes = [i for i in ((0, 2) if self._turns() else (0, 1, 2)) if abs(motion.curve.end[i] - position[i]) <= half]
+        self._name_work(axes, 'linear', getattr(self, '_feed_rev', None) or motion.feed_mm_min)
+
+    def _turns(self):
+        """Whether the machine is a lathe, whose blocks name no Y."""
+        return self._lathe() if hasattr(self, '_lathe') else False
+
+    def _traverse(self):
+        """The code and the feed of a block over the work: a rapid, or the
+        declared traverse feed of a machine whose rapids run no straight line."""
+        feed = self.machine.traverse_feed_mm_min
+        return ('rapid', None) if feed is None else ('linear', getattr(self, '_feed_rev', None) or feed)
+
+    def _name_work(self, axes, effect, feed, fires=False):
+        """Name the work position of those of ``axes`` that still stand where the controller placed them. One that no
+        word says goes into the block of the cut instead, unless a beam ``fires`` there."""
+        placed = getattr(self, '_placed', (False, False, False))
+        position = getattr(self, 'position_mm', None)
+        if position is None or not any(placed[i] for i in axes):
+            return
+        d = self.machine.dialect
+        unit = 25.4 if self.machine.output_units == 'inch' else 1
+        words, left = [], list(placed)
+        for i in axes:
+            if not placed[i]:
+                continue
+            left[i] = False
+            (word,) = self.words([d.axes[i]], [position[i]])
+            scale = unit * (0.5 if i == 0 and d.x_diameter else 1)
+            # Where a beam fires no other block comes between: its decoder
+            # takes the head to stand where these words say (stand_on_words).
+            if fires or float(word[len(d.axes[i]) :]) * scale == position[i]:
+                words.append(word)
+        self._placed = tuple(left)
+        if words:
+            self.emit(d.code(effect), *words, *(() if feed is None else self.words([d.feed_word], [feed])))
 
     def _track_placed(self, name, held=()):
         """Which axes are still where the controller placed them after the
@@ -3837,11 +3914,23 @@ class GCodeDecoder(_TransactionCopy):
             raise ValueError('NC beam power S outside 0..beam_s_max')
         return [BeamPower(s / d.beam_s_max * 100)]
 
+    def word_place(self, axis, value_mm):
+        """Where this control takes work axis ``axis`` for the program's own word of ``value_mm``: the nearest place
+        the machine's output resolution can say."""
+        unit = 25.4 if self.machine.output_units == 'inch' else 1
+        return float(f'{value_mm / unit:.{self.machine.decimals}f}') * unit
+
+    def stand_on_words(self, point):
+        """A head that carries a beam, put somewhere by the control (the start, a tool table): X and Y are taken as
+        their words say them, within half a step of the output. The program names them before the beam fires, and
+        that block then moves nothing by the program's own numbers, wherever the head was put."""
+        return (self.word_place(0, point[0]), self.word_place(1, point[1]), point[2])
+
     def _motion(self, effect, values, context):
         d = self.machine.dialect
         used = set()
         self.validate_initialized()
-        if context is None or self.active is None or self.length is None or self.offset is None or self.tool_pending:
+        if self.active is None or self.length is None or self.offset is None or self.tool_pending:
             raise ValueError('NC motion with unknown attribution/tool/length/offset')
         start = self.position
         end = list(start)
@@ -3860,6 +3949,16 @@ class GCodeDecoder(_TransactionCopy):
         if feed is not None and self.feed_rev is not None:
             if abs(feed - self.feed_rev) > 1e-12 * max(1, feed):
                 raise ValueError('NC feed differs from the feed per revolution in effect (G95 F)')
+        if context is None or 'id' not in context:
+            # Outside a planned move a block may only name the position the
+            # machine is at (the post does before a beam fires, and before
+            # cutter compensation turns on): the check holds the axes it names
+            # to their work position. Anything that moves needs its move.
+            if effect not in ('rapid', 'linear') or end != start:
+                raise ValueError('NC motion with unknown attribution/tool/length/offset')
+            if set(values) - used:
+                raise ValueError('unused/unsupported NC words: ' + str(sorted(set(values) - used)))
+            return None
         curve = Line(start, end)
         if effect in ('arc_cw', 'arc_ccw'):
             u, v, a = {'xy': (0, 1, 2), 'xz': (2, 0, 1), 'yz': (1, 2, 0)}[self.plane]
@@ -4629,6 +4728,8 @@ class GCodeDecoder(_TransactionCopy):
             self.position = (x - a[0] + b[0], y, z - a[1] + b[1])
         if self.machine.tool_change_position_mode == 'table':
             self.position = tuple(self.active.position_after_mm)
+            if self.active.tool in self.beams:
+                self.position = self.stand_on_words(self.position)
         elif self.machine.tool_change_position_mode == 'z_home':
             # M6 sends the spindle to machine Z home; XY stays.
             m = self.machine
@@ -4711,11 +4812,13 @@ class NativeGCodeDecoder(GCodeDecoder):
         if decoded is None:
             return super().read_line(line, context)
         self.validate_initialized()
-        if context is None or self.active is None or self.length is None or self.offset is None or self.tool_pending:
+        if self.active is None or self.length is None or self.offset is None or self.tool_pending:
             raise ValueError('NC motion with unknown attribution/tool/length/offset')
         kind, end, center, sweep, feed, rapid = decoded
         if kind == 0 and tuple(end) == tuple(self.position):
             return []
+        if context is None or 'id' not in context:
+            raise ValueError('NC motion with unknown attribution/tool/length/offset')
         curve = (
             Line(self.position, end)
             if kind == 0
@@ -5049,6 +5152,8 @@ class PostEngine:
         ):
             raise ValueError('initialization must not move/select tools or change source setup')
         decoder.validate_initialized()
+        if decoder.beams:
+            decoder.position = decoder.stand_on_words(decoder.position)
         definition = dict(
             machine=m.to_dict(),
             post=type(post).__module__ + '.' + type(post).__qualname__,
@@ -5297,6 +5402,7 @@ class PostEngine:
                     decoder.units,
                     decoder.plane,
                     tuple(post._placed),
+                    not getattr(post, '_fires', False),
                 )
                 # The native batch wrote these motions' axis words (on_motion
                 # leaves out the words of axes the controller placed).
@@ -5460,7 +5566,15 @@ class PostEngine:
                 raise ValueError('NC motion with unknown attribution/tool/length/offset')
             try:
                 raw, position, plane, placed = self._session.consume_default(
-                    _json(source), fast, d.position, d.units, d.plane, d.active.tool, tuple(self.post._placed), cancel
+                    _json(source),
+                    fast,
+                    d.position,
+                    d.units,
+                    d.plane,
+                    d.active.tool,
+                    tuple(self.post._placed),
+                    not getattr(self.post, '_fires', False),
+                    cancel,
                 )
             except ValueError as error:
                 refusal = error

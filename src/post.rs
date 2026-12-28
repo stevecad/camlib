@@ -54,6 +54,16 @@ pub struct Checked {
     /// before the program has a tool, whose tip a motion would give.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub axis_move: Option<AxisMove>,
+    /// The machine positions the blocks of this move name (G53), which no
+    /// work or length offset has a part in. The axes they name stand there
+    /// exactly. None for an axis the blocks give a work position, or none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_mm: Option<[Option<f64>; 3]>,
+    /// Whether the control turns the work offset with the table while it runs
+    /// this move (a tool centre point mode), or the words are the machine's
+    /// own axes from an offset that stands still (false). None: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_turns: Option<bool>,
 }
 /// A rapid to machine positions. None: the joint stays where it is.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

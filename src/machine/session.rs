@@ -504,16 +504,36 @@ impl Session {
         } else {
             sub(diff, [tip; 3])
         };
-        let mut e = interval_scaled(
-            cw,
-            [
-                self.prepared.model.work_error_min_mm,
-                self.prepared.model.work_error_max_mm,
-            ],
+        let range = [
+            self.prepared.model.work_error_min_mm,
+            self.prepared.model.work_error_max_mm,
+        ];
+        let gauge = match &self.active {
+            Some(t) => gauge_error(self.calibration(t)?),
+            None => [[0.; 3]; 2],
+        };
+        // An axis no block has commanded yet stands at a machine position,
+        // which the two errors have no part in: nothing cancels on it.
+        let still = |commanded: Vec3, own: f64| {
+            std::array::from_fn(|k| {
+                if path.exact_start[k].is_some() {
+                    own
+                } else {
+                    commanded[k]
+                }
+            })
+        };
+        let (a, b) = (
+            interval_add(interval_scaled(cw, range), interval_scaled(cg, gauge)),
+            interval_add(
+                interval_scaled(still(cw, w), range),
+                interval_scaled(still(cg, -tip), gauge),
+            ),
         );
-        if let Some(t) = &self.active {
-            e = interval_add(e, interval_scaled(cg, gauge_error(self.calibration(t)?)));
-        }
+        let e: [Vec3; 2] = [
+            std::array::from_fn(|k| a[0][k].min(b[0][k])),
+            std::array::from_fn(|k| a[1][k].max(b[1][k])),
+        ];
         let p = std::array::from_fn(|k| diff[k].abs() * path.error[k]);
         Ok([sub(e[0], p), add(e[1], p)])
     }
@@ -1158,6 +1178,12 @@ impl Session {
             }
             if let Some(c) = &mut self.carried {
                 c.state_time(check.seconds)?;
+                c.state_offset(check.offset_turns, check.machine_mm);
+            } else if check.machine_mm.is_some() {
+                return Err(
+                    "only a machine with rotary joints is checked with machine positions in the program"
+                        .into(),
+                );
             }
             match &check.motion {
                 Some(motion) => {
@@ -1175,6 +1201,9 @@ impl Session {
                     self.cycle_axes = Some((check.event_index, all));
                 }
                 None => self.commanded(all, true, &at, cancel)?,
+            }
+            if let Some(c) = &mut self.carried {
+                c.state_offset(None, None);
             }
         }
         while next < lines.len() {

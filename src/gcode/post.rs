@@ -70,6 +70,9 @@ pub struct DefaultPost {
     spindle_on: bool,
     /// The beam is fired (`Event::Beam`/`Event::BeamMark` on, not yet off).
     beam_on: bool,
+    /// The tool in use has fired: it is over its work, and its height is its
+    /// controller's (`PostProcessor._fires`).
+    fires: bool,
     /// The beam process the controller is in (`beam_mark = "mode"`): marking
     /// (true), cutting (false) or not yet selected by this program.
     beam_marking: Option<bool>,
@@ -248,6 +251,7 @@ impl DefaultPost {
             operation: None,
             spindle_on: false,
             beam_on: false,
+            fires: false,
             beam_marking: None,
             pending_beam_power: None,
             coolant_mode: Coolant::Off,
@@ -466,6 +470,33 @@ impl DefaultPost {
                 })
                 .cloned();
         }
+        match &hook {
+            Hook::Event(Event::Motion { motion }) => self.send_to_work(motion)?,
+            // Off.
+            Hook::Event(Event::Beam { power_percent: 0. }) => {}
+            // The beam goes through the sheet where it fires.
+            Hook::Event(
+                Event::Beam { .. }
+                | Event::BeamStart { .. }
+                | Event::BeamMark { .. }
+                | Event::BeamPower { .. },
+            ) => {
+                self.name_over(&[0, 1], true)?;
+                self.fires = true;
+            }
+            // Its block stands alone, and the control joins it with the move
+            // after it: no other block goes between the two.
+            Hook::Event(Event::CutterCompensation { side, .. })
+                if *side != crate::motion::CompensationSide::Off
+                    && !self.fires
+                    && !self.machine.dialect.compensation_with_move =>
+            {
+                let axes: &[usize] = if self.turns() { &[0, 2] } else { &[0, 1, 2] };
+                self.name_over(axes, false)?;
+            }
+            Hook::Begin { .. } | Hook::Event(Event::ToolChange { .. }) => self.fires = false,
+            _ => {}
+        }
         match hook {
             Hook::Begin { tolerance_mm } => self.on_begin(tolerance_mm)?,
             Hook::Finish => self.on_finish()?,
@@ -480,6 +511,98 @@ impl DefaultPost {
             return Err(format!("{name} emitted no blocks"));
         }
         Ok(self.lines.clone())
+    }
+
+    /// `PostProcessor._send_to_work`: before a cut, the axes that still stand
+    /// where the controller placed them, and that the cut does not move, go to
+    /// their work position in a block of their own. The part is where the
+    /// controller's actual work offset has it, and the placed position is not.
+    /// An axis whose position is not a word of the machine is written in the
+    /// cut's own block instead. A beam is over its work since it fired, and its
+    /// height is its controller's: it gets no word here.
+    fn send_to_work(&mut self, motion: &Motion) -> Result<(), String> {
+        let (Some(position), Some(feed)) = (self.position_mm, motion.feed_mm_min) else {
+            return Ok(());
+        };
+        if motion.kind.is_rapid() || motion.kind == MoveKind::Retract || self.fires {
+            return Ok(());
+        }
+        let half = 0.5 * self.machine.unit() * 10f64.powi(-(self.machine.decimals as i32));
+        let lathe = self.turns();
+        let end = motion.curve.end();
+        let axes: Vec<usize> = (0..3)
+            .filter(|&i| !(lathe && i == 1) && (end[i] - position[i]).abs() <= half)
+            .collect();
+        let feed = self.feed_rev.filter(|f| *f != 0.).unwrap_or(feed);
+        self.name_work(&axes, "linear", Some(feed), false)
+    }
+
+    /// `PostProcessor._turns`: whether the machine is a lathe, whose blocks
+    /// name no Y.
+    fn turns(&self) -> bool {
+        let d = &self.machine.dialect;
+        d.x_diameter
+            || d.tool_change == "lathe_t"
+            || d.declares("lathe_diameter_mode")
+            || d.declares("lathe_radius_mode")
+    }
+
+    /// `name_work` in a block over the work (`PostProcessor._traverse`): a
+    /// rapid, or the declared traverse feed of a machine whose rapids run no
+    /// straight line.
+    fn name_over(&mut self, axes: &[usize], fires: bool) -> Result<(), String> {
+        match self.machine.traverse_feed_mm_min {
+            None => self.name_work(axes, "rapid", None, fires),
+            Some(feed) => {
+                let feed = self.feed_rev.filter(|f| *f != 0.).unwrap_or(feed);
+                self.name_work(axes, "linear", Some(feed), fires)
+            }
+        }
+    }
+
+    /// `PostProcessor._name_work`: the work position of those of `axes` that
+    /// still stand where the controller placed them. One that no word says goes
+    /// into the block of the cut instead, unless a beam `fires` there.
+    fn name_work(
+        &mut self,
+        axes: &[usize],
+        effect: &str,
+        feed: Option<f64>,
+        fires: bool,
+    ) -> Result<(), String> {
+        let Some(position) = self.position_mm else {
+            return Ok(());
+        };
+        let d = self.machine.dialect.clone();
+        let mut words = vec![];
+        for &i in axes {
+            if !self.placed[i] {
+                continue;
+            }
+            self.placed[i] = false;
+            let word = self
+                .words(&[&d.axes[i]], &[position[i]], true)?
+                .pop()
+                .ok_or("an axis position has no word")?;
+            let scale = self.machine.unit() * if i == 0 && d.x_diameter { 0.5 } else { 1. };
+            // Where a beam fires no other block comes between: its decoder
+            // takes the head to stand where these words say.
+            if fires
+                || word[d.axes[i].len()..]
+                    .parse::<f64>()
+                    .is_ok_and(|v| v * scale == position[i])
+            {
+                words.push(word);
+            }
+        }
+        if words.is_empty() {
+            return Ok(());
+        }
+        words.insert(0, d.code(effect)?.to_string());
+        if let Some(feed) = feed {
+            words.extend(self.words(&[&d.feed_word], &[feed], true)?);
+        }
+        self.emit_owned(words)
     }
 
     /// `PostProcessor._track_placed`: which axes are still where the

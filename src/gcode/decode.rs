@@ -30,6 +30,22 @@ pub fn plane_name(p: Plane) -> &'static str {
     }
 }
 
+/// The refusal of a move whose tool, length, offset or source is not known.
+const UNKNOWN_STATE: &str = "NC motion with unknown attribution/tool/length/offset";
+
+/// `GCodeDecoder.stand_on_words`: a head that carries a beam, put somewhere by
+/// the control (the start, a tool table). X and Y are taken as their words say
+/// them, within half a step of the output: the program names them before the
+/// beam fires, and that block then moves nothing by its own numbers.
+fn stand_on_words(machine: &Machine, mut point: Vec3) -> Result<Vec3, String> {
+    let (unit, decimals) = (machine.unit(), machine.decimals as usize);
+    for v in &mut point[..2] {
+        let text = format!("{:.decimals$}", *v / unit);
+        *v = text.parse::<f64>().map_err(|e| e.to_string())? * unit;
+    }
+    Ok(point)
+}
+
 /// The source motion a block is read for (attribution only).
 #[derive(Clone)]
 pub struct Context {
@@ -268,7 +284,11 @@ impl Decoder {
             arc_word_mismatch_mm: d.arc_word_mismatch_mm,
         })?;
         Ok(Self {
-            position: initial_position,
+            position: if beam_tools.is_empty() {
+                initial_position
+            } else {
+                stand_on_words(machine, initial_position)?
+            },
             start: initial_position,
             regroup: None,
             units: None,
@@ -470,20 +490,12 @@ impl Decoder {
                     .decode(line, self.position, self.units, self.plane)?
             {
                 self.validate_initialized()?;
-                let Some(context) = context else {
-                    return Err("NC motion with unknown attribution/tool/length/offset".into());
-                };
-                if self.active.is_none()
-                    || self.length.is_none()
-                    || self.offset.is_none()
-                    || self.tool_pending
-                {
-                    return Err("NC motion with unknown attribution/tool/length/offset".into());
-                }
+                self.require_motion_state()?;
                 let end = decoded.curve.end();
                 if matches!(decoded.curve, Curve::Line { .. }) && end == self.position {
                     return Ok(vec![]);
                 }
+                let context = context.ok_or(UNKNOWN_STATE)?;
                 let event = self.motion_event(
                     context,
                     decoded.curve,
@@ -1148,14 +1160,13 @@ impl Decoder {
         Ok(output)
     }
 
-    fn require_motion_state(&self, context: Option<&Context>) -> Result<(), String> {
-        if context.is_none()
-            || self.active.is_none()
+    fn require_motion_state(&self) -> Result<(), String> {
+        if self.active.is_none()
             || self.length.is_none()
             || self.offset.is_none()
             || self.tool_pending
         {
-            return Err("NC motion with unknown attribution/tool/length/offset".into());
+            return Err(UNKNOWN_STATE.into());
         }
         Ok(())
     }
@@ -1170,8 +1181,7 @@ impl Decoder {
         let d = self.machine.dialect.clone();
         let mut used = BTreeSet::new();
         self.validate_initialized()?;
-        self.require_motion_state(context)?;
-        let context = context.unwrap();
+        self.require_motion_state()?;
         let units = self.units.ok_or("NC motion with unknown units")?;
         let get = |w: &str| {
             values
@@ -1200,6 +1210,17 @@ impl Decoder {
         {
             return Err("NC feed differs from the feed per revolution in effect (G95 F)".into());
         }
+        let Some(context) = context else {
+            // Outside a planned move a block may only name the position the
+            // machine is at (the post does before a beam fires, and before
+            // cutter compensation turns on): the check holds the axes it names
+            // to their work position. Anything that moves needs its move.
+            if !["rapid", "linear"].contains(&effect) || end != start {
+                return Err(UNKNOWN_STATE.into());
+            }
+            unused(values, &used)?;
+            return Ok(None);
+        };
         let mut curve = Curve::Line { start, end };
         if effect == "arc_cw" || effect == "arc_ccw" {
             let plane = self.plane.ok_or("NC motion with unknown plane")?;
@@ -1781,10 +1802,9 @@ impl Decoder {
     ) -> Result<Event, String> {
         let d = self.machine.dialect.clone();
         self.validate_initialized()?;
-        self.require_motion_state(context).map_err(|_| {
-            "NC threading move with unknown attribution/tool/length/offset".to_string()
-        })?;
-        let context = context.unwrap();
+        let unknown = "NC threading move with unknown attribution/tool/length/offset";
+        self.require_motion_state().map_err(|_| unknown)?;
+        let context = context.ok_or(unknown)?;
         if self.cycle_active || self.rpm <= 0. || self.css.is_some() {
             return Err(
                 "threading needs the spindle running at a fixed rpm (G97) and no active cycle"
@@ -1921,7 +1941,10 @@ impl Decoder {
             "table" => {
                 self.position = active
                     .position_after_mm
-                    .ok_or("the tool table entry has no position_after_mm")?
+                    .ok_or("the tool table entry has no position_after_mm")?;
+                if self.beams.contains(&active.tool) {
+                    self.position = stand_on_words(&self.machine, self.position)?;
+                }
             }
             "z_home" => {
                 // M6 sends the spindle to machine Z home; XY stays.

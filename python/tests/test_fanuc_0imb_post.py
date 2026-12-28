@@ -236,13 +236,16 @@ class Fanuc0iMBTest(unittest.TestCase):
         self.assertEqual(text.count('G1 G49 Z80. F3000.\n'), 2)
         oracle = self.oracle(p, m, chunks)
         self.assertEqual(oracle.transitions, [(43, 80.0, 80.0), (49, 80.0, 80.0), (43, 80.0, 80.0), (49, 80.0, 80.0)])
-        # The same machine declared by measured tip poses writes the same file.
+        # The same machine declared by measured tip poses writes the same file, but that its change also places X and Y:
+        # the second tool's Y goes to its work position again before the cut.
         measured = (
             ToolSetting.for_tool(first, number=2, length_register=7, position_after_mm=(5, 0, 20)),
             ToolSetting.for_tool(second, number=3, length_register=8, position_after_mm=(10, 0, 10)),
         )
         _, table = self.machine(tools=measured)
-        self.assertEqual(''.join(c.text for c in post_fanuc(p, table)), text)
+        again = text.replace('G1 X15. Y0. Z10. F600.', 'G1 Y0. F600.\nG1 X15. Y0. Z10. F600.')
+        self.assertNotEqual(again, text)
+        self.assertEqual(''.join(c.text for c in post_fanuc(p, table)), again)
         # The decoder holds the G43 block to the derived pose, and the plan to it.
         for broken in (
             text.replace('G1 G43 H8 Z10. F3000.', 'G1 G43 H8 Z20. F3000.'),

@@ -12,8 +12,8 @@ use super::*;
 use crate::machine::{
     geometry::cross,
     rotary::{
-        Loose, Meeting, Query, Rigid, Role, STILL_MM, STILL_RAD, StockTree, Target, Track, between,
-        corners, mapped, norm, place_of,
+        Command, Follows, Loose, Meeting, Query, Rigid, Role, STILL_MM, STILL_RAD, StockTree,
+        Target, Track, between, corners, mapped, norm, place_of,
     },
 };
 use crate::{
@@ -45,6 +45,12 @@ pub(super) struct Carried {
     rotary: [f64; 2],
     /// A turning run: the work side joints are its spindle, which turns.
     spinning: bool,
+    /// What the present record's words are measured from, and the machine
+    /// positions its blocks name.
+    follows: Follows,
+    named: [Option<f64>; 3],
+    /// The same of where the axes stand now.
+    stands: Follows,
     /// How far a decoded feed may be from the planned one.
     feed_tolerance: f64,
     /// The time the posted blocks give the move being checked, when they
@@ -66,6 +72,7 @@ struct Reached {
     axes: Vec3,
     exact: [Option<f64>; 3],
     rotary: [f64; 2],
+    stands: Follows,
 }
 /// One way the machine may run a move, and how loosely it is known.
 struct Run<'a> {
@@ -82,6 +89,8 @@ struct Decoded<'a> {
     joints: [Joints; 2],
     law: Law,
     exact: [[Option<f64>; 3]; 2],
+    /// What its ends are measured from.
+    follows: Follows,
     gauge: Vec3,
     /// The axes move independently (a rapid that is so declared).
     free: bool,
@@ -198,6 +207,13 @@ impl Carried {
             spinning: turning && rig.work > 0,
             feed_tolerance: read::<f64>(machine, "feed_tolerance_mm_min").unwrap_or(0.),
             seconds: None,
+            follows: if turning && rig.work > 0 {
+                Follows::Workpiece
+            } else {
+                Follows::Unknown
+            },
+            named: [None; 3],
+            stands: Follows::Unknown,
             tree: None,
         }))
     }
@@ -216,6 +232,17 @@ impl Carried {
         self.seconds = seconds;
         Ok(())
     }
+    /// What the next record's blocks measure their positions from.
+    pub fn state_offset(&mut self, turns: Option<bool>, named: Option<[Option<f64>; 3]>) {
+        self.follows = match turns {
+            // A turned part's error runs along the spindle's axis alone.
+            _ if self.spinning => Follows::Workpiece,
+            Some(true) => Follows::Workpiece,
+            Some(false) => Follows::Machine,
+            None => Follows::Unknown,
+        };
+        self.named = named.unwrap_or_default();
+    }
     /// The linear joints as a rigid image of the program's coordinates with
     /// the rotary joints at `rotary`, and what the tool adds.
     fn placed(&self, prepared: &Prepared, rotary: &[f64; 2], gauge: Vec3) -> (WorkFrame, Vec3) {
@@ -226,16 +253,23 @@ impl Carried {
         self.placed(prepared, &self.rotary, gauge)
     }
     /// The calibration interval of commanded positions, rotary joints held.
-    fn error(&self, prepared: &Prepared, rotary: &[f64; 2], gauge: [Vec3; 2]) -> [Vec3; 2] {
+    fn error(
+        &self,
+        prepared: &Prepared,
+        rotary: &[f64; 2],
+        gauge: [Vec3; 2],
+        follows: Follows,
+    ) -> [Vec3; 2] {
         let m = &prepared.model;
         Loose::position(
             &[m.work_error_min_mm, m.work_error_max_mm],
             &gauge,
             &prepared.rig.held(&self.tool, rotary),
+            follows,
         )
     }
     pub fn position_error(&self, prepared: &Prepared, gauge: [Vec3; 2]) -> [Vec3; 2] {
-        self.error(prepared, &self.rotary, gauge)
+        self.error(prepared, &self.rotary, gauge, self.follows)
     }
     /// A shape of a body carried by `from` in the coordinates of what the
     /// tool rides on, as the machine stands.
@@ -360,6 +394,8 @@ impl Session {
         if let Some(c) = &mut self.carried {
             c.rotary = reached.rotary;
             c.seconds = None;
+            c.named = [None; 3];
+            c.stands = reached.stands;
         }
         self.report.decoded_motions += 1;
         Ok(())
@@ -499,7 +535,7 @@ impl Session {
             [m.work_error_min_mm, m.work_error_max_mm],
             gauge,
             [0.; 3],
-            true,
+            Command::MACHINE,
             false,
         );
         let moving = to != self.axes || turned != c.rotary;
@@ -611,6 +647,24 @@ impl Session {
         // The axes this move commands: those its blocks name, those it moves
         // and those of an arc's plane, whose extremes are on commanded
         // coordinates. A tip held to its line commands every axis.
+        // An axis a block sends to a machine position is commanded there and
+        // to no work position: it stands there exactly.
+        if law == Law::TipLine && c.named != [None; 3] {
+            return Err(format!(
+                "decoded motion {} holds the tip to a line and names a machine position",
+                motion.id
+            ));
+        }
+        for (k, named) in c.named.iter().enumerate() {
+            let end = joints[1].linear_mm[k];
+            if named.is_some_and(|v| !v.is_finite() || (v - end).abs() > m.options.tolerance_mm) {
+                return Err(format!(
+                    "decoded motion {} ends with machine {} at {end}, and its block names {named:?}",
+                    motion.id,
+                    ["X", "Y", "Z"][k]
+                ));
+            }
+        }
         let mut moved = self.affected(commanded);
         for (k, moved) in moved.iter_mut().enumerate() {
             *moved |= law == Law::TipLine
@@ -621,7 +675,22 @@ impl Session {
                 *moved |= [u, v].iter().any(|&a| [f.x, f.y, f.z][a][k].abs() > 1e-12);
             }
         }
-        let rest = std::array::from_fn(|k| self.exact[k].filter(|_| !moved[k]));
+        // A tip held to its line over the turning part is the control's own
+        // work, offset and all.
+        let own = if law == Law::TipLine {
+            Follows::Workpiece
+        } else {
+            c.follows
+        };
+        // It starts where the last block left the axes, by that one's rule.
+        let settled = self.exact.iter().all(Option::is_some) || c.stands == own;
+        let follows = if settled { own } else { Follows::Unknown };
+        let stands = if settled || moved == [true; 3] {
+            own
+        } else {
+            Follows::Unknown
+        };
+        let rest = std::array::from_fn(|k| c.named[k].or(self.exact[k].filter(|_| !moved[k])));
         let curve = (law == Law::Fixed)
             .then(|| motion.curve.prepare(m.options.tolerance_mm))
             .transpose()?;
@@ -631,6 +700,7 @@ impl Session {
             joints,
             law,
             exact: [self.exact, rest],
+            follows,
             gauge: gauge_mm,
             free,
         };
@@ -653,6 +723,7 @@ impl Session {
             axes: joints[1].linear_mm,
             exact: rest,
             rotary: rotary[1],
+            stands,
         })
     }
 
@@ -680,7 +751,7 @@ impl Session {
                 [m.work_error_min_mm, m.work_error_max_mm],
                 gauge_range,
                 path,
-                false,
+                Command::between(d.follows, &d.exact),
                 !track.certain(),
             );
             if !lags || c.spinning {
@@ -879,7 +950,7 @@ impl Session {
             Law::Fixed => {
                 let curve = d.curve.ok_or("a held tool needs a tip curve")?;
                 let (frame, offset) = c.placed(&self.prepared, &rotary[0], d.gauge);
-                let e = c.error(&self.prepared, &rotary[0], range);
+                let e = c.error(&self.prepared, &rotary[0], range, d.follows);
                 crate::travel::curve_calibrated_exact(
                     &frame,
                     &travel,
@@ -894,7 +965,7 @@ impl Session {
             Law::Joints => {
                 let mut found: Option<Outside> = None;
                 for (e, fraction) in [0., 1.].into_iter().enumerate() {
-                    let error = c.error(&self.prepared, &rotary[e], range);
+                    let error = c.error(&self.prepared, &rotary[e], range, d.follows);
                     let at = crate::travel::point_calibrated_exact(
                         &WorkFrame::identity(),
                         &travel,

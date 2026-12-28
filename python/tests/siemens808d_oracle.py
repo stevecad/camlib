@@ -198,6 +198,9 @@ class Oracle:
             feed = values.pop('F') * self.units
         if any(abs(v) > 99999.999 for v in end) or feed is not None and feed > 99999.999:
             raise ValueError('oracle: reference work-coordinate/feed range')
+        if code in (0, 1) and end == self.position and not values:
+            # A block that names where the axes stand moves nothing.
+            return []
         curve = Line(self.position, end)
         if code in (2, 3):
             center = (

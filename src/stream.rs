@@ -2064,6 +2064,45 @@ impl StreamProducer {
             }
         })
     }
+    /// The refusal of a move the machine's linear axes do not reach.
+    pub(crate) fn within_travel(&self, motion: &Motion) -> Result<(), String> {
+        let manifest = &self.state.manifest;
+        let tool = self.tools.get(&motion.tool).ok_or("stream tool missing")?;
+        manifest.indexed.as_ref().map_or(Ok(()), |s| {
+            s.check_travel(tool.definition(), motion, manifest.sweep.tolerance_mm)
+        })
+    }
+    /// The way over the work with a leaning head, where the one planned as
+    /// `motion` leaves the machine's travel. A traverse level in the setup
+    /// climbs on the machine, and from the top of its travel there is nowhere
+    /// to climb. The tool goes over at the machine's own height instead, as
+    /// from any index position, to where its own line over the planned end
+    /// passes that height. None where the plan's own way does: a move to
+    /// another place that leaves the travel is refused as it is made.
+    pub(crate) fn over_the_work(&self, motion: &Motion) -> Result<Option<Motion>, String> {
+        let Some(setup) = self.state.manifest.indexed.as_ref() else {
+            return Ok(None);
+        };
+        if motion.kind != MoveKind::Rapid
+            || !motion.axis.is_fixed()
+            || !setup.leans()
+            || self.within_travel(motion).is_ok()
+        {
+            return Ok(None);
+        }
+        let tool = self.tools.get(&motion.tool).ok_or("stream tool missing")?;
+        let Curve::Line { start, end } = motion.curve else {
+            return Ok(None);
+        };
+        let Some(at) = setup.corner_within(tool.definition(), start, end)? else {
+            return Ok(None);
+        };
+        let over = Motion {
+            curve: Curve::Line { start, end: at },
+            ..motion.clone()
+        };
+        Ok(self.within_travel(&over).is_ok().then_some(over))
+    }
     /// The moves that turn the machine to the job's next setup, each proven
     /// clear (`IndexedSetup::index_steps`), with consecutive ids; none when
     /// no setup follows on this machine.

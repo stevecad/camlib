@@ -22,7 +22,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::borrow::Cow;
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 use std::ops::Range;
 
 /// Numeric safety: a linear joint that ends within this of where it starts
@@ -833,8 +833,79 @@ pub(super) struct Loose {
     pub lag: f64,
     /// Bound of the decoded path's own error on each linear joint.
     path: Vec3,
-    /// The joints are declared machine positions, not commanded work ones.
-    absolute: bool,
+    /// What the linear joints' own positions carry of the two errors.
+    command: Command,
+    /// The program may hold the tool's length itself (a head that swivels):
+    /// its joints then carry nothing of the gauge offset's error.
+    leaning: bool,
+    /// How far the workpiece's error may turn from where it stands with the
+    /// joints at zero: the longest chord of a unit circle over the move.
+    turned: f64,
+}
+/// What the work offset's error does to a commanded position once the
+/// workpiece has turned (docs/multi-axis.md, 6.4). The error is the same
+/// vector in both cases with every joint at zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Follows {
+    /// The words are the machine's axes: the offset stands where it was set,
+    /// whatever the table does.
+    Machine,
+    /// The control turns the offset with the workpiece (a tool centre point
+    /// or tilted plane mode).
+    Workpiece,
+    /// Not known: either.
+    #[default]
+    Unknown,
+}
+/// How the linear joints are put where they are over a move.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Command {
+    pub follows: Follows,
+    /// Per joint: at one end at least it stands at a machine position no
+    /// work offset has a part in, and at both.
+    pub exact: [bool; 3],
+    pub always: [bool; 3],
+}
+impl Command {
+    /// Machine positions throughout.
+    pub const MACHINE: Self = Self {
+        follows: Follows::Machine,
+        exact: [true; 3],
+        always: [true; 3],
+    };
+    /// Work positions throughout.
+    pub fn work(follows: Follows) -> Self {
+        Self {
+            follows,
+            exact: [false; 3],
+            always: [false; 3],
+        }
+    }
+    /// A move whose joints are `exact` at its start and at its end.
+    pub fn between(follows: Follows, exact: &[[Option<f64>; 3]; 2]) -> Self {
+        let at = |e: usize, k: usize| exact[e][k].is_some();
+        Self {
+            follows,
+            exact: std::array::from_fn(|k| at(0, k) || at(1, k)),
+            always: std::array::from_fn(|k| at(0, k) && at(1, k)),
+        }
+    }
+}
+/// The least interval that holds both.
+pub(super) fn hull(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [a[0].min(b[0]), a[1].max(b[1])]
+}
+/// The interval, on axis `k`, of `turn` applied to anything in the box
+/// `range`, `own` times, plus `straight` times the same thing not turned.
+fn carried(turn: &[Vec3; 3], range: &[Vec3; 2], k: usize, own: f64, straight: f64) -> [f64; 2] {
+    std::array::from_fn(|s| {
+        (0..3)
+            .map(|j| {
+                let by = own * turn[j][k] + if j == k { straight } else { 0. };
+                by * range[if by >= 0. { s } else { 1 - s }][j]
+            })
+            .sum()
+    })
 }
 /// The part a body plays in its own error.
 #[derive(Clone, Copy)]
@@ -876,7 +947,7 @@ impl Loose {
         work: [Vec3; 2],
         gauge: [Vec3; 2],
         path: Vec3,
-        absolute: bool,
+        command: Command,
         independent: bool,
     ) -> Self {
         let held = (rotary[0] == rotary[1]).then(|| rig.held(tool, &rotary[0]));
@@ -892,7 +963,7 @@ impl Loose {
                 (turn * turn / 8.).min(2.)
             }
         };
-        let lag = if absolute || held.is_some() {
+        let lag = if command.always == [true; 3] || held.is_some() {
             0.
         } else {
             off(0..rig.work, farthest(&work)) + off(rig.work..rig.turns.len(), farthest(&gauge))
@@ -903,42 +974,99 @@ impl Loose {
             held,
             lag,
             path,
-            absolute,
+            command,
+            leaning: rig.work < rig.turns.len(),
+            turned: {
+                let most = |k: usize| rotary[0][k].abs().max(rotary[1][k].abs());
+                let turn: f64 = (0..rig.work).map(most).sum();
+                2. * (turn.min(PI) / 2.).sin()
+            },
         }
     }
     /// The calibration error of commanded work coordinates on each axis,
     /// with the rotary joints held.
-    pub fn position(work: &[Vec3; 2], gauge: &[Vec3; 2], held: &[[Vec3; 3]; 2]) -> [Vec3; 2] {
-        let (w, g) = (mapped(&held[0], work), mapped(&held[1], gauge));
+    pub fn position(
+        work: &[Vec3; 2],
+        gauge: &[Vec3; 2],
+        held: &[[Vec3; 3]; 2],
+        follows: Follows,
+    ) -> [Vec3; 2] {
+        let (turned, g) = (mapped(&held[0], work), mapped(&held[1], gauge));
+        let w = match follows {
+            Follows::Machine => *work,
+            Follows::Workpiece => turned,
+            Follows::Unknown => [
+                std::array::from_fn(|k| turned[0][k].min(work[0][k])),
+                std::array::from_fn(|k| turned[1][k].max(work[1][k])),
+            ],
+        };
         [add(w[0], g[0]), add(w[1], g[1])]
     }
     /// The interval of `b`'s place relative to `a`'s about the nominal one.
     /// A commanded work position puts the axes at the calibration error of
     /// the work frame plus the gauge offset's; the work frame's error is
-    /// also the workpiece's own, the gauge offset's the tip's.
+    /// also the workpiece's own, the gauge offset's the tip's. The
+    /// workpiece's turns with it. The commanded axes' turns only where the
+    /// control turns the offset (`Follows`): otherwise the two cancel with
+    /// the joints at zero, and are up to twice the error apart at half a
+    /// turn. An axis at a machine position carries neither.
     pub fn between(&self, a: Role, b: Role) -> [Vec3; 2] {
         let slide = sub(b.slide, a.slide);
-        let w = f64::from(b.workpiece) - f64::from(a.workpiece);
+        let own = f64::from(b.workpiece) - f64::from(a.workpiece);
         let tip = f64::from(b.tip) - f64::from(a.tip);
-        let commanded = if self.absolute { [0.; 3] } else { slide };
-        let work = commanded.map(|v| v + w);
-        let gauge = commanded.map(|v| v - tip);
-        let e: [Vec3; 2] = match &self.held {
-            Some([turned, spindle]) => {
-                let (p, q) = (mapped(turned, &self.work), mapped(spindle, &self.gauge));
-                let scaled = |by: Vec3, r: &[Vec3; 2], s: usize, k: usize| {
-                    by[k] * r[if by[k] >= 0. { s } else { 1 - s }][k]
-                };
-                std::array::from_fn(|s| {
-                    std::array::from_fn(|k| scaled(work, &p, s, k) + scaled(gauge, &q, s, k))
-                })
-            }
-            None => {
-                let (p, q) = (farthest(&self.work), farthest(&self.gauge));
-                let r: Vec3 = std::array::from_fn(|k| work[k].abs() * p + gauge[k].abs() * q);
-                [r.map(|v| -v), r]
-            }
-        };
+        let c = &self.command;
+        let e: [[f64; 2]; 3] = std::array::from_fn(|k| {
+            // The interval over every way the axis may be put there: turned
+            // with the workpiece, as the machine stands, not at all.
+            let over = |ways: &[(bool, [f64; 2])]| {
+                ways.iter()
+                    .filter_map(|&(may, r)| may.then_some(r))
+                    .reduce(hull)
+                    .unwrap_or([0.; 2])
+            };
+            let commanded = !c.always[k];
+            let turns = commanded && c.follows != Follows::Machine;
+            let stands = commanded && c.follows != Follows::Workpiece;
+            let untouched = c.exact[k];
+            // The program that holds the length itself is one of the kind
+            // whose words are the machine's axes.
+            let unmeasured = untouched || stands && self.leaning;
+            let by = slide[k];
+            let (work, gauge) = match &self.held {
+                Some([turned, spindle]) => {
+                    let w = |own, straight| carried(turned, &self.work, k, own, straight);
+                    let g = |own| carried(spindle, &self.gauge, k, own, 0.);
+                    (
+                        over(&[
+                            (turns, w(by + own, 0.)),
+                            (stands, w(own, by)),
+                            (untouched, w(own, 0.)),
+                        ]),
+                        over(&[(commanded, g(by - tip)), (unmeasured, g(-tip))]),
+                    )
+                }
+                None => {
+                    let (p, q) = (farthest(&self.work), farthest(&self.gauge));
+                    let within = |r: f64| [-r, r];
+                    (
+                        over(&[
+                            (turns, within((by + own).abs() * p)),
+                            (
+                                stands,
+                                within(((by + own).abs() + own.abs() * self.turned) * p),
+                            ),
+                            (untouched, within(own.abs() * p)),
+                        ]),
+                        over(&[
+                            (commanded, within((by - tip).abs() * q)),
+                            (unmeasured, within(tip.abs() * q)),
+                        ]),
+                    )
+                }
+            };
+            [work[0] + gauge[0], work[1] + gauge[1]]
+        });
+        let e: [Vec3; 2] = std::array::from_fn(|s| std::array::from_fn(|k| e[k][s]));
         let more: Vec3 = std::array::from_fn(|k| slide[k].abs() * (self.path[k] + self.lag));
         [sub(e[0], more), add(e[1], more)]
     }
@@ -1480,7 +1608,17 @@ impl Prepared {
             [self.model.work_error_min_mm, self.model.work_error_max_mm],
             gauge,
             [0.; 3],
-            false,
+            // The joints turn at the index position, a machine position. The
+            // way to it and from it ends at a work position.
+            if from.rotary_rad == to.rotary_rad {
+                Command {
+                    always: [false; 3],
+                    follows: Follows::Unknown,
+                    ..Command::MACHINE
+                }
+            } else {
+                Command::MACHINE
+            },
             !track.certain(),
         );
         let query = Query {

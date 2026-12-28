@@ -582,6 +582,34 @@ exactly at its declared position ([machine coverage](machine.md)), so the
 first moves from a pose on a travel limit are checked inside it. Only the
 blocks before each axis is first written change; the toolpaths do not.
 
+A cut is made on the part, and the part is where the *actual* work offset has
+it. Before a move that cuts, an axis that still stands where the controller
+placed it, and that the cut does not move, therefore goes to its work position
+in a block of its own. A hole right below the start pose is written
+
+```
+G0 Z5
+G1 X0 Y0 F100
+G1 X0 Y0 Z-5 F100
+```
+
+and not `G0 Z5`, `G1 Z-5`, which drills wherever the spindle stands. With the
+offset as declared the block moves nothing. An axis at a position its words
+cannot write is named in the cut's own block instead. `G41`/`G42` on a block of
+its own is joined by the control with the block after it, so the axes are named
+before it (`G0 X0 Y0 Z2`, `G41 D1`, then the lead-in).
+
+A plasma or laser head is sent to its X and Y before the beam fires
+(`G0 X0 Y0`); from then on its height is the controller's and gets no word. In
+a program with a beam tool the start, or a tool table's position, is therefore
+read as its X and Y words say it, within half a step of the output (57 mm in
+inches is `X2.2441`, 57.00014 mm): the block names the place and moves nothing
+(`GCodeDecoder.stand_on_words`; a control with its own arithmetic overrides
+`word_place`, as the GRBL reference does).
+
+These blocks stand outside the planned moves, and the decoders read them only
+where they name the position the machine is at: one that moves is refused.
+
 The default post (`GCodePost.on_motion`, and every controller post in
 `examples/` built on it), the native default formatter and the Rust posts
 (default, Haas NGC, Carvera) apply the rule alike. The state is

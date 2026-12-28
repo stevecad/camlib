@@ -18,8 +18,8 @@ use super::{
     gauge, gauge_error,
     geometry::{Budget, Shape, add, sub},
     rotary::{
-        Loose, Meeting, Query, Rig, Rigid, Role, STILL_MM, StockTree, Target, Track, along,
-        measures, norm, place_of,
+        Command, Follows, Loose, Meeting, Query, Rig, Rigid, Role, STILL_MM, StockTree, Target,
+        Track, along, measures, norm, place_of,
     },
 };
 use crate::{
@@ -609,7 +609,9 @@ impl Lathe {
             [m.work_error_min_mm, m.work_error_max_mm],
             active.map_or([[0.; 3]; 2], |k| stations[k].error),
             [0.; 3],
-            false,
+            // The spindle's axis is the part's: its error along it does not
+            // turn, and there is none across it.
+            Command::work(Follows::Workpiece),
             !track.certain(),
         );
         if any || active.is_none() {

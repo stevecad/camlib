@@ -140,7 +140,8 @@ class PostedPlaybackTest(unittest.TestCase):
             self.assertEqual(record['motion']['id'], move.id)
             self.assertEqual(record['mapping']['source_motion_id'], move.id)
             self.assertTrue(record['stock_committed'])
-            self.assertIn('X10', record['nc'][0]['text'])
+            # The axes the cut does not move go to their work positions first.
+            self.assertEqual([line['text'] for line in record['nc']], ['G1 Y0 Z3 F1200', 'G1 X10 Y0 Z3 F1200'])
             page = run.nc_lines(1, limit=256)
             self.assertEqual([item['number'] for item in page], list(range(1, len(page) + 1)))
             self.assertTrue(page[-1]['text'].startswith('M2'))
