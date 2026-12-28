@@ -484,10 +484,33 @@ fn slotted() -> Stock {
     stock
 }
 
+/// How closely a cut face is known: the sweep's guard on each side of it.
+fn cut_within() -> f64 {
+    2.001 * SweepOptions::default().tolerance_mm
+}
+
+/// `mesh` turned over about X into the frame of a 20 mm wide block `top` high
+/// (y -> 20 - y, z -> top - z), its certain solid with it.
+fn turned_over(mesh: &StockMesh, top: f64) -> StockMesh {
+    let turn = |m: &StockMesh| {
+        StockMesh::new(
+            m.vertices()
+                .iter()
+                .map(|v| [v[0], 20. - v[1], top - v[2]])
+                .collect(),
+            m.indices().to_vec(),
+        )
+        .unwrap()
+    };
+    let (solid, within) = mesh.certain().expect("a finished stock has its certain solid");
+    let solid = solid.as_ref().map(turn);
+    turn(mesh).with_certain(solid.as_ref(), within).unwrap()
+}
+
 #[test]
 fn the_finished_mesh_holds_all_remaining_material_and_reads_back_the_same() {
     let stock = slotted();
-    let finished = stock.finished_mesh(&never()).unwrap();
+    let finished = stock.finished_mesh(0., cut_within(), &never()).unwrap();
     assert!(finished.approximation.unwrap().starts_with("approximate"));
     let mesh = &finished.mesh;
     let triangles: Vec<[Vec3; 3]> = mesh
@@ -513,30 +536,27 @@ fn the_finished_mesh_holds_all_remaining_material_and_reads_back_the_same() {
         }
     }
     assert!(checked > 15_000);
-    // On the same grid it reads back as the same upper bounds, now certain.
+    // On the same grid it reads back as the same stock, both its bounds: what
+    // the first run may have cut beside the slot stays uncertain.
     let back = MeshStockSpec::new(stock.spec().clone(), mesh.clone())
         .unwrap()
         .initial_stock(&never())
         .unwrap();
     for (a, b) in stock.cells().iter().zip(back.cells()) {
-        assert_eq!((b.lower_mm, b.upper_mm), (a.upper_mm, a.upper_mm));
+        assert_eq!((b.lower_mm, b.upper_mm), (a.lower_mm, a.upper_mm));
     }
 }
 
 #[test]
 fn a_finished_stock_turned_over_starts_the_second_setup() {
     let first = slotted();
-    let mesh = first.finished_mesh(&never()).unwrap().mesh;
+    let mesh = first
+        .finished_mesh(0., cut_within(), &never())
+        .unwrap()
+        .mesh;
     // Turn it over about X into the second setup's frame: y -> 20 - y,
     // z -> 10 - z (exact in floating point, orientation kept).
-    let turned = StockMesh::new(
-        mesh.vertices()
-            .iter()
-            .map(|v| [v[0], 20. - v[1], 10. - v[2]])
-            .collect(),
-        mesh.indices().to_vec(),
-    )
-    .unwrap();
+    let turned = turned_over(&mesh, 10.);
     let triangles: Vec<[Vec3; 3]> = turned
         .indices()
         .iter()
@@ -563,6 +583,141 @@ fn a_finished_stock_turned_over_starts_the_second_setup() {
             }
         }
     }
+}
+
+/// `block` with its whole top cut down to z 9 by one wide pass.
+fn faced(block: Stock) -> Stock {
+    let mut stock = block;
+    let mut wide = assembly();
+    wide.cutter.diameter_mm = 60.;
+    let m = Motion {
+        id: 1,
+        operation: "face".into(),
+        tool: wide.id.clone(),
+        kind: MoveKind::Cut,
+        curve: Curve::Line {
+            start: [-40., 10., 9.],
+            end: [60., 10., 9.],
+        },
+        feed_mm_min: Some(1000.),
+        axis: Default::default(),
+    };
+    let delta = stock
+        .preview_sweep(&wide.prepare().unwrap(), &m, 1., SweepOptions::default(), &never())
+        .unwrap();
+    stock.apply_delta(&delta).unwrap();
+    stock
+}
+
+#[test]
+fn a_face_cut_before_is_still_certain_when_the_stock_stands_on_it() {
+    // The faced top is known to the sweep's guard on each side, so once it is
+    // turned over the certain solid starts a hair above the possible one's
+    // bottom. That hair must not take all certain material away.
+    let first = faced(slotted());
+    let mesh = first
+        .finished_mesh(0., cut_within(), &never())
+        .unwrap()
+        .mesh;
+    let top = mesh.bounds()[1][2];
+    assert!((top - 9.).abs() < 0.01, "{top}");
+    let turned = turned_over(&mesh, top);
+    let spec = MeshStockSpec::from_mesh(turned.clone(), 0.25, 1 << 20).unwrap();
+    let second = spec.initial_stock(&never()).unwrap();
+    // The slot (Y 8..12, X 1..19) was cut from the side that is down now.
+    // Clear of it by more than a cell, all of the block; over its middle and
+    // over its edge, nothing certain, and all of it possible.
+    let [nx, _] = second.dimensions();
+    let at = |x: f64, y: f64| second.cells()[(y / 0.25) as usize * nx + (x / 0.25) as usize];
+    for (x, y) in [(0.3, 0.3), (10.1, 3.1), (19.6, 19.6)] {
+        let h = at(x, y);
+        assert_eq!((h.lower_mm, h.upper_mm), (top, top), "{x} {y}");
+    }
+    for (x, y) in [(10.1, 10.1), (10.1, 8.1), (10.1, 11.9)] {
+        let h = at(x, y);
+        assert_eq!((h.lower_mm, h.upper_mm), (0., top), "{x} {y}");
+    }
+    // Nothing the first run may have cut is claimed: the certain volume is no
+    // more than what it certainly left, but for the hair at the bottom.
+    let hair = 20. * 20. * mesh.certain().unwrap().1;
+    let left = first.volume().remaining_lower_mm3;
+    assert!(second.volume().remaining_lower_mm3 <= left + hair);
+    // Without its certain solid the same mesh would have claimed the slot's
+    // edge cells for the block's.
+    let alone = StockMesh::new(turned.vertices().to_vec(), turned.indices().to_vec()).unwrap();
+    let claimed = MeshStockSpec::from_mesh(alone, 0.25, 1 << 20)
+        .unwrap()
+        .initial_stock(&never())
+        .unwrap();
+    assert!(claimed.volume().remaining_lower_mm3 > second.volume().remaining_lower_mm3 + 1.);
+    // Turned back for a third setup, that hair is not claimed at the top: the
+    // certain solid starts it above the bottom it was not sure of.
+    let within = turned.certain().unwrap().1;
+    let again = second
+        .finished_mesh(within, cut_within(), &never())
+        .unwrap()
+        .mesh;
+    let (solid, _) = again.certain().unwrap();
+    assert!((solid.unwrap().bounds()[0][2] - within).abs() < 1e-12);
+    let third = MeshStockSpec::from_mesh(turned_over(&again, top), 0.25, 1 << 20)
+        .unwrap()
+        .initial_stock(&never())
+        .unwrap();
+    for (a, b) in first.cells().iter().zip(third.cells()) {
+        assert!(b.lower_mm <= a.lower_mm && b.upper_mm >= a.upper_mm);
+    }
+}
+
+#[test]
+fn a_certain_solid_goes_with_its_mesh_and_a_plain_mesh_is_written_as_before() {
+    let mesh = StockMesh::from_triangles(&box_triangles([0.; 3], [10.; 3])).unwrap();
+    let text = serde_json::to_string(&mesh).unwrap();
+    assert!(!text.contains("certain"), "{text}");
+    let small = StockMesh::from_triangles(&box_triangles([1., 1., 0.], [9., 9., 8.])).unwrap();
+    for solid in [Some(&small), None] {
+        let bounded = mesh.clone().with_certain(solid, 0.004).unwrap();
+        assert_ne!(bounded, mesh);
+        let text = serde_json::to_string(&bounded).unwrap();
+        let read: StockMesh = serde_json::from_str(&text).unwrap();
+        assert_eq!(read, bounded);
+        let stock = MeshStockSpec::from_mesh(read, 1., 1000)
+            .unwrap()
+            .initial_stock(&never())
+            .unwrap();
+        for (c, h) in stock.cells().iter().enumerate() {
+            let inner = (1..9).contains(&(c % 10)) && (1..9).contains(&(c / 10));
+            let lower = if inner && solid.is_some() { 8. } else { 0. };
+            assert_eq!((h.lower_mm, h.upper_mm), (lower, 10.), "cell {c}");
+        }
+    }
+    let e = small.with_certain(Some(&mesh), 0.).unwrap_err();
+    assert!(e.contains("reaches outside"), "{e}");
+}
+
+#[test]
+fn cells_of_one_height_in_a_row_are_one_face() {
+    // 400 x 300 cells with one pocket: a mesh of cells would have 480,000
+    // triangles. It is still the same closed solid.
+    let spec = grid([0.; 3], [100., 75., 10.], 0.25);
+    let cells: Vec<HeightBounds> = (0..400 * 300)
+        .map(|c| {
+            let pocket = (50..350).contains(&(c % 400)) && (100..200).contains(&(c / 400));
+            let z = if pocket { 4. } else { 10. };
+            HeightBounds {
+                lower_mm: z,
+                upper_mm: z,
+            }
+        })
+        .collect();
+    let mesh = height_field_mesh(&spec, &cells, &never()).unwrap();
+    assert!(mesh.indices().len() < 5000, "{}", mesh.indices().len());
+    let expected = 100. * 75. * 10. - 75. * 25. * 6.;
+    assert!((mesh.volume_mm3() - expected).abs() < 1e-6 * expected);
+    let back = MeshStockSpec::new(spec, mesh)
+        .unwrap()
+        .initial_stock(&never())
+        .unwrap();
+    assert_eq!(back.cells(), cells);
 }
 
 #[test]

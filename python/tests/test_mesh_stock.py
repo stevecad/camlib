@@ -191,7 +191,9 @@ class MeshStockTest(unittest.TestCase):
         again = run(StockSpec.from_mesh(mesh, 0.25))
         initial = memoryview(again["initial"]).cast("d")
         self.assertEqual(list(initial[1::2]), list(heights[1::2]))
-        self.assertEqual(list(initial[::2]), list(heights[1::2]))
+        # Both bounds: what the first run may have cut beside its walls is not
+        # certain again because it went through a mesh.
+        self.assertEqual(list(initial[::2]), list(heights[::2]))
         # Turn it over for the second setup: the pocket now opens downward,
         # so its columns are possible material up to the new top, never lost.
         turned = mesh.transformed(((1, 0, 0), (0, -1, 0), (0, 0, -1)), (0, 16, 6))
@@ -203,6 +205,67 @@ class MeshStockTest(unittest.TestCase):
         possible = sum(initial[1::2]) * 0.25 * 0.25
         self.assertAlmostEqual(possible, 24 * 16 * 6, places=6)
         self.assertLess(certain, real)
+
+    def test_a_finished_stock_is_bounded_from_both_sides(self):
+        first = run(StockSpec((0, 0, 0), (24, 16, 6), 0.25))["state"]
+        mesh = first.stock_mesh()
+        volume = first.volume()
+        self.assertAlmostEqual(mesh.certain.volume_mm3, volume["remaining_lower_mm3"], places=3)
+        self.assertLess(mesh.certain.volume_mm3, mesh.volume_mm3)
+        self.assertLess(mesh.certain_within_mm, 0.001)
+        # Turned over, the certain solid goes with it, and what the second setup
+        # holds for certain is inside it: checked by ray casting here.
+        turned = mesh.transformed(((1, 0, 0), (0, -1, 0), (0, 0, -1)), (0, 16, 6))
+        solid = list(turned.certain.triangles())
+        second = run(StockSpec.from_mesh(turned, 0.25))["state"]
+        heights = second.heights
+        rng = random.Random(9)
+        certain = 0
+        for _ in range(3000):
+            x, y, z = rng.uniform(0, 24), rng.uniform(0, 16), rng.uniform(0.001, 6)
+            i, j = int(x / second.dx), int(y / second.dy)
+            if min(x / second.dx - i, y / second.dy - j) < 1e-6:
+                continue
+            if z < heights[2 * (j * second.nx + i)] - 1e-9:
+                certain += 1
+                self.assertTrue(inside(solid, (x, y, z)), (x, y, z))
+        self.assertGreater(certain, 500)
+        # A mesh that is the stock is its own certain solid, and is written as before.
+        blank = StockMesh.from_triangles(stepped_blank())
+        self.assertIs(blank.certain, blank)
+        self.assertNotIn("certain", blank.to_dict())
+        nothing = blank.with_certain(None, 0.01)
+        self.assertIsNone(nothing.certain)
+        lowers = memoryview(run(StockSpec.from_mesh(nothing, 0.5))["initial"]).cast("d")[::2]
+        self.assertEqual(set(lowers), {0.0})
+        with self.assertRaisesRegex(ValueError, "within 0 to 1 mm"):
+            blank.with_certain(None, 2)
+        with self.assertRaisesRegex(TypeError, "certain solid"):
+            blank.with_certain("sure", 0)
+
+    def test_tri_dexel_stock_leaves_a_mesh_too(self):
+        from camlib.simulation import DexelStockSpec
+
+        plain = run(StockSpec((0, 0, 0), (24, 16, 6), 0.5))["state"]
+        t = tool()
+        with Simulation(
+            DexelStockSpec((0, 0, 0), (24, 16, 6), 0.5),
+            (t,),
+            operations=(rest_pocket(t),),
+            revision="mesh-stock-dexel",
+            initial_position_mm=(0, 0, 8),
+        ) as sim:
+            for _ in sim.run_operations():
+                pass
+            mesh = sim.state.stock_mesh()
+            heights = memoryview(bytes(sim.state.heights)).cast("d")
+        # The columns of its height view: at least what the rays hold, and no
+        # more than the block.
+        self.assertAlmostEqual(mesh.volume_mm3, sum(heights[1::2]) * 0.25, places=6)
+        self.assertLess(mesh.volume_mm3, 24 * 16 * 6)
+        self.assertGreaterEqual(mesh.volume_mm3, plain.volume()["remaining_lower_mm3"])
+        self.assertLessEqual(mesh.certain.volume_mm3, mesh.volume_mm3)
+        self.assertEqual(run(DexelStockSpec.from_mesh(mesh, 0.5))["state"].min_mm, (0, 0, 0))
 
     def test_bad_meshes_and_moves_are_refused(self):
         triangles = box_triangles((0, 0, 0), (10, 10, 10))

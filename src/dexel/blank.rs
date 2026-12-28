@@ -26,7 +26,9 @@ pub enum DexelBlank {
         point_mm: Vec3,
         radius_mm: f64,
     },
-    /// A closed solid inside the box, taken as it is.
+    /// A closed solid inside the box, taken as it is; one with its certain
+    /// solid beside it (`StockMesh::with_certain`, what a setup before left) is
+    /// possible material by the first and certain material by the second.
     Mesh { mesh: StockMesh },
 }
 
@@ -100,12 +102,37 @@ impl DexelBlank {
                     list
                 }
                 Self::Mesh { mesh } => {
-                    let triangles: Vec<[Vec3; 3]> = mesh
-                        .indices()
-                        .iter()
-                        .map(|t| t.map(|i| mesh.vertices()[i as usize]))
-                        .collect();
-                    material::solid_rays(spec, grid, a, &triangles, cancel)?
+                    let rays = |solid: &StockMesh| {
+                        let triangles: Vec<[Vec3; 3]> = solid
+                            .indices()
+                            .iter()
+                            .map(|t| t.map(|i| solid.vertices()[i as usize]))
+                            .collect();
+                        material::solid_rays(spec, grid, a, &triangles, cancel)
+                    };
+                    let mut spans = rays(mesh)?;
+                    if let Some((solid, within_mm)) = mesh.certain() {
+                        let own = match solid {
+                            Some(solid) => rays(&solid)?,
+                            None => vec![[vec![], vec![]]; spans.len()],
+                        };
+                        // A certain column that starts within `within_mm` of
+                        // the box's bottom starts on it, as on a height field
+                        // (`StockMesh::height_cells`): along Z only, where the
+                        // height view asks it.
+                        let from = spec.min_mm[2] + within_mm;
+                        for (ray, [mut certain, _]) in spans.iter_mut().zip(own) {
+                            if let Some(first) = certain.first_mut()
+                                && a == 2
+                                && first[0] <= from
+                                && first[1] > from
+                            {
+                                first[0] = first[0].min(spec.min_mm[2]);
+                            }
+                            ray[0] = certain;
+                        }
+                    }
+                    spans
                         .into_iter()
                         .map(|[certain, possible]| {
                             let possible = intersect(&possible, &whole);

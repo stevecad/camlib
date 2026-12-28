@@ -12,8 +12,12 @@
 //!
 //! The finished stock goes back out as a closed mesh of each cell's upper
 //! bound ([`Stock::finished_mesh`]). That mesh contains all the material that
-//! may remain, and is stated as approximate. The 3D stock model (#1) can return
-//! an exact mesh through the same interface.
+//! may remain, and is stated as approximate. Beside it goes the closed mesh of
+//! each cell's lower bound, the material that certainly remains
+//! ([`StockMesh::with_certain`]): one mesh can't bound the stock from both
+//! sides. The next setup's stock takes its upper bounds from the first and its
+//! lower bounds from the second, so it never holds less than may be there and
+//! never claims as certain what a setup before may have cut.
 use crate::{
     motion::Vec3,
     resources::check_memory,
@@ -34,7 +38,23 @@ pub const HEIGHT_FIELD_APPROXIMATION: &str = "approximate: the height-field stoc
 /// A stock solid as a closed, outward-oriented triangle mesh (mm), in the
 /// frame of the job it is given to. Clones share the geometry.
 #[derive(Clone, Debug)]
-pub struct StockMesh(Arc<MeshData>);
+pub struct StockMesh {
+    data: Arc<MeshData>,
+    /// None: the mesh is the stock exactly, so all of it is certainly there.
+    certain: Option<Certain>,
+}
+/// What is certainly material of a stock whose mesh holds all that may be.
+#[derive(Clone, Debug)]
+struct Certain {
+    /// None: nothing is.
+    solid: Option<Arc<MeshData>>,
+    /// How far apart the two solids' surfaces may be where the stock's surface
+    /// is decided (a cut face is known to the sweep's guard on each side). It
+    /// is used in one place only: a certain column that starts within this of
+    /// the grid's bottom plane counts as starting on it. The certain height
+    /// over it is still the certain solid's own.
+    within_mm: f64,
+}
 #[derive(Debug)]
 struct MeshData {
     vertices: Vec<Vec3>,
@@ -43,9 +63,19 @@ struct MeshData {
     volume_mm3: f64,
     digest: [u8; 32],
 }
+impl PartialEq for MeshData {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest
+    }
+}
 impl PartialEq for StockMesh {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0) || self.0.digest == other.0.digest
+        let same = match (&self.certain, &other.certain) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.within_mm == b.within_mm && a.solid == b.solid,
+            _ => false,
+        };
+        same && (Arc::ptr_eq(&self.data, &other.data) || self.data == other.data)
     }
 }
 
@@ -144,13 +174,54 @@ impl StockMesh {
                 hash.update(i.to_le_bytes());
             }
         }
-        Ok(Self(Arc::new(MeshData {
-            vertices,
-            indices,
-            bounds,
-            volume_mm3,
-            digest: hash.finalize().into(),
-        })))
+        Ok(Self {
+            data: Arc::new(MeshData {
+                vertices,
+                indices,
+                bounds,
+                volume_mm3,
+                digest: hash.finalize().into(),
+            }),
+            certain: None,
+        })
+    }
+    /// This mesh as the solid holding all the material that may be there, with
+    /// the solid that certainly is (`certain`, inside it; `None`: nothing is).
+    /// `within_mm`: how closely a surface both of them show is known, at most
+    /// 1 mm (twice the sweep tolerance for a cut face).
+    pub fn with_certain(self, certain: Option<&StockMesh>, within_mm: f64) -> Result<Self, String> {
+        if !within_mm.is_finite() || !(0. ..=1.).contains(&within_mm) {
+            return Err("a stock mesh's certain solid is known within 0 to 1 mm".into());
+        }
+        if let Some(solid) = certain {
+            let ([lo, hi], [a, b]) = (solid.bounds(), self.bounds());
+            // Two vertices turned by one rotation may round apart.
+            if (0..3).any(|k| lo[k] < a[k] - 1e-6 || hi[k] > b[k] + 1e-6) {
+                return Err(format!(
+                    "the stock's certain material (from {lo:?} to {hi:?}) reaches outside all that \
+                     may be there (from {a:?} to {b:?})"
+                ));
+            }
+        }
+        Ok(Self {
+            data: self.data,
+            certain: Some(Certain {
+                solid: certain.map(|c| c.data.clone()),
+                within_mm,
+            }),
+        })
+    }
+    /// The solid that is certainly material and how closely the surfaces are
+    /// known: `None` for a mesh that is the stock exactly, `Some((None, _))`
+    /// when nothing of it is certain.
+    pub fn certain(&self) -> Option<(Option<StockMesh>, f64)> {
+        self.certain.as_ref().map(|c| {
+            let solid = c.solid.as_ref().map(|data| Self {
+                data: data.clone(),
+                certain: None,
+            });
+            (solid, c.within_mm)
+        })
     }
     /// A mesh given as separate triangles (vertices matched by exact
     /// coordinates).
@@ -171,25 +242,27 @@ impl StockMesh {
         Self::new(vertices, indices)
     }
     pub fn vertices(&self) -> &[Vec3] {
-        &self.0.vertices
+        &self.data.vertices
     }
     pub fn indices(&self) -> &[[u32; 3]] {
-        &self.0.indices
+        &self.data.indices
     }
     /// Smallest and largest coordinates of the vertices.
     pub fn bounds(&self) -> [Vec3; 2] {
-        self.0.bounds
+        self.data.bounds
     }
     /// The enclosed volume.
     pub fn volume_mm3(&self) -> f64 {
-        self.0.volume_mm3
-    }
-    fn triangle(&self, t: usize) -> [Vec3; 3] {
-        self.0.indices[t].map(|i| self.0.vertices[i as usize])
+        self.data.volume_mm3
     }
 
     /// Conservative height bounds of this solid on `spec`'s grid (see the
     /// module documentation). The mesh must lie inside the grid's box.
+    ///
+    /// Each bound is read from the solid it is true of: no material over the
+    /// upper bound from the mesh of all that may be there, material up to the
+    /// lower bound from the certain solid (`with_certain`; the same mesh when
+    /// it is the stock exactly).
     pub(crate) fn height_cells(
         &self,
         spec: &StockSpec,
@@ -197,7 +270,78 @@ impl StockMesh {
     ) -> Result<Vec<HeightBounds>, String> {
         let (nx, ny, step) = spec.grid()?;
         let count = nx * ny;
-        check_memory(count as u128 * 40, "mesh stock conversion")?;
+        let solids = if self.certain.is_some() { 2 } else { 1 };
+        check_memory(count as u128 * 40 * solids, "mesh stock conversion")?;
+        let base = spec.min_mm[2];
+        let top = spec.max_mm[2];
+        let possible = self.data.columns(spec, base, cancel)?;
+        // From where a certain column counts as starting on the bottom plane.
+        let from = base + self.certain.as_ref().map_or(0., |c| c.within_mm);
+        let own = match &self.certain {
+            Some(Certain {
+                solid: Some(solid), ..
+            }) => Some(solid.columns(spec, from, cancel)?),
+            _ => None,
+        };
+        let certain = match &self.certain {
+            None => Some(&possible),
+            Some(_) => own.as_ref(),
+        };
+        let edge = |k: usize, i: usize| cell_edge(spec, [nx, ny], step, k, i);
+        let mut cells = Vec::with_capacity(count);
+        for c in 0..count {
+            if c % 65536 == 0 && cancel.is_cancelled() {
+                return Err("mesh stock conversion cancelled".into());
+            }
+            if possible.upper[c] == f64::NEG_INFINITY {
+                cells.push(HeightBounds {
+                    lower_mm: base,
+                    upper_mm: base,
+                });
+                continue;
+            }
+            let (i, j) = (c % nx, c / nx);
+            let area = (edge(0, i + 1) - edge(0, i)) * (edge(1, j + 1) - edge(1, j));
+            let upper_mm = possible.upper[c].clamp(base, top);
+            // Certain material from the bottom up: no surface inside the
+            // column between the bottom plane and `lowest`, so that open box
+            // is all solid or all empty; it is solid when facets on the
+            // bottom plane close it from below. Inside one such column the
+            // bottom covers all of it or none, so half the area decides.
+            let lower_mm = match certain {
+                Some(s) if s.lowest[c] > from && s.bottom_area[c] >= area / 2. => {
+                    s.lowest[c].min(upper_mm)
+                }
+                _ => base,
+            };
+            cells.push(HeightBounds { lower_mm, upper_mm });
+        }
+        Ok(cells)
+    }
+}
+
+/// What a solid's facets say over each cell of a grid: the highest and the
+/// lowest point of those over it that don't close it from below (infinite
+/// where there is none), and the area those that do cover.
+struct Columns {
+    upper: Vec<f64>,
+    lowest: Vec<f64>,
+    bottom_area: Vec<f64>,
+}
+impl MeshData {
+    fn triangle(&self, t: usize) -> [Vec3; 3] {
+        self.indices[t].map(|i| self.vertices[i as usize])
+    }
+    /// The solid's facets over `spec`'s cells. A flat facet at or below
+    /// `bottom` closes its columns from below.
+    fn columns(
+        &self,
+        spec: &StockSpec,
+        bottom: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Columns, String> {
+        let (nx, ny, step) = spec.grid()?;
+        let count = nx * ny;
         let base = spec.min_mm[2];
         let top = spec.max_mm[2];
         let edge = |k: usize, i: usize| cell_edge(spec, [nx, ny], step, k, i);
@@ -212,13 +356,13 @@ impl StockMesh {
             let b = ((hi - spec.min_mm[k]) / step[k]).floor() + 1.;
             (a.max(0.) as usize, b.clamp(0., (n - 1) as f64) as usize)
         };
-        for t in 0..self.0.indices.len() {
+        for t in 0..self.indices.len() {
             if t % 1024 == 0 && cancel.is_cancelled() {
                 return Err("mesh stock conversion cancelled".into());
             }
             let p = self.triangle(t);
             let flat = p[0][2] == p[1][2] && p[1][2] == p[2][2];
-            let on_bottom = flat && p[0][2] == base;
+            let on_bottom = flat && p[0][2] <= bottom;
             let pad = if flat { 0. } else { margin };
             let lo = [0, 1].map(|k| p.iter().map(|v| v[k]).fold(f64::INFINITY, f64::min));
             let hi = [0, 1].map(|k| p.iter().map(|v| v[k]).fold(f64::NEG_INFINITY, f64::max));
@@ -250,43 +394,38 @@ impl StockMesh {
                 }
             }
         }
-        let mut cells = Vec::with_capacity(count);
-        for c in 0..count {
-            if c % 65536 == 0 && cancel.is_cancelled() {
-                return Err("mesh stock conversion cancelled".into());
-            }
-            if upper[c] == f64::NEG_INFINITY {
-                cells.push(HeightBounds {
-                    lower_mm: base,
-                    upper_mm: base,
-                });
-                continue;
-            }
-            let (i, j) = (c % nx, c / nx);
-            let area = (edge(0, i + 1) - edge(0, i)) * (edge(1, j + 1) - edge(1, j));
-            let upper_mm = upper[c].clamp(base, top);
-            // Certain material from the bottom up: no surface inside the
-            // column between the bottom plane and `lowest`, so that open box
-            // is all solid or all empty; it is solid when facets on the
-            // bottom plane close it from below. Inside one such column the
-            // bottom covers all of it or none, so half the area decides.
-            let lower_mm = if lowest[c] > base && bottom_area[c] >= area / 2. {
-                lowest[c].min(upper_mm)
-            } else {
-                base
-            };
-            cells.push(HeightBounds { lower_mm, upper_mm });
-        }
-        Ok(cells)
+        Ok(Columns {
+            upper,
+            lowest,
+            bottom_area,
+        })
     }
 }
 
+/// A certain solid as it is written beside its mesh: no triangles when nothing
+/// is certain.
+#[derive(Serialize)]
+struct CertainWire<'a> {
+    vertices: &'a [Vec3],
+    indices: &'a [[u32; 3]],
+    within_mm: f64,
+}
 impl Serialize for StockMesh {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("StockMesh", 2)?;
-        state.serialize_field("vertices", &self.0.vertices)?;
-        state.serialize_field("indices", &self.0.indices)?;
+        let fields = 2 + usize::from(self.certain.is_some());
+        let mut state = serializer.serialize_struct("StockMesh", fields)?;
+        state.serialize_field("vertices", &self.data.vertices)?;
+        state.serialize_field("indices", &self.data.indices)?;
+        if let Some(c) = &self.certain {
+            let solid = c.solid.as_deref();
+            let wire = CertainWire {
+                vertices: solid.map_or(&[][..], |s| s.vertices.as_slice()),
+                indices: solid.map_or(&[][..], |s| s.indices.as_slice()),
+                within_mm: c.within_mm,
+            };
+            state.serialize_field("certain", &wire)?;
+        }
         state.end()
     }
 }
@@ -298,22 +437,33 @@ impl<'de> Deserialize<'de> for StockMesh {
             triangles: Option<Vec<[Vec3; 3]>>,
             vertices: Option<Vec<Vec3>>,
             indices: Option<Vec<[u32; 3]>>,
+            certain: Option<Inner>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Inner {
+            vertices: Vec<Vec3>,
+            indices: Vec<[u32; 3]>,
+            within_mm: f64,
         }
         use serde::de::Error;
-        match Wire::deserialize(deserializer)? {
-            Wire {
-                triangles: Some(triangles),
-                vertices: None,
-                indices: None,
-            } => Self::from_triangles(&triangles),
-            Wire {
-                triangles: None,
-                vertices: Some(vertices),
-                indices: Some(indices),
-            } => Self::new(vertices, indices),
+        let wire = Wire::deserialize(deserializer)?;
+        let mesh = match (wire.triangles, wire.vertices, wire.indices) {
+            (Some(triangles), None, None) => Self::from_triangles(&triangles),
+            (None, Some(vertices), Some(indices)) => Self::new(vertices, indices),
             _ => Err("a stock mesh needs triangles, or vertices and indices".into()),
         }
-        .map_err(D::Error::custom)
+        .map_err(D::Error::custom)?;
+        let Some(inner) = wire.certain else {
+            return Ok(mesh);
+        };
+        let solid = if inner.vertices.is_empty() && inner.indices.is_empty() {
+            None
+        } else {
+            Some(Self::new(inner.vertices, inner.indices).map_err(D::Error::custom)?)
+        };
+        mesh.with_certain(solid.as_ref(), inner.within_mm)
+            .map_err(D::Error::custom)
     }
 }
 
@@ -423,22 +573,93 @@ impl Stock {
     /// The stock as a closed mesh of each cell's upper bound (no material
     /// above it): a column from the stock's bottom up to that bound. It
     /// contains all the material that may remain and is approximate
-    /// ([`HEIGHT_FIELD_APPROXIMATION`]). Refused when no material is left.
-    pub fn finished_mesh(&self, cancel: &impl CancelSignal) -> Result<FinishedStock, String> {
+    /// ([`HEIGHT_FIELD_APPROXIMATION`]); beside it goes the solid of each
+    /// cell's lower bound, what certainly remains. Refused when no material is
+    /// left.
+    ///
+    /// `bottom_within_mm`: how closely the stock's own bottom is known (0 for a
+    /// box; `within_mm` of the certain solid of a mesh the run started from).
+    /// `cut_within_mm`: how closely a cut face is (twice the sweep tolerance).
+    pub fn finished_mesh(
+        &self,
+        bottom_within_mm: f64,
+        cut_within_mm: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<FinishedStock, String> {
+        let within = [bottom_within_mm, cut_within_mm];
         Ok(FinishedStock {
-            mesh: height_field_mesh(self.spec(), self.cells(), cancel)?,
+            mesh: bounded_mesh(self.spec(), self.cells(), within, cancel)?,
             approximation: Some(HEIGHT_FIELD_APPROXIMATION),
         })
     }
 }
 
+/// [`height_field_mesh`] with [`certain_mesh`] beside it. `within`: how closely
+/// the stock's bottom and a cut face are known ([`Stock::finished_mesh`]).
+fn bounded_mesh(
+    spec: &StockSpec,
+    cells: &[HeightBounds],
+    within: [f64; 2],
+    cancel: &impl CancelSignal,
+) -> Result<StockMesh, String> {
+    let certain = certain_mesh(spec, cells, within[0], cancel)?;
+    height_field_mesh(spec, cells, cancel)?
+        .with_certain(certain.as_ref(), within[0].max(within[1]))
+}
+
 /// The closed mesh of a height field's upper bounds (see
 /// [`Stock::finished_mesh`]). Neighbouring cells share their vertices exactly
 /// (no T-junctions), so the mesh passes [`StockMesh::new`]'s checks, and read
-/// back on the same grid it gives the same upper bounds.
+/// back on the same grid it gives the same upper bounds. Cells of one height
+/// beside each other in a row are one face, so its size follows the shape of
+/// the stock and not the number of its cells.
 pub fn height_field_mesh(
     spec: &StockSpec,
     cells: &[HeightBounds],
+    cancel: &impl CancelSignal,
+) -> Result<StockMesh, String> {
+    columns_mesh(spec, cells, spec.min_mm[2], cancel)
+}
+
+/// The closed mesh of a height field's lower bounds: the material that is
+/// certainly there, inside [`height_field_mesh`]'s. `None` when none is.
+/// `bottom_within_mm`: how closely the stock's bottom is known. The columns
+/// start that much over it, so a face the stock before was turned over on
+/// isn't claimed to the last hair when it is turned back.
+pub fn certain_mesh(
+    spec: &StockSpec,
+    cells: &[HeightBounds],
+    bottom_within_mm: f64,
+    cancel: &impl CancelSignal,
+) -> Result<Option<StockMesh>, String> {
+    if !(0. ..=1.).contains(&bottom_within_mm) {
+        return Err("a stock's bottom is known within 0 to 1 mm".into());
+    }
+    let base = spec.min_mm[2];
+    let bottom = base + bottom_within_mm;
+    let solid: Vec<HeightBounds> = cells
+        .iter()
+        .map(|c| {
+            let top = if c.lower_mm > bottom { c.lower_mm } else { base };
+            HeightBounds {
+                lower_mm: top,
+                upper_mm: top,
+            }
+        })
+        .collect();
+    if solid.iter().all(|c| c.upper_mm <= base) {
+        return Ok(None);
+    }
+    columns_mesh(spec, &solid, bottom, cancel).map(Some)
+}
+
+/// The closed mesh of a solid column over each cell, from `bottom` up to the
+/// cell's upper bound; a cell at the grid's bottom plane has none. Every other
+/// height is above `bottom`.
+fn columns_mesh(
+    spec: &StockSpec,
+    cells: &[HeightBounds],
+    bottom: f64,
     cancel: &impl CancelSignal,
 ) -> Result<StockMesh, String> {
     let (nx, ny, step) = spec.grid()?;
@@ -453,11 +674,40 @@ pub fn height_field_mesh(
             cells[j as usize * nx + i as usize].upper_mm.max(base)
         }
     };
-    let solid = cells.iter().filter(|c| c.upper_mm > base).count();
-    if solid == 0 {
+    if cells.iter().all(|c| c.upper_mm <= base) {
         return Err("the stock holds no material, so it has no mesh".into());
     }
-    check_memory(solid as u128 * 600, "stock mesh")?;
+    // Where each row's height changes, its two ends included: between two of
+    // these its cells are one height.
+    let breaks: Vec<Vec<usize>> = (0..ny)
+        .map(|j| {
+            (0..=nx)
+                .filter(|&i| {
+                    let (i, j) = (i as isize, j as isize);
+                    i == 0 || i == nx as isize || height(i - 1, j) != height(i, j)
+                })
+                .collect()
+        })
+        .collect();
+    // The vertices of each grid line between two rows: where either of them
+    // changes. The faces of both rows and the walls between them use all of
+    // these, so none has a vertex on another's edge.
+    let lines: Vec<Vec<usize>> = (0..=ny)
+        .map(|g| {
+            let mut line: Vec<usize> = vec![];
+            if g > 0 {
+                line.extend(&breaks[g - 1]);
+            }
+            if g < ny {
+                line.extend(&breaks[g]);
+            }
+            line.sort_unstable();
+            line.dedup();
+            line
+        })
+        .collect();
+    let points: usize = lines.iter().map(Vec::len).sum();
+    check_memory(points as u128 * 600, "stock mesh")?;
     let mut lookup: HashMap<(u32, u32, u64), u32> = HashMap::new();
     let mut vertices: Vec<Vec3> = Vec::new();
     let mut indices: Vec<[u32; 3]> = Vec::new();
@@ -468,77 +718,107 @@ pub fn height_field_mesh(
                 vertices.push([
                     cell_edge(spec, [nx, ny], step, 0, gi),
                     cell_edge(spec, [nx, ny], step, 1, gj),
-                    z,
+                    if z == base { bottom } else { z },
                 ]);
                 (vertices.len() - 1) as u32
             })
     };
-    // Heights of the (up to) four cells around grid vertex (gi, gj).
-    let around = |gi: usize, gj: usize| {
+    // A wall's vertical side at a grid vertex: every height met there (of the
+    // up to four cells around it), so the walls meeting at the vertex share
+    // their vertices.
+    let chain = |gi: usize, gj: usize, lo: f64, hi: f64| {
         let (gi, gj) = (gi as isize, gj as isize);
-        [
+        let mut zs: Vec<f64> = [
             height(gi - 1, gj - 1),
             height(gi, gj - 1),
             height(gi - 1, gj),
             height(gi, gj),
         ]
-    };
-    // A wall's vertical side at a grid vertex: every height met there, so
-    // the walls meeting at the vertex share their vertices.
-    let chain = |gi: usize, gj: usize, lo: f64, hi: f64| {
-        let mut zs: Vec<f64> = around(gi, gj)
-            .into_iter()
-            .filter(|z| *z > lo && *z < hi)
-            .collect();
+        .into_iter()
+        .filter(|z| *z > lo && *z < hi)
+        .collect();
         zs.push(lo);
         zs.push(hi);
         zs.sort_by(f64::total_cmp);
         zs.dedup();
         zs
     };
-    for j in 0..ny {
+    // The walls: their bottom-left and bottom-right grid vertices seen from
+    // outside (so they face outward), and their heights.
+    let mut walls: Vec<([usize; 2], [usize; 2], [f64; 2])> = Vec::new();
+    for (j, row) in breaks.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err("stock mesh cancelled".into());
         }
-        for i in 0..nx {
-            let z = height(i as isize, j as isize);
+        for run in row.windows(2) {
+            let (i0, i1) = (run[0], run[1]);
+            let z = height(i0 as isize, j as isize);
             if z <= base {
                 continue;
             }
-            let t = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)].map(|(a, b)| vertex(a, b, z));
-            indices.extend([[t[0], t[1], t[2]], [t[0], t[2], t[3]]]);
-            let b =
-                [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)].map(|(a, b)| vertex(a, b, base));
-            indices.extend([[b[0], b[2], b[1]], [b[0], b[3], b[2]]]);
-            // Sides: neighbour offset, then the bottom-left and bottom-right
-            // grid vertices seen from outside (so the wall faces outward).
-            let sides = [
-                ((1, 0), (i + 1, j), (i + 1, j + 1)),
-                ((-1, 0), (i, j + 1), (i, j)),
-                ((0, 1), (i + 1, j + 1), (i, j + 1)),
-                ((0, -1), (i, j), (i + 1, j)),
-            ];
-            for ((di, dj), left, right) in sides {
-                let low = height(i as isize + di, j as isize + dj);
-                if low >= z {
-                    continue;
-                }
-                let lz = chain(left.0, left.1, low, z);
-                let rz = chain(right.0, right.1, low, z);
-                let l: Vec<u32> = lz.iter().map(|h| vertex(left.0, left.1, *h)).collect();
-                let r: Vec<u32> = rz.iter().map(|h| vertex(right.0, right.1, *h)).collect();
-                // Zip the two vertical chains (each triangle has vertices on
-                // both sides, so none is degenerate).
-                let (mut a, mut c) = (0, 0);
-                while a + 1 < l.len() || c + 1 < r.len() {
-                    if c + 1 < r.len() && (a + 1 == l.len() || rz[c + 1] <= lz[a + 1]) {
-                        indices.push([l[a], r[c], r[c + 1]]);
-                        c += 1;
-                    } else {
-                        indices.push([l[a], r[c], l[a + 1]]);
-                        a += 1;
-                    }
-                }
+            // The run's top and bottom faces, zipped between the vertices of
+            // the two grid lines beside its row (each triangle has vertices on
+            // both, so none is degenerate).
+            let within = |line: &[usize]| -> Vec<usize> {
+                line.iter()
+                    .copied()
+                    .filter(|g| (i0..=i1).contains(g))
+                    .collect()
+            };
+            let (near, far) = (within(&lines[j]), within(&lines[j + 1]));
+            let (mut a, mut c) = (0, 0);
+            while a + 1 < near.len() || c + 1 < far.len() {
+                let t = if c + 1 < far.len() && (a + 1 == near.len() || far[c + 1] <= near[a + 1]) {
+                    c += 1;
+                    [(near[a], j), (far[c], j + 1), (far[c - 1], j + 1)]
+                } else {
+                    a += 1;
+                    [(near[a - 1], j), (near[a], j), (far[c], j + 1)]
+                };
+                indices.push(t.map(|(gi, gj)| vertex(gi, gj, z)));
+                let [p, q, r] = t.map(|(gi, gj)| vertex(gi, gj, base));
+                indices.push([p, r, q]);
+            }
+            let low = height(i1 as isize, j as isize);
+            if low < z {
+                walls.push(([i1, j], [i1, j + 1], [low, z]));
+            }
+            let low = height(i0 as isize - 1, j as isize);
+            if low < z {
+                walls.push(([i0, j + 1], [i0, j], [low, z]));
+            }
+        }
+    }
+    for (g, line) in lines.iter().enumerate() {
+        for run in line.windows(2) {
+            let (i0, i1) = (run[0], run[1]);
+            let before = height(i0 as isize, g as isize - 1);
+            let after = height(i0 as isize, g as isize);
+            if before > after {
+                walls.push(([i1, g], [i0, g], [after, before]));
+            } else if after > before {
+                walls.push(([i0, g], [i1, g], [before, after]));
+            }
+        }
+    }
+    for (n, &(left, right, [low, z])) in walls.iter().enumerate() {
+        if n % 65536 == 0 && cancel.is_cancelled() {
+            return Err("stock mesh cancelled".into());
+        }
+        let lz = chain(left[0], left[1], low, z);
+        let rz = chain(right[0], right[1], low, z);
+        let l: Vec<u32> = lz.iter().map(|h| vertex(left[0], left[1], *h)).collect();
+        let r: Vec<u32> = rz.iter().map(|h| vertex(right[0], right[1], *h)).collect();
+        // Zip the two vertical chains (each triangle has vertices on both
+        // sides, so none is degenerate).
+        let (mut a, mut c) = (0, 0);
+        while a + 1 < l.len() || c + 1 < r.len() {
+            if c + 1 < r.len() && (a + 1 == l.len() || rz[c + 1] <= lz[a + 1]) {
+                indices.push([l[a], r[c], r[c + 1]]);
+                c += 1;
+            } else {
+                indices.push([l[a], r[c], l[a + 1]]);
+                a += 1;
             }
         }
     }
@@ -581,8 +861,11 @@ pub(crate) fn clip(triangle: [Vec3; 3], rect: [f64; 4]) -> Vec<Vec3> {
             let cross = |a: Vec3, b: Vec3| -> Vec3 {
                 let t = ((value - a[axis]) / (b[axis] - a[axis])).clamp(0., 1.);
                 let mut point = [0.; 3];
+                // Between the edge's own ends, whatever the rounding: a point
+                // of an edge on a cell's side stays on it.
                 for m in 0..3 {
-                    point[m] = a[m] + t * (b[m] - a[m]);
+                    point[m] =
+                        (a[m] + t * (b[m] - a[m])).clamp(a[m].min(b[m]), a[m].max(b[m]));
                 }
                 point[axis] = value;
                 point
@@ -650,11 +933,13 @@ pub fn initialise_stock(
     Ok(())
 }
 
-/// [`height_field_mesh`] of a height buffer (lower, upper pairs) on the grid
-/// given as JSON.
+/// The closed mesh of a height buffer (lower, upper pairs) on the grid given
+/// as JSON, with its certain solid. `within`: how closely the stock's bottom
+/// and a cut face are known ([`Stock::finished_mesh`]).
 pub fn buffer_mesh(
     buffer: &impl crate::buffers::HeightRead,
     grid_json: &str,
+    within: [f64; 2],
     cancel: &impl CancelSignal,
 ) -> Result<StockMesh, String> {
     let spec: StockSpec = serde_json::from_str(grid_json).map_err(|e| e.to_string())?;
@@ -677,7 +962,7 @@ pub fn buffer_mesh(
     }) {
         return Err("height buffer holds invalid stock bounds".into());
     }
-    height_field_mesh(&spec, &cells, cancel)
+    bounded_mesh(&spec, &cells, within, cancel)
 }
 
 /// A mesh from little-endian f64 vertex coordinates (x, y, z per vertex)

@@ -328,9 +328,13 @@ second_stock = StockSpec.from_mesh(turned, cell_size_mm=0.25)
 That mesh is **approximate**: each cell is a solid column up to the highest
 material that may remain over it. It contains all the material that may
 remain, plus anything below it in each column and up to one cell of removed
-material beside walls. It is conservative stock for a later setup, not a
-measured part. Read back on the same grid (rough, heat treat, finish), it gives
-the same stock again.
+material beside walls. Beside it, `finished.certain` is the solid of what
+certainly remains, and it turns and moves with the mesh. A stock made from the
+two never holds less than may be there, which is what collision and contact
+checks read, and never claims as certain what the earlier setup may have cut,
+which is what comparing with the part reads. It is conservative stock for a
+later setup, not a measured part. Read back on the same grid (rough, heat
+treat, finish), it gives the same stock again.
 
 Turn the part with the same rotation and offset. A setup whose part (its
 `MaterialCheck` target) does not lie within its stock is refused before any

@@ -863,6 +863,39 @@ fn a_blank_given_as_a_mesh_is_that_solid_with_its_undercuts() {
 }
 
 #[test]
+fn a_blank_with_its_certain_solid_is_bounded_by_both() {
+    use camlib::stock_mesh::StockMesh;
+    let plain = spec([0., 0., 0.], [12., 9., 7.], 0.5);
+    let solid = |lo, hi| StockMesh::from_triangles(&shell(lo, hi, true)).unwrap();
+    // All that may be there is the box; what certainly is ends 2 mm short of
+    // its X end and starts a hair over its bottom (a face cut before).
+    let within = 0.004;
+    let all = solid(plain.min_mm, plain.max_mm);
+    let sure = solid([0., 0., 0.003], [10., 9., 7.]);
+    let given = |certain: Option<&StockMesh>| {
+        let mesh = all.clone().with_certain(certain, within).unwrap();
+        let blank = Some(DexelBlank::Mesh { mesh });
+        DexelStock::new(DexelStockSpec { blank, ..plain.clone() }).unwrap()
+    };
+    let stock = given(Some(&sure));
+    let full = DexelStock::new(plain.clone()).unwrap();
+    for a in 0..3 {
+        for (r, f) in stock.rays(a).iter().zip(full.rays(a)) {
+            assert_eq!(r.possible, f.possible);
+        }
+    }
+    let [nx, _] = stock.view().dimensions();
+    for (c, h) in stock.view().cells().iter().enumerate() {
+        let lower = if c % nx < 20 { 7. } else { 0. };
+        assert_eq!((h.lower_mm, h.upper_mm), (lower, 7.), "cell {c}");
+    }
+    // With nothing certain, all of it is only possible.
+    let none = given(None);
+    assert!((0..3).all(|a| none.rays(a).iter().all(|r| r.certain.is_empty())));
+    assert_eq!(none.view().cells()[0].upper_mm, 7.);
+}
+
+#[test]
 fn a_blank_goes_with_the_run_and_a_box_is_written_as_before() {
     use camlib::stream::RunStockSpec;
     let mut s = spec([0., -5., -5.], [20., 5., 5.], 0.5);

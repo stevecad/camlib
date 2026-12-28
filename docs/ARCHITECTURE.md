@@ -172,8 +172,19 @@ can say clear, violation or uncertain honestly.
   where no other surface lies between the grid's bottom plane and that height
   and facets on that plane close the column from below. Undercuts and voids
   become possible material. `Stock::finished_mesh` returns the closed mesh of
-  each cell's upper bound, without T-junctions, which reads back on the same
-  grid as the same bounds; it is approximate (`HEIGHT_FIELD_APPROXIMATION`).
+  each cell's upper bound, without T-junctions, and beside it the closed mesh of
+  each cell's lower bound (`StockMesh::with_certain`): together they read back
+  on the same grid as the same bounds. One mesh alone can't: the upper bounds'
+  mesh, taken for the stock itself, made material an earlier setup may have cut
+  certain in the next. A later setup's cell takes its upper bound from the first
+  and its lower bound from the second. A cut face is known to the sweep's guard
+  on each side, so on a stock standing on one the certain solid starts a hair
+  over the possible one's bottom; `within_mm` says how much, and a certain column
+  starting within it counts as starting on the bottom plane. Only that plane is
+  read so, never a height; and the certain solid a run gives back starts that much
+  over the bottom, so turning the stock again never claims the hair as a height.
+  The mesh is approximate (`HEIGHT_FIELD_APPROXIMATION`). Cells of one height
+  beside each other in a row are one face, so its size follows the shape.
   Beside the cells, a natively committed flat cut leaves a record of the
   column it emptied (path, cutter radius, floor). Whole cells cannot show
   that a tool body as wide as the cutter fits where the cutter has been, so
