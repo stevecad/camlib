@@ -203,9 +203,18 @@ impl TurnToolChange {
             .iter()
             .find(|t| t.tool.id == tool)
             .ok_or_else(|| format!("tool change to an undeclared tool {tool:?}"))?;
-        let offset = setting.carriage_to_tip_mm.ok_or_else(|| {
+        self.stated_offset(tool, setting.carriage_to_tip_mm, "TurnToolSetting")
+    }
+    /// The offset a `holder` of `tool` states, or a refusal naming the tool.
+    pub(crate) fn stated_offset(
+        &self,
+        tool: &str,
+        stated: Option<[f64; 2]>,
+        holder: &str,
+    ) -> Result<[f64; 2], String> {
+        let offset = stated.ok_or_else(|| {
             format!(
-                "tool {tool:?} has no carriage_to_tip_mm: a {} tool change places each tool by its offset from the carriage reference (radius, z), and camlib assumes none; declare TurnToolSetting(carriage_to_tip_mm=...) for it",
+                "tool {tool:?} has no carriage_to_tip_mm: a {} tool change places each tool by its offset from the carriage reference (radius, z), and camlib assumes none; declare {holder}(carriage_to_tip_mm=...) for it",
                 self.name()
             )
         })?;
@@ -224,6 +233,27 @@ impl TurnToolChange {
         tools: &[TurnToolSetting],
         operations: &[TurnOperation],
     ) -> Result<(), String> {
+        self.validate_values()?;
+        match self {
+            Self::TipKept => {}
+            Self::CarriageKeptWithin { .. } => {
+                let used: Vec<(&str, [f64; 2])> = tools
+                    .iter()
+                    .filter(|t| operations.iter().any(|op| op.tool() == t.tool.id))
+                    .filter_map(|t| Some((t.tool.id.as_str(), t.carriage_to_tip_mm?)))
+                    .collect();
+                self.validate_bound(&used)?;
+            }
+            Self::CarriageKept | Self::MachinePosition { .. } => {
+                for op in operations {
+                    self.offset(tools, op.tool())?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// A stated position is finite, and a stated bound two distances.
+    pub(crate) fn validate_values(&self) -> Result<(), String> {
         if let Self::MachinePosition { position_mm } = self
             && !position_mm.iter().all(|v| v.is_finite() && v.abs() <= 1e6)
         {
@@ -231,22 +261,21 @@ impl TurnToolChange {
                 "the machine_position tool change needs a finite position_mm (radius, z), not {position_mm:?}"
             ));
         }
-        if let Self::CarriageKeptWithin { tip_within_mm } = self {
-            if !tip_within_mm
+        if let Self::CarriageKeptWithin { tip_within_mm } = self
+            && !tip_within_mm
                 .iter()
                 .all(|v| v.is_finite() && (0. ..=1e6).contains(v))
-            {
-                return Err(format!(
-                    "the carriage_kept tool change's tip_within_mm must be two finite distances in millimetres, not negative (radius, z): how far any tool's tip can be from any other's on the tool post, not {tip_within_mm:?}"
-                ));
-            }
-            // No offset is read. Offsets that are declared all the same must
-            // not contradict the bound: it would then be false for these tools.
-            let used: Vec<(&str, [f64; 2])> = tools
-                .iter()
-                .filter(|t| operations.iter().any(|op| op.tool() == t.tool.id))
-                .filter_map(|t| Some((t.tool.id.as_str(), t.carriage_to_tip_mm?)))
-                .collect();
+        {
+            return Err(format!(
+                "the carriage_kept tool change's tip_within_mm must be two finite distances in millimetres, not negative (radius, z): how far any tool's tip can be from any other's on the tool post, not {tip_within_mm:?}"
+            ));
+        }
+        Ok(())
+    }
+    /// A stated bound reads no offset. The offsets `used` tools declare all
+    /// the same must not contradict it: it would then be false for them.
+    pub(crate) fn validate_bound(&self, used: &[(&str, [f64; 2])]) -> Result<(), String> {
+        if let Self::CarriageKeptWithin { tip_within_mm } = self {
             for (i, (a, oa)) in used.iter().enumerate() {
                 for (b, ob) in &used[i + 1..] {
                     let apart = [(oa[0] - ob[0]).abs(), (oa[1] - ob[1]).abs()];
@@ -259,14 +288,34 @@ impl TurnToolChange {
                     }
                 }
             }
-            return Ok(());
-        }
-        if !self.is_tip_kept() {
-            for op in operations {
-                self.offset(tools, op.tool())?;
-            }
         }
         Ok(())
+    }
+
+    /// Where the T word that puts the tool with the offset `new` in place of
+    /// the one with `old`, whose controlled point stopped at `at`, finds the
+    /// new one's: the program's next block takes it on by rapid. None where
+    /// the change itself brings it to where the program goes on
+    /// (`TipKept`). Only the offsets the mode reads are asked for.
+    pub(crate) fn finds(
+        &self,
+        at: [f64; 2],
+        old: impl FnOnce() -> Result<[f64; 2], String>,
+        new: impl FnOnce() -> Result<[f64; 2], String>,
+    ) -> Result<Option<Found>, String> {
+        let (from, within) = match self {
+            Self::TipKept => return Ok(None),
+            Self::CarriageKept => {
+                let (old, new) = (old()?, new()?);
+                (std::array::from_fn(|k| at[k] - old[k] + new[k]), None)
+            }
+            Self::MachinePosition { position_mm } => {
+                let new = new()?;
+                (std::array::from_fn(|k| position_mm[k] + new[k]), None)
+            }
+            Self::CarriageKeptWithin { tip_within_mm } => (at, Some(*tip_within_mm)),
+        };
+        Ok(Some(Found { from, within }))
     }
 
     /// The controlled point of `tool` ([radius, z]) after a change to it.
@@ -299,7 +348,7 @@ impl TurnToolChange {
                     return Ok(position);
                 };
                 let old = self.offset(tools, previous)?;
-                Ok([position[0] - old[0] + new[0], position[1] - old[1] + new[1]])
+                Ok(std::array::from_fn(|k| position[k] - old[k] + new[k]))
             }
             Self::MachinePosition { position_mm } => {
                 let new = self.offset(tools, tool)?;
@@ -743,22 +792,54 @@ pub struct TurningJob {
     pub tool_change: TurnToolChange,
 }
 
+/// Where a tool change finds the new tool's controlled point, [radius, z]:
+/// exactly, or anywhere `within` this bound of it (`TurnToolChange::finds`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Found {
+    pub from: [f64; 2],
+    pub within: Option<[f64; 2]>,
+}
+
+impl Found {
+    /// The corners ([radius, z]) of everywhere the new tool's point can be
+    /// from its T word to the end of its rapid to `to` (`regroup_region`).
+    pub(crate) fn region(&self, to: [f64; 2]) -> [[f64; 2]; 4] {
+        regroup_region(self.from, self.within.unwrap_or_default(), to)
+    }
+    /// In words, after where the tool before it stopped was named.
+    pub(crate) fn place(&self) -> String {
+        let [r, z] = self.from;
+        match self.within {
+            Some([dr, dz]) => {
+                format!("within radius ±{dr} mm, z ±{dz} mm (tip_within_mm) of there")
+            }
+            None => format!(
+                "at radius {r}, z {z}, by the difference of the two tools' carriage_to_tip_mm"
+            ),
+        }
+    }
+    /// What besides a place further from the work would help.
+    pub(crate) fn fix(&self) -> &'static str {
+        match self.within {
+            Some(_) => "state a smaller tip_within_mm if every tool on the tool post is within it",
+            None => "check the tools' carriage_to_tip_mm",
+        }
+    }
+}
+
 /// Where the program's first tool is when the program is run again for the
 /// next part (`TurningJob::run_again`).
 pub(crate) struct RunAgain<'a> {
     /// The program's last tool, put away with its point at the start position.
     last: &'a str,
-    /// Where the first tool's point then is, [radius, z]: exactly, or
-    /// anywhere `within` this bound of it.
-    from: [f64; 2],
-    within: Option<[f64; 2]>,
+    /// Where the first tool's point then is.
+    found: Found,
 }
 
 impl RunAgain<'_> {
-    /// The corners ([radius, z]) of everywhere the first tool's point can be
-    /// from its T word to the end of its rapid to `to` (`regroup_region`).
+    /// `Found::region`.
     pub(crate) fn region(&self, to: [f64; 2]) -> [[f64; 2]; 4] {
-        regroup_region(self.from, self.within.unwrap_or_default(), to)
+        self.found.region(to)
     }
 }
 
@@ -780,23 +861,14 @@ impl TurningJob {
         else {
             return Ok(None);
         };
-        let start = self.initial_position_mm;
-        let parked = self.tool_change.park(&self.tools, start, last)?;
-        Ok(match self.tool_change {
-            TurnToolChange::TipKept | TurnToolChange::MachinePosition { .. } => None,
-            TurnToolChange::CarriageKept => Some(RunAgain {
-                last,
-                from: self
-                    .tool_change
-                    .tip_after(&self.tools, start, first, parked, Some(last))?,
-                within: None,
-            }),
-            TurnToolChange::CarriageKeptWithin { tip_within_mm } => Some(RunAgain {
-                last,
-                from: parked,
-                within: Some(tip_within_mm),
-            }),
-        })
+        let change = &self.tool_change;
+        if let TurnToolChange::MachinePosition { .. } = change {
+            return Ok(None);
+        }
+        let parked = change.park(&self.tools, self.initial_position_mm, last)?;
+        let offset = |tool| change.offset(&self.tools, tool);
+        let found = change.finds(parked, || offset(last), || offset(first))?;
+        Ok(found.map(|found| RunAgain { last, found }))
     }
 }
 
@@ -1891,17 +1963,7 @@ impl Planner<'_> {
         let mut unchanged = report.clone();
         self.stand_over(tool, op, &corners, &mut unchanged).map_err(|error| {
             let what = met(op, &error);
-            let [r, z] = again.from;
-            let (place, fix) = match again.within {
-                Some([dr, dz]) => (
-                    format!("within radius ±{dr} mm, z ±{dz} mm (tip_within_mm) of there"),
-                    "state a smaller tip_within_mm if every tool on the tool post is within it",
-                ),
-                None => (
-                    format!("at radius {r}, z {z}, by the difference of the two tools' carriage_to_tip_mm"),
-                    "check the tools' carriage_to_tip_mm",
-                ),
-            };
+            let (place, fix) = (again.found.place(), again.found.fix());
             format!(
                 "{op}: run again for the next part, the program's first tool {:?} is not clear on its way to the start position: {what}. The run before put {:?} away at the start position (radius {}, z {}), and the first T word keeps the carriage there, so the tip of {:?} is then {place}. The tool, insert and holder, is checked everywhere from there to the start position, against the new bar, the part and the chuck. Start further from the work (the setup's initial_position_mm), or {fix}",
                 tool.id, again.last, to[0], to[1], tool.id

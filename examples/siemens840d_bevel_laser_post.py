@@ -39,6 +39,7 @@ import re
 
 from camlib.motion import Beam, BeamPower, BeamStart, Dwell, HeightControl
 from camlib.multiaxis_post import _Row, post_setups
+from camlib.post import _event_data
 from bevel_head_post import LaserBevelEngine, _BeamWatch, laser_control
 from siemens840d_rotary_post import Siemens840DRotaryDecoder, Siemens840DRotaryPost, define_machine, rotary_words
 
@@ -179,6 +180,13 @@ def _text(value):
 class Siemens840DLaserEngine(LaserBevelEngine):
     """The laser's bevel engine for a control whose power word belongs to the block after it."""
 
+    def _begin_setup(self, program, setup, row):
+        # The clearance control moves the head by the transformation, which a sheet no edge of which leans is otherwise
+        # cut without.
+        if setup.mode in (None, 'joints') and any(_event_data(e)['kind'] == 'height_control' for e in program.events):
+            setup = replace(setup, mode='tool_centre_point')
+        return super()._begin_setup(program, setup, row)
+
     def _cut_whole(self, waiting, run):
         self.post.sensing = any(isinstance(e, HeightControl) for e in run)
         yield from super()._cut_whole(waiting, run)
@@ -195,6 +203,13 @@ class Siemens840DLaserEngine(LaserBevelEngine):
 
     def _pose_block(self, out):
         super()._pose_block(out)
+        self._hold_power()
+
+    def _fixed(self, motion):
+        super()._fixed(motion)
+        self._hold_power()
+
+    def _hold_power(self):
         if not self.decoder.blocks or not self.decoder.rpm:
             return
         read = self.decoder.power
@@ -282,11 +297,19 @@ class Siemens840DLaserBevelPost(Siemens840DRotaryPost):
     def on_height_control(self, event):
         self.emit(f'CLC_GAIN={int(event.on)}')
 
-    def on_straight(self, rapid, axes, values, rotary, feed):
+    def _change_power(self):
         power, self.next_power = self.next_power, None
         if power is not None:
             self.emit('WHEN TRUE DO ' + self._power(power))
+
+    def on_straight(self, rapid, axes, values, rotary, feed):
+        self._change_power()
         super().on_straight(rapid, axes, values, rotary, feed)
+
+    def on_motion(self, motion):
+        # An arc of an upright cut.
+        self._change_power()
+        super().on_motion(motion)
 
 
 class Siemens840DLaserBevelDecoder(_BeamWatch, Siemens840DRotaryDecoder):
@@ -413,7 +436,7 @@ class Siemens840DLaserBevelDecoder(_BeamWatch, Siemens840DRotaryDecoder):
         self.power = percent
         if with_next:
             # A block without a path movement would run it, and stop there.
-            self._next = (r'G1 .*', 'the power that changes with the next block needs a cut there', False)
+            self._next = (r'G[123] .*', 'the power that changes with the next block needs a cut there', False)
         return []
 
     def _clearance(self, body):
@@ -453,9 +476,16 @@ class Siemens840DLaserBevelDecoder(_BeamWatch, Siemens840DRotaryDecoder):
             return []
         return None
 
-    def straight(self, rapid, machine, values, angles, context):
+    def _in_path_mode(self):
         if self.rpm and not self.smooth:
             raise ValueError('NC cuts in exact stop: the beam would stand still at every block end (G642 first)')
+
+    def _placed(self, motion, context):
+        self._in_path_mode()
+        return super()._placed(motion, context)
+
+    def straight(self, rapid, machine, values, angles, context):
+        self._in_path_mode()
         if not self.rpm and self.smooth:
             raise ValueError('NC moves to where the beam fires out of exact stop (G60 first)')
         if not self.rpm and self.clearance is not None:

@@ -39,7 +39,9 @@ Premises (declared, not checked on the machine):
 - The live spindle is ``live_spindle_number`` ([TRAJ] SPINDLES), with an index encoder if it taps.
 - ``live_orient`` needs the live spindle's orientation wired in HAL (M19 waits for spindle.N.is-oriented) and says where
   the bar's edge points at that angle, which depends on how the bar is set.
-- G43 changes the offsets and moves nothing, so the new tool's X and Z are said in full after it.
+- G43 changes the offsets and moves nothing, so the new tool's X and Z are said in full after it. Where M6 leaves the
+  turret is the configuration's: it stands, or with [EMCIO] TOOL_CHANGE_POSITION or TOOL_CHANGE_AT_G30 goes to a place
+  of its own (docs/src/config/ini-config.adoc). The job says which (``MillTurnJob(tool_change=...)``), or a crash_model.
 - A G0 with several axes is one coordinated line (emccanon.cc 1038-1062).
 """
 

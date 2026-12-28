@@ -33,7 +33,7 @@ pub(crate) fn point(p: Vec3) -> bool {
     p.into_iter().all(|v| v.is_finite() && v.abs() <= 1e6)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Solid {
     Box {

@@ -837,6 +837,17 @@ fn uncached<C: CancelSignal>(
             Some(Some(motion)) => producer.over_the_work(motion)?,
             _ => None,
         };
+        let over = match over {
+            None if changed && !leans && producer.changed_beside_the_work() => {
+                match goes_first(producer, &make_from, cancel) {
+                    Some(to) => {
+                        producer.over_from_the_changer(operation.id(), operation.tool(), to)?
+                    }
+                    None => None,
+                }
+            }
+            over => over,
+        };
         meter.report(plan.progress())?;
         send(&encode_operation_control(
             &manifest,
@@ -995,6 +1006,32 @@ fn plan_from_its_point(
         return Err(refusal);
     }
     make(point)
+}
+/// Where the operation whose tool was just changed goes over the work first,
+/// when it comes down to its clearance height before that: from plans made for
+/// a look, of their first move only (the next needs it made). None where it
+/// goes over at the height it stands at, or has no such moves; what stops a
+/// plan is then said by the operation's own.
+fn goes_first<C: CancelSignal>(
+    producer: &mut StreamProducer,
+    make_from: &impl Fn(&mut StreamProducer, Vec3) -> Result<OperationPlan, String>,
+    cancel: &C,
+) -> Option<[f64; 2]> {
+    let from = producer.position();
+    let mut first = |from: Vec3| {
+        let mut plan = make_from(producer, from).ok()?;
+        let motion = plan.next_motion_with_stock(producer.stock().ok()?, cancel);
+        let motion = motion.ok()??;
+        let straight = matches!(motion.curve, crate::motion::Curve::Line { .. });
+        (motion.kind.is_rapid() && motion.axis.is_fixed() && straight)
+            .then(|| motion.curve.end())
+    };
+    let down = first(from)?;
+    if down[..2] != from[..2] || down[2] >= from[2] {
+        return None;
+    }
+    let over = first(down)?;
+    (over[2] == down[2] && over[..2] != down[..2]).then_some([over[0], over[1]])
 }
 /// The events a plan made again (`plan_from_its_point`) has due before its
 /// first move, without those the operation `sent` already: with no way to its

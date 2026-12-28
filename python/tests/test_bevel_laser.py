@@ -130,6 +130,9 @@ def planned(name):
         return cut(stadium(), (BevelOn.all(bevel),), pass_order=order), SHEET
     if name == "slug falls":
         return countersunk(), ((0, 0, 0), (130, 120, THICKNESS))
+    if name.startswith("upright"):
+        followed = "all" if name == "upright followed" else "off"
+        return cut(rectangle().parts, test_bevel.upright(), height_control=followed), ((0, 0, 0), (72, 56, THICKNESS))
     heights = {"mixed": "off", "straight": "straight", "all": "all"}
     return rectangle(height_control=heights[name]), ((0, 0, 0), (72, 56, THICKNESS))
 
@@ -508,6 +511,35 @@ class OneFiring(unittest.TestCase):
                         nearest["straight"] = min(nearest.get("straight", math.inf), abs(x - 36) - 20)
                 self.assertAlmostEqual(nearest["bevel"], AT30 / 2 + KEPT, delta=0.004)
                 self.assertAlmostEqual(nearest["straight"], UPRIGHT / 2 + KEPT, delta=0.004)
+
+    def test_a_sheet_that_leans_nowhere_is_cut_as_it_was_planned(self):
+        switches = {"linuxcnc": ("M3 S1", "M5"), "siemens": ("$A_OUT[1]=1", "$A_OUT[1]=0")}
+        for control, (_, machine, post, read, _) in MACHINES.items():
+            with self.subTest(control):
+                setups = programs(control, "upright")[1]
+                plan = test_bevel.planned_path(setups[0][0])
+                self.assertTrue(any(centre is not None for _, _, centre, _ in plan))
+                done = post(setups, machine())
+                path = test_bevel.upright_path(done.text, *switches[control])
+                far = max(test_bevel.farthest(path, plan), test_bevel.farthest(plan, path))
+                self.assertLess(far, 0.01)
+                self.assertTrue(any(centre is not None for _, _, centre, _ in path))
+                self.assertEqual(read(done.text)[1], [[60, True, 0.5]])
+
+    def test_the_height_is_followed_all_round_a_sheet_that_leans_nowhere(self):
+        lines = heads.post_linuxcnc_laser_bevel(
+            programs("linuxcnc", "upright followed")[1], linuxcnc(height_output=2, height_sensor_max_tilt_deg=5)
+        ).lines
+        self.assertIn("M62 P2", lines)
+        self.assertNotIn("M428", lines)
+        # The clearance control moves the head by the transformation: it is on before that is.
+        setups = programs("siemens", "upright followed")[1]
+        done = sinumerik.post_siemens_laser_bevel(setups, siemens(clearance=CLEARANCE))
+        self.assertLess(done.lines.index("TRAORI"), done.lines.index("CLC(3)"))
+        self.assertIn("CLC_GAIN=1", done.lines)
+        path = test_bevel.upright_path(done.text, "$A_OUT[1]=1", "$A_OUT[1]=0")
+        plan = test_bevel.planned_path(setups[0][0])
+        self.assertLess(max(test_bevel.farthest(path, plan), test_bevel.farthest(plan, path)), 0.01)
 
     def test_a_plasma_supply_is_told_what_it_cannot_do(self):
         words = heads.linuxcnc_words(

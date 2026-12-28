@@ -191,15 +191,21 @@ class CrashModel:
 @dataclass(frozen=True)
 class LiveTool:
     """A driven tool: its assembly, the turret's tool and offset number, and how it stands: ``"radial"`` (across the
-    spindle, for the diameter) or ``"axial"`` (along it, for the face)."""
+    spindle, for the diameter) or ``"axial"`` (along it, for the face). ``carriage_to_tip_mm``: its tip from the
+    turret's reference point, (radius, z), as ``TurnToolSetting.carriage_to_tip_mm`` is a lathe tool's; only a
+    ``tool_change`` that places tools by it asks for it."""
 
     tool: object
     number: int
     offset: int
     station: str
+    carriage_to_tip_mm: tuple | None = None
 
     def to_dict(self):
-        return dict(tool=self.tool.to_dict(), number=self.number, offset=self.offset, station=self.station)
+        out = dict(tool=self.tool.to_dict(), number=self.number, offset=self.offset, station=self.station)
+        if self.carriage_to_tip_mm is not None:
+            out["carriage_to_tip_mm"] = _turning._radius_z(self.carriage_to_tip_mm, "carriage_to_tip_mm")
+        return out
 
 
 @dataclass(frozen=True)
@@ -387,6 +393,13 @@ class MillTurnJob:
     ``tool_change_position_mm``, (radius, z) as well, is where every tool is parked for its change, for an index of C
     and for the change between turning and milling: a place the whole turret is clear at. None: the start position.
 
+    ``tool_change`` (``camlib.turning.TurnToolChange``) is what the machine does at a change, for turning and live tools
+    alike: a new tool's tip is not where the last one's was, and is checked from there to where the program takes it.
+    ``carriage_kept(tip_within_mm=(radius, z))``: the turret turns where it stands, and no tool's tip is further than
+    that from any other's. ``carriage_kept()``: the same, from each tool's ``carriage_to_tip_mm``.
+    ``machine_position(radius_mm, z_mm)``: the control takes the turret there for every change. None: not stated; a
+    program with more than one tool is then posted only with a ``crash_model``, whose calibrated tools say it.
+
     ``crash_model`` (:class:`CrashModel`) is the lathe itself, with its turret: every move, index and change is then
     checked against it, as planned and again as posted.
 
@@ -412,6 +425,7 @@ class MillTurnJob:
     max_gouge_tests: int = 1_000_000
     tool_change_position_mm: tuple | None = None
     crash_model: CrashModel | None = None
+    tool_change: object | None = None
 
     def to_dict(self):
         operations = []
@@ -425,7 +439,9 @@ class MillTurnJob:
                     f"{getattr(op, 'id', op)!r}: a mill-turn operation is a Turn* operation, Mill(operation, place) or "
                     "CentrelinePasses"
                 )
-        turning = self.turning.to_dict(self.tools, ())
+        if self.tool_change is not None and not isinstance(self.tool_change, _turning.TurnToolChange):
+            raise TypeError("tool_change is a camlib.turning.TurnToolChange")
+        turning = self.turning.to_dict(self.tools, (), self.tool_change)
         turning.update(
             id=self.id,
             stock=self.stock.to_dict(),
@@ -552,6 +568,9 @@ class MillTurnMachine:
     # Fine boring with a live tool: the angle word that stops its spindle, and where the bar's edge points then, in
     # degrees in the operation's own plane (on the diameter 90 is along the spindle). A premise of how the bar is set.
     live_orient: tuple | None = None
+    # Whether a tool change turns the turret where it stands (True), or the control takes it to a place of its own first
+    # (False). None: the control's configuration decides, and the job's tool_change alone says it.
+    tool_change_in_place: bool | None = None
 
     post = None
     decoder = None
@@ -1162,7 +1181,7 @@ class MillTurnDecoder:
                 f"the path that was checked runs through it: {line!r}"
             )
         start, c0 = tuple(self.at), self.c
-        # A new tool's first move may start anywhere its offsets put it; the change position is safe all round.
+        # A new tool's first move starts where its offsets put it: the replay checks it from there (tool_change).
         placing = bool(self.unplaced)
         end, c1 = self.targets(values)
         if self.unplaced:
@@ -1562,6 +1581,47 @@ def _listed(curve):
     return {k: list(v) if isinstance(v, tuple) else v for k, v in curve.items()}
 
 
+def _check_tool_change(plan, machine):
+    """The job says where a change leaves each new tool, and what it says is what this control does.
+
+    Every post writes a rapid of X and Z after a tool change, from wherever the new tool's tip then is. That way is
+    checked by the job's ``tool_change`` (from each tool's offset or within a bound), or on its ``crash_model``, whose
+    turret turns where it stands with every tool at its calibrated place. With neither nothing has shown it clear."""
+    job, in_place = plan.job, machine.tool_change_in_place
+    changes = (e["event"] for e in plan.events if e["kind"] == "program")
+    tools = list(dict.fromkeys(e["tool"] for e in changes if e["kind"] == "tool_change"))
+    stated = None if job.tool_change is None else job.tool_change.mode
+    kept = "TurnToolChange.carriage_kept(tip_within_mm=(radius, z)), or carriage_kept() with each carriage_to_tip_mm"
+    fixed = "TurnToolChange.machine_position(radius_mm, z_mm) with each carriage_to_tip_mm"
+    if stated == "carriage_kept" and in_place is False:
+        raise ValueError(
+            "the job's tools are changed where the turret stands (TurnToolChange.carriage_kept), but this machine "
+            f"takes it to a place of its own (tool_change_in_place=False): give MillTurnJob(tool_change={fixed})"
+        )
+    if stated == "machine_position" and in_place:
+        raise ValueError(
+            "the job's tools are changed at a machine position (TurnToolChange.machine_position), but this machine "
+            f"turns the turret where it stands: give MillTurnJob(tool_change={kept}), or tool_change_in_place=False where "
+            "the control is set to go to a tool change position first"
+        )
+    if len(tools) < 2 or stated in ("carriage_kept", "machine_position"):
+        return
+    if in_place is False:
+        raise ValueError(
+            "this machine takes the turret to a place of its own for each tool change (tool_change_in_place=False), "
+            f"and each new tool comes from there to where the program goes on: give MillTurnJob(tool_change={fixed})"
+        )
+    if job.crash_model is not None or stated == "tip_kept" and in_place is None:
+        return
+    raise ValueError(
+        f"the job changes tools ({', '.join(tools)}), and a new tool's tip is not where the last one's was: nothing "
+        f"says where, so its way to where the program goes on was not checked. Give MillTurnJob(tool_change={kept}) "
+        "where the turret turns where it stands"
+        + ("" if in_place else f", {fixed} where the control takes it to a place of its own")
+        + ", or a crash_model"
+    )
+
+
 def post_mill_turn(plan, machine, *, cancel=None):
     """Write ``plan`` for ``machine``, read it back and run what was read.
 
@@ -1573,6 +1633,7 @@ def post_mill_turn(plan, machine, *, cancel=None):
         raise ValueError("the machine's axes are not the ones the job was planned for")
     if type(machine).post is None or type(machine).decoder is None:
         raise ValueError("use a machine of a mill-turn dialect (examples/linuxcnc_millturn_post.py)")
+    _check_tool_change(plan, machine)
     writer = type(machine).post(machine, plan)
     r, z = plan.job.initial_position_mm
     writer.settled((r, 0.0, z))

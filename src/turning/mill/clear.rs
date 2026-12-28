@@ -20,6 +20,17 @@ pub(super) struct Piece {
     pub h: [f64; 2],
     pub r: f64,
 }
+impl Piece {
+    /// Its shape seen along the lathe's Y, (z, r) from the tip.
+    pub fn along_y(&self, station: Station) -> Vec<[f64; 2]> {
+        let (h, across) = (self.h, [-self.r, self.r]);
+        let (z, r) = match station {
+            Station::Radial => (across, h),
+            Station::Axial => (h, across),
+        };
+        vec![[z[0], r[0]], [z[1], r[0]], [z[1], r[1]], [z[0], r[1]]]
+    }
+}
 
 /// A cylinder about the spindle.
 #[derive(Clone, Debug)]

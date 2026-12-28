@@ -199,11 +199,6 @@ fn gauge_error(t: &ToolCalibration) -> [Vec3; 2] {
     let g = gauge(t);
     [sub(t.gauge_offset_min_mm, g), sub(t.gauge_offset_max_mm, g)]
 }
-fn interval_scaled(v: Vec3, r: [Vec3; 2]) -> [Vec3; 2] {
-    std::array::from_fn(|s| {
-        std::array::from_fn(|k| v[k] * r[if v[k] >= 0. { s } else { 1 - s }][k])
-    })
-}
 fn interval_add(a: [Vec3; 2], b: [Vec3; 2]) -> [Vec3; 2] {
     [add(a[0], b[0]), add(a[1], b[1])]
 }

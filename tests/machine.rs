@@ -1,5 +1,19 @@
 //! Synthetic physical machine declarations; no production machine defaults.
-use camlib::{machine::*, motion::*, stock::*, stream::*, tool::*, verification::Status};
+use camlib::{
+    machine::*,
+    motion::*,
+    stock::*,
+    stream::*,
+    tool::*,
+    turning::{
+        body::{InsertBody, ToolBody},
+        ops::{TurnSetup, TurnToolChange, TurnToolSetting},
+        profile::TurnProfile,
+        stock::{TurnSide, TurnStockSpec},
+        tool::{Hand, Holder, Insert, TurningTool},
+    },
+    verification::Status,
+};
 use serde_json::json;
 use std::sync::atomic::AtomicBool;
 
@@ -1469,6 +1483,387 @@ fn an_end_above_everything_is_asked_for_only_where_the_spindle_reaches_it() {
     assert!(text.contains("travel ends below"), "{text}");
     assert!(text.contains("xy_mm=(120, 105)"), "{text}");
 }
+
+/// The work offset is known to 0.05 in Y. A block takes the tool to X-20, and
+/// its change then goes over to X20 and back at the level of a clamp `gap`
+/// beside the holder (radius 3). What the route found of it.
+fn beside_on_a_change(mount: Mount, gap: f64) -> Vec<Finding> {
+    let mut m = model();
+    (m.work_error_min_mm, m.work_error_max_mm) = ([0., -0.05, 0.], [0., 0.05, 0.]);
+    m.options.spatial_resolution_mm = 0.002;
+    fixture(&mut m, [-2., 3. + gap, 48.], [2., 8., 52.]);
+    m.bodies.last_mut().unwrap().mount = mount;
+    let route = m.tool_change_routes.get_mut("t1").unwrap();
+    route.before_index_mm = vec![[Some(20.), None, None]];
+    route.after_index_mm = vec![[Some(-20.), None, None]];
+    let mut s = session(m);
+    let there = [-20., 0., 35.];
+    s.event(motion(there, true), 0, &NEVER).unwrap();
+    let change = Event::ToolChange {
+        tool: "t1".into(),
+        number: 1,
+        length_register: 1,
+        position_after_mm: there,
+    };
+    s.event(change, 1, &NEVER).unwrap();
+    let r = s.finish(1, &NEVER).unwrap();
+    let on_route = |f: &&Finding| f.route.as_ref().is_some_and(|r| r.starts_with("tool_change"));
+    r.findings.iter().filter(on_route).cloned().collect()
+}
+
+/// The words put Y where the change begins, so it is off by the offset's
+/// error, beside a post of the machine. A clamp on the work is off with it.
+#[test]
+fn a_route_from_a_work_position_carries_the_offset_s_error() {
+    assert!(!beside_on_a_change(Mount::Fixed, 0.04).is_empty());
+    assert!(beside_on_a_change(Mount::Fixed, 0.06).is_empty());
+    assert!(beside_on_a_change(Mount::Workpiece, 0.01).is_empty());
+}
+
+/// "t1" is 25 long to 0.05, and its change to "t2" moves nothing. The spindle
+/// is where the length of "t1" put it until a block names Z, so "t2" may be
+/// 0.05 lower than its place on the way over a clamp there.
+#[test]
+fn a_tool_begins_where_the_length_of_the_one_before_it_put_the_spindle() {
+    let run = |gap: f64| {
+        let mut m = model();
+        m.options.spatial_resolution_mm = 0.002;
+        fixture(&mut m, [-2., -2., 20.], [2., 2., 35. - gap]);
+        m.bodies.last_mut().unwrap().mount = Mount::Workpiece;
+        let mut t2 = m.tools[0].clone();
+        (t2.tool, t2.length_register) = ("t2".into(), 2);
+        m.tools.push(t2);
+        m.tools[0].gauge_offset_min_mm[2] = 24.95;
+        m.tools[0].gauge_offset_max_mm[2] = 25.05;
+        let route = m.tool_change_routes["t1"].clone();
+        m.tool_change_routes.insert("t2".into(), route);
+        let mut tools = manifest();
+        let mut second = tools.tools[0].clone();
+        second.id = "t2".into();
+        tools.tools.push(second);
+        tools.initial_position_mm = [-20., 0., 35.];
+        m.initial_axes_mm = [-20., 0., 60.];
+        let mut d = definition(&m);
+        let table = d["machine"]["tools"].as_array_mut().unwrap();
+        table.push(json!({"tool": "t2", "length_register": 2}));
+        let mut s = Session::new(m, tools, &d, &NEVER).unwrap();
+        let go = |id, tool: &str, start, end| Event::Motion {
+            motion: Motion {
+                id,
+                operation: "move".into(),
+                tool: tool.into(),
+                kind: MoveKind::Rapid,
+                curve: Curve::Line { start, end },
+                feed_mm_min: None,
+                axis: Default::default(),
+            },
+        };
+        let (a, b, c) = ([-20., 0., 35.], [-10., 0., 35.], [20., 0., 35.]);
+        let change = Event::ToolChange {
+            tool: "t2".into(),
+            number: 2,
+            length_register: 2,
+            position_after_mm: b,
+        };
+        for (k, event) in [go(1, "t1", a, b), change, go(2, "t2", b, c)].into_iter().enumerate() {
+            s.event(event, k, &NEVER).unwrap();
+        }
+        s.finish(2, &NEVER).unwrap().status
+    };
+    assert_eq!(run(0.04), Status::Uncertain);
+    assert_eq!(run(0.06), Status::Clear);
+}
+
+// A lathe with a crash model, run again.
+
+/// An outside turning tool: from its tip, 0.8 in nose radius, the shank goes
+/// 100 out along X.
+fn outside_tool(id: &str, number: u32, carriage_to_tip_mm: [f64; 2]) -> TurnToolSetting {
+    let insert = Insert::iso_turning(80., 95., 12., 0.8).unwrap();
+    let holder = Holder::rectangle(&insert, 0.8, TurnSide::Outer, 20., 100., 0.).unwrap();
+    TurnToolSetting {
+        tool: TurningTool {
+            id: id.into(),
+            insert,
+            nose_radius_mm: 0.8,
+            side: TurnSide::Outer,
+            hand: Hand::Right,
+            holder,
+            body: Some(ToolBody {
+                insert: Some(InsertBody {
+                    insert_thickness_mm: 3.,
+                    insert_clearance_deg: 7.,
+                    rake_deg: 0.,
+                    inclination_deg: 0.,
+                    edge_deg: 5.,
+                    curved_for_diameter_mm: None,
+                    blade_clearance: None,
+                    size_tolerance: None,
+                }),
+                holder_y_mm: [-10., 2.],
+                bar_axis_y_mm: 0.,
+                solid_bar: None,
+                model: None,
+            }),
+        },
+        number,
+        offset: number,
+        carriage_to_tip_mm: Some(carriage_to_tip_mm),
+    }
+}
+/// The second run of a lathe program that begins with "one" and ends with
+/// "two", the first run being clear. The start is (radius 40, z 20) before a
+/// bar of radius 20 with its front at z 2, and the turret's reference point
+/// is 60 out and 40 toward the tailstock from the tip of "one", 60 out and
+/// `two` from that of "two". The turret stays where it is at a change, so
+/// "one" puts it at machine X100 Z60 and "two", parked at the end, at X100
+/// Z(20 + two). A slide carries the turret, 30 to 34 behind the reference.
+fn lathe_run_again(two: f64, rapid_mode: RapidMode, extra: &[(&str, Vec3, Vec3)]) -> Vec<Finding> {
+    lathe_run_again_with(two, rapid_mode, extra, 0.)
+}
+/// The same, with the envelope of the change to "two" `reach` longer toward
+/// the chuck than that of the change to "one".
+fn lathe_run_again_with(
+    two: f64,
+    rapid_mode: RapidMode,
+    extra: &[(&str, Vec3, Vec3)],
+    reach: f64,
+) -> Vec<Finding> {
+    let (start, bar) = ([40., 0., 20.], (-60., 2., 20.));
+    let facing = |id: &str, tool: &str| {
+        serde_json::from_value(json!({"kind": "face", "id": id, "tool": tool, "z_mm": 0.,
+            "stepdown_mm": 1., "feed_mm_rev": 0.1, "rpm": 1000.}))
+        .unwrap()
+    };
+    let setup = TurnSetup {
+        part: TurnProfile {
+            points: vec![[0., 0., 0.], [15., 0., 0.], [15., -40., 0.]],
+        },
+        bore: None,
+        chuck_z_mm: -55.,
+        grip: None,
+        tools: vec![
+            outside_tool("one", 1, [-60., -40.]),
+            outside_tool("two", 2, [-60., -two]),
+        ],
+        operations: vec![facing("first", "one"), facing("second", "two")],
+        clearance_mm: 2.,
+        tolerance_mm: 1e-3,
+        feed_per_rev: false,
+        face_grooves: vec![],
+        controlled_point: Default::default(),
+        tool_change: TurnToolChange::CarriageKept,
+    };
+    let mut lathe = model();
+    lathe.id = "synthetic-lathe".into();
+    lathe.process = Process::Turning;
+    lathe.axes = std::array::from_fn(|k| Axis {
+        drive: if k == 1 { Drive::Fixed } else { Drive::Head },
+        min_mm: if k == 1 { 0. } else { -300. },
+        max_mm: if k == 1 { 0. } else { 300. },
+    });
+    lathe.initial_axes_mm = [100., 0., 60.];
+    lathe.initial_tool = Some("one".into());
+    lathe.rapid_mode = rapid_mode;
+    lathe.tools = [("one", 1, 40.), ("two", 2, two)]
+        .map(|(tool, length_register, z)| ToolCalibration {
+            tool: tool.into(),
+            length_register,
+            body_solids: vec![],
+            gauge_offset_min_mm: [60., 0., z],
+            gauge_offset_max_mm: [60., 0., z],
+        })
+        .into();
+    let body = |id: &str, component: &str, mount, lo, hi| Body {
+        id: id.into(),
+        component: component.into(),
+        mount,
+        solids: vec![box_(lo, hi)],
+        indexed_solids: Default::default(),
+    };
+    lathe.bodies = vec![
+        body("chuck", "chuck", Mount::Fixed, [-30., -30., -90.], [30., 30., -61.]),
+        body("turret", "turret", Mount::Head, [-5., -15., -2.], [25., 15., 2.]),
+        body("slide", "auxiliary", Mount::Head, [-5., -5., 30.], [5., 5., 34.]),
+    ];
+    for (id, lo, hi) in extra {
+        (lathe.bodies).push(body(id, "tailstock", Mount::Fixed, *lo, *hi));
+    }
+    lathe.absent_components = ["other_tools", "tailstock", "quill", "steady_rest", "bed", "enclosure"]
+        .into_iter()
+        .filter(|c| extra.is_empty() || *c != "tailstock")
+        .map(|c| (c.to_string(), "synthetic lathe without one".to_string()))
+        .collect();
+    lathe.allowed_contacts = ["turret", "slide"]
+        .map(|b| AllowedContact {
+            bodies: [b.into(), "@tool".into()],
+            reason: "carries it".into(),
+            min_contact_mm2: None,
+        })
+        .into();
+    let route = |reach: f64| ToolRoute {
+        reference: "synthetic complete indexing envelope".into(),
+        before_index_mm: vec![],
+        index_envelopes: vec![box_([-75., -20., -60. - reach], [60., 20., 22.])],
+        replaces: vec!["@tool".into(), "turret".into()],
+        after_index_mm: vec![],
+    };
+    lathe.tool_change_routes = [("one", 0.), ("two", reach)]
+        .map(|(tool, reach)| (tool.to_string(), route(reach)))
+        .into();
+    let definition = json!({"machine": {
+        "frame": WorkFrame::identity(), "work_to_machine": lathe.work_to_machine, "work_offset": 1,
+        "tools": [{"tool": "one", "length_register": 1}, {"tool": "two", "length_register": 2}],
+        "dialect": {"axes": ["X", "Y", "Z"], "parentheses_comments": true, "x_diameter": true,
+            "tool_change": "lathe_t",
+            "commands": [{"effect": "rapid", "code": "G0"}, {"effect": "linear", "code": "G1"}]},
+    }});
+    let manifest = StreamManifest {
+        stock: RunStockSpec::Turn(TurnStockSpec {
+            version: 1,
+            units: "mm".into(),
+            z_min_mm: bar.0,
+            z_max_mm: bar.1,
+            outer_radius_mm: bar.2,
+            bore_radius_mm: 0.,
+            cell_mm: 0.5,
+            max_cells: 10_000,
+            sections: vec![],
+        }),
+        tools: setup.proxy_tools(),
+        initial_position_mm: start,
+        turning: Some(setup),
+        ..manifest()
+    };
+
+    // "one" steps aside and back; "two" goes round by X120 to the start.
+    let (mut lines, mut checked) = (vec![], vec![]);
+    let mut record = |blocks: &[&str], motion: Option<Motion>, change: Option<Event>| {
+        let first = lines.len() + 1;
+        for text in blocks {
+            lines.push(camlib::post::Line {
+                number: lines.len() + 1,
+                event_index: Some(checked.len()),
+                operation: None,
+                motion_id: None,
+                text: (*text).into(),
+                holds_axes: false,
+            });
+        }
+        checked.push(camlib::post::Checked {
+            event_index: checked.len(),
+            line_interval: [first, lines.len()],
+            motion,
+            deviation_bound_mm: None,
+            control_effects: change.map(|e| vec![e]),
+            cycle_event_index: None,
+            opens_cycle: false,
+            seconds: None,
+            axis_move: None,
+            machine_mm: None,
+            offset_turns: None,
+        });
+    };
+    let change = |tool: &str, number, position_after_mm| Event::ToolChange {
+        tool: tool.into(),
+        number,
+        length_register: number,
+        position_after_mm,
+    };
+    let mut id = 0;
+    let mut go = |operation: &str, tool: &str, start: Vec3, end: Vec3| {
+        id += 1;
+        Some(Motion {
+            id,
+            operation: operation.into(),
+            tool: tool.into(),
+            kind: MoveKind::Rapid,
+            curve: Curve::Line { start, end },
+            feed_mm_min: None,
+            axis: Default::default(),
+        })
+    };
+    let aside = [45., 0., 20.];
+    record(&["T0101", "G0 X80 Z20"], None, Some(change("one", 1, start)));
+    record(&["G0 X90"], go("first", "one", start, aside), None);
+    record(&["G0 X80"], go("first", "one", aside, start), None);
+    // The turret stands, so the new tip is off by the two offsets.
+    let there = [40., 0., 60. - two];
+    let (out, along) = ([60., 0., there[2]], [60., 0., 20.]);
+    record(&["T0202"], None, Some(change("two", 2, there)));
+    let mut moves = 4;
+    record(&["G0 X120"], go("second", "two", there, out), None);
+    if there[2] == 20. {
+        moves -= 1;
+    } else {
+        record(&["G0 Z20"], go("second", "two", out, along), None);
+    }
+    record(&["G0 X80"], go("second", "two", along, start), None);
+    let mut s = Session::new(lathe, manifest, &definition, &NEVER).unwrap();
+    s.chunk(&lines, &checked, &NEVER).unwrap();
+    let report = s.finish(moves + 1, &NEVER).unwrap();
+    assert!(report.complete);
+    // The first run is clear: what is found is the second one's.
+    let again = |f: &Finding| f.route.as_deref() == Some("second_run") && f.kind == "second_run";
+    assert!(report.findings.iter().all(again), "{:?}", report.findings);
+    report.findings.clone()
+}
+
+/// The first tool's rapid to the start takes the slide from Z30+30..34 to
+/// Z60+30..34 at X100, where the first run never goes along: it went round by
+/// X120.
+#[test]
+fn a_lathe_s_slide_and_turret_are_followed_to_the_start_on_a_second_run() {
+    let linear = RapidMode::Linear;
+    assert!(lathe_run_again(10., linear, &[]).is_empty());
+    let post = [("post", [102., -2., 84.], [104., 2., 86.])];
+    let found = lathe_run_again(10., linear, &post);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].status, Status::Violation);
+    let mut met = found[0].bodies.clone();
+    met.sort();
+    assert_eq!(met, ["post", "slide"]);
+    let text = &found[0].detail;
+    assert!(
+        text.contains("the run before ends with two at work X40.000 (radius) Z20.000")
+            && text.contains("the change puts one at work X40.000 (radius) Z-10.000")
+            && text.contains("initial_position_mm"),
+        "{text}"
+    );
+    // Each axis at its own rate may pass there too, and is not known to.
+    let found = lathe_run_again(10., RapidMode::AxisIndependent, &post);
+    assert_eq!((found.len(), found[0].status), (1, Status::Uncertain), "{found:?}");
+    // The post further back is behind the whole way, and with two tools as
+    // long as each other the turret is where it was.
+    assert!(lathe_run_again(10., linear, &[("post", [102., -2., 95.], [104., 2., 97.])]).is_empty());
+    assert!(lathe_run_again(40., linear, &post).is_empty());
+}
+
+/// The turret indexes where the last tool was put away, Z30, which is 30
+/// nearer the chuck than where the first run changed tools: the declared
+/// envelope, 60 to that side, reaches Z-30.
+#[test]
+fn a_lathe_indexes_where_its_last_tool_was_put_away_on_a_second_run() {
+    let steady = [("steady", [102., -2., -28.], [104., 2., -26.])];
+    let found = lathe_run_again(10., RapidMode::Linear, &steady);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].status, Status::Uncertain);
+    assert!(found[0].bodies.contains(&"@index".into()) && found[0].bodies.contains(&"steady".into()));
+    assert!(lathe_run_again(40., RapidMode::Linear, &steady).is_empty());
+}
+
+/// "two" swings away as the turret turns on to "one", and its own change's
+/// envelope is what encloses it, 20 longer to that side: down to Z-50 where it
+/// was put away, and to Z-20 where the first run changes tools.
+#[test]
+fn a_lathe_s_last_tool_swings_away_in_its_own_envelope_on_a_second_run() {
+    let steady = [("steady", [102., -2., -38.], [104., 2., -36.])];
+    assert!(lathe_run_again(10., RapidMode::Linear, &steady).is_empty());
+    let found = lathe_run_again_with(10., RapidMode::Linear, &steady, 20.);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].bodies.contains(&"@index".into()) && found[0].bodies.contains(&"steady".into()));
+}
+
 /// The first moves of a program in inches at four decimals whose setup starts
 /// at X 1, Y 2 (its words X0.0394 Y0.0787: 1.00076, 1.99898 mm), as decoded:
 /// the change to t1, the block that names X and Y, and the way down.
