@@ -511,7 +511,10 @@ impl Session {
     /// machine axes.
     fn along(&self, by: Vec3, these: [bool; 3]) -> Vec3 {
         let f = &self.prepared.model.work_to_machine;
-        vector(f, std::array::from_fn(|j| if these[j] { by[j] } else { 0. }))
+        vector(
+            f,
+            std::array::from_fn(|j| if these[j] { by[j] } else { 0. }),
+        )
     }
     /// The declared axis travel, `slack` wider each way (the rounding of a
     /// position rebuilt through the rotary joints; zero without them).
