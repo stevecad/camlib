@@ -858,7 +858,7 @@ class MillTurnPost:
                 tuple(self.at),
                 self.machine.unit,
                 self.machine.decimals,
-                self.machine.tolerance_mm,
+                self.closes_mm(),
                 tolerance,
                 self.arc_radius_tolerance_mm,
                 self.arc_relative_tolerance,
@@ -877,6 +877,12 @@ class MillTurnPost:
         words = self.axis_words(end)
         centre = [_CENTRE[i] + self.length(offsets[i]) for i in (u, v)]
         return [*blocks, " ".join(["G3" if curve["sweep_rad"] > 0 else "G2", *words, *centre, *feed])]
+
+    def closes_mm(self):
+        """How far the end of an arc's words may be from the circle they say: what the run of the posted program takes a
+        circle for one within (the job's ``sweep``), however far the arc itself may be from its plan."""
+        within = self.machine.tolerance_mm
+        return within if self.plan is None else min(within, self.plan.job.sweep.tolerance_mm)
 
     def arc_as_lines(self, curve, feed, tolerance):
         u, v, _ = _PLANES[curve["plane"]]

@@ -607,6 +607,35 @@ class MillTurnTest(unittest.TestCase):
         self.assertLess(posted.furthest_mm, 0.005)
         self.assertTrue(any("Y" in words(line) for line in posted.text.splitlines()))
 
+    def test_an_arc_is_written_only_where_its_words_make_a_circle(self):
+        # Part of a ring engraved on the diameter with C held: its centre and its ends fall between the words of three
+        # decimals. An arc whose ends are 0.001 mm apart in radius was written, and refused as the program was run again.
+        tool, on = TOOLS[4].tool, axes(y_travel_mm=(-40, 40))
+        start = (3.3 * math.cos(math.radians(20)), -9.1234 + 3.3 * math.sin(math.radians(20)))
+        arcs = tuple(camlib.TraceArc((0, -9.1234), sweep) for sweep in (73, 41.7, 102.9))
+        ring = trace("ring", tool, [[start]], 10, 9.6, 25, Radial((180,)))
+        ring = replace(ring, op=replace(ring.op, paths=(TracePath(start, arcs),)))
+        plan = job(*turned(), ring, on=on).plan()
+        planned = [e["block"]["curve"] for e in plan.events if e["kind"] == "block"]
+        self.assertGreaterEqual(sum(c["kind"] == "arc" for c in planned), 3)
+        for machine in (linuxcnc(on, decimals=3), linuxcnc(on, decimals=4)):
+            with self.subTest(decimals=machine.decimals):
+                posted = plan.post(machine)
+                self.assertLess(posted.furthest_mm, 0.005)
+                at, near = {"Y": 0.0, "Z": 0.0}, 0
+                for line in posted.text.splitlines():
+                    said = {w[0]: float(w[1:]) for w in line.split() if w[0] in "YZJK"}
+                    to = {axis: said.get(axis, at[axis]) for axis in "YZ"}
+                    if line.split()[0] in ("G2", "G3") and "J" in said:
+                        centre = at["Y"] + said["J"], at["Z"] + said["K"]
+                        ends = [math.hypot(p["Y"] - centre[0], p["Z"] - centre[1]) for p in (at, to)]
+                        self.assertLess(abs(ends[0] - ends[1]), 1e-5, line)
+                    if line.startswith(("G1", "G2", "G3")) and "Y" in said:
+                        self.assertAlmostEqual(math.hypot(to["Y"], to["Z"] + 9.1234), 3.3, delta=0.005)
+                        near += 1
+                    at = to
+                self.assertGreater(near, 2)
+
     def test_turning_follows_milling_and_posts(self):
         face, rough, finish = turned()
         plan = job(face, rough, hole("cross-hole", "cross", ((0, -10),), -12, Radial((0,))), finish).plan()
