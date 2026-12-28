@@ -1634,6 +1634,9 @@ class RotaryPostEngine(PostEngine):
         self._lines_out = 0
         self._motion_id = 0
         self._rows = []
+        # The lines the event being written last wrote, kept over the chunks
+        # its rows are cut in.
+        self._carried = None
         self.setups = []
         self.report = dict(
             max_tip_deviation_mm=0.0,
@@ -2501,7 +2504,7 @@ class RotaryPostEngine(PostEngine):
                 row.operation = row.motion.operation
         self._events_seen += 1
         for k in range(0, len(rows), 64):
-            yield self._chunk(rows[k : k + 64])
+            yield self._chunk(rows[k : k + 64], carried=self._carried if k else None)
 
     def _event(self, event):
         if isinstance(event, Motion):
@@ -3782,10 +3785,10 @@ class RotaryPostEngine(PostEngine):
             return tuple(axis.start)
         return self.decoder.setup_axis(tuple(math.degrees(v) for v in axis.from_rad[: len(self.kin.joints)]))
 
-    def _chunk(self, rows, **extra):
-        """The checked record of some rows, in the form ``PostEngine`` gives (ABI 5)."""
+    def _chunk(self, rows, carried=None, **extra):
+        """The checked record of some rows, in the form ``PostEngine`` gives (ABI 5). ``carried``: the lines of the last
+        row before them, when they go on with the same event."""
         lines, checked, maps = [], [], []
-        carried = None
         for row in rows:
             first = self._lines_out + len(lines) + 1
             for text in row.lines:
@@ -3805,7 +3808,8 @@ class RotaryPostEngine(PostEngine):
                 continue
             interval = [first, last]
             if row.motion is not None and not row.lines and row.cycle is None and carried is not None:
-                # A second move of the same lines (an engine's own approach).
+                # A second move of the same lines (an engine's own approach, the
+                # chords an arc is read as).
                 interval = carried
             elif row.lines:
                 carried = interval
@@ -3845,6 +3849,7 @@ class RotaryPostEngine(PostEngine):
                 )
             )
         self._lines_out += len(lines)
+        self._carried = carried
         data = dict(
             identity=self._identity,
             run_id=self.run_id,

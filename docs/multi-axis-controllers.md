@@ -1533,6 +1533,7 @@ only drawn. The transformation is per machine [HYP, 74].
 | `M50`, `M51` | disable, enable torch height control | [HYP, 14] |
 | `G91` | incremental; every sample program is, with I J from the arc's start | [HYP, 33-34, 65-66] |
 | `M02` | end of program | [HYP, 12] |
+| `M00`, `(text)` | program stop; a comment: "displayed on screen and viewed by the operator. The comment line must first be preceded by a program stop command" | [HYP, 12, 19] |
 
 - `M07` starts "an initial height sense (IHS), then retracts to the Transfer
   Height ... then the torch moves to the Pierce Height for the duration of the
