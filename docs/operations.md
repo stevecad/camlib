@@ -2242,7 +2242,7 @@ op = Trace("step", tool, (edge,), top_z_mm=10, depth_z_mm=8.5,
 - Refused, with the path and segment named, rather than cut differently: an
   arc curving towards the cutter that is not larger than the offset; a segment
   the cutter cannot reach at this offset (a notch or corner tighter than the
-  cutter); a path that folds back on itself or passes closer to itself than
+  cutter) by more than 16 times `tolerance_mm`; a path that folds back on itself or passes closer to itself than
   the offset; a closed path (use `Contour`); a cutter that is not a flat end
   mill; a negative allowance. Use a smaller tool or allowance, or split the
   path.

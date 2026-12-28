@@ -134,10 +134,13 @@ fn subtract(
     Some(())
 }
 
+/// `epsilon`: how near two points are one to the kernel. The caller measures
+/// what comes of it (`PreparedRegion::check_boolean`).
 pub(super) fn analytic(
     a: &PreparedRegion,
     b: &PreparedRegion,
     error: f64,
+    epsilon: f64,
 ) -> Option<PreparedConstruction> {
     let left = loops(a, a.origin)?;
     let right = loops(b, a.origin)?;
@@ -195,13 +198,7 @@ pub(super) fn analytic(
         negatives.extend(kept);
         // Under the whole-boundary guards:
         // (OA\HA)\(OB\HB) = (OA\OB) union_j (HB_j\HA).
-        subtract(
-            &x.outer,
-            &y.outer,
-            a.epsilon,
-            &mut positives,
-            &mut negatives,
-        )?;
+        subtract(&x.outer, &y.outer, epsilon, &mut positives, &mut negatives)?;
         for hole in &y.holes {
             let mut partner = None;
             for other in &x.holes {
@@ -214,7 +211,7 @@ pub(super) fn analytic(
                 partner = Some(other);
             }
             if let Some(other) = partner {
-                subtract(hole, other, a.epsilon, &mut positives, &mut negatives)?;
+                subtract(hole, other, epsilon, &mut positives, &mut negatives)?;
             } else {
                 positives.push(hole.clone());
             }

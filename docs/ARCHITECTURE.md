@@ -603,6 +603,15 @@ none (its columns reach its box's faces).
   with a finer joining distance and then from chords, and measured the same
   (`PreparedRegion::offset_again`; the construction's `diagnostics` say so). Only where
   neither passes is it refused.
+- **Paths beside an open run** (`Trace` with a `side_offset`) are measured and made again
+  the same way (`src/planar/chain.rs`, `src/planar/offset/check/run.rs`): all of the path
+  is at the offset on the asked side, and wherever the run can be followed at that
+  distance the path does.
+- **Unions, differences and intersections that keep their arcs** come from the same
+  library and are measured too (`src/planar/offset/check/combined.rs`): the outline of
+  the result lies on the operands' within the tolerance, and every point more than two
+  tolerances from both is in the result exactly where it should be. One that is not is
+  made again (`PreparedRegion::boolean_again`).
 - **Not proven:** posts have not been run on real machines (issue #20); camlib
   cannot know the real work offsets, tool lengths or clamps. A probing cycle
   (`src/probe.rs`) records what it stores on the controller (a work offset, a

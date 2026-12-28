@@ -286,12 +286,12 @@ fn ambiguous_component_and_hole_matching_falls_back_without_linear_changes() {
         vec![circle(-2., 0., 1.), circle(2., 0., 1.)],
     ));
     let b = prepare(&region(circle(0., 0., 9.), vec![circle(0., 0., 4.)]));
-    assert!(analytic(&a, &b, 1e-5).is_none());
+    assert!(analytic(&a, &b, 1e-5, a.epsilon).is_none());
     let result = a.boolean_prepared(&b, Boolean::Difference).unwrap();
     assert_eq!(result.report.backend, "clipper2_rust_1.2.0_chorded");
     let a = prepare(&region(circle(0., 0., 10.), vec![circle(6., 0., 3.)]));
     let b = prepare(&region(circle(0., 0., 9.), vec![]));
-    assert!(analytic(&a, &b, 1e-5).is_none()); // hole touches the other outer
+    assert!(analytic(&a, &b, 1e-5, a.epsilon).is_none()); // hole touches the other outer
     let rect = |x| Boundary {
         vertices: vec![
             [x, 0., 0.],
@@ -340,5 +340,5 @@ fn a_hole_clear_of_the_subtracted_outer_stays_a_hole_with_its_arcs() {
     enclosure(&result, &old(&a, &b));
     // A disk that reaches the hole is still left to the general Boolean.
     let b = prepare(&region(circle(-2., 0., 2.), vec![]));
-    assert!(analytic(&a, &b, 1e-5).is_none());
+    assert!(analytic(&a, &b, 1e-5, a.epsilon).is_none());
 }

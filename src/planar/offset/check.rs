@@ -40,6 +40,9 @@ use super::super::{
     Boundary, Component, Point,
     segment_distance::{Piece, lower_distance},
 };
+use crate::pocket::Stroke;
+pub(in crate::planar) mod combined;
+pub(in crate::planar) mod run;
 
 fn sub(a: Point, b: Point) -> Point {
     [a[0] - b[0], a[1] - b[1]]
@@ -361,6 +364,8 @@ struct Outline {
     edges: Vec<Edge>,
     /// Where each loop's pieces begin, and their end.
     loops: Vec<usize>,
+    /// It is one run of pieces from a start to an end, and no loop.
+    open: bool,
     /// The boxes: node `i` holds nodes `2 i` and `2 i + 1`.
     boxes: Vec<[f64; 4]>,
 }
@@ -390,6 +395,9 @@ impl Outline {
             }
             loops.push(edges.len());
         }
+        Self::of(edges, loops, false)
+    }
+    fn of(edges: Vec<Edge>, loops: Vec<usize>, open: bool) -> Self {
         let leaves = edges.len().next_power_of_two();
         let mut boxes = vec![NOWHERE; 2 * leaves];
         for (i, edge) in edges.iter().enumerate() {
@@ -407,8 +415,64 @@ impl Outline {
         Self {
             edges,
             loops,
+            open,
             boxes,
         }
+    }
+    /// The piece after `i` on its loop.
+    fn next(&self, i: usize) -> usize {
+        let k = self.loops.partition_point(|&start| start <= i);
+        if i + 1 == self.loops[k] {
+            self.loops[k - 1]
+        } else {
+            i + 1
+        }
+    }
+    fn before(&self, i: usize) -> usize {
+        let k = self.loops.partition_point(|&start| start <= i);
+        if i == self.loops[k - 1] {
+            self.loops[k] - 1
+        } else {
+            i - 1
+        }
+    }
+    /// The line at `level` from piece `i`, on its left where `side` is 1, on
+    /// its right where it is -1. None where an arc has none on that side.
+    fn beside(&self, i: usize, level: f64, side: f64) -> Option<Edge> {
+        let s = &self.edges[i];
+        match s.arc {
+            None => {
+                let d = sub(s.b, s.a);
+                let off = side * level / norm(d);
+                let n = [-off * d[1], off * d[0]];
+                Some(Edge::line(along(s.a, n, 1.), along(s.b, n, 1.)))
+            }
+            Some(arc) => {
+                // The left of a counterclockwise arc is its inside.
+                let radius = arc.radius - side * arc.bulge.signum() * level;
+                (radius > 0.).then(|| Edge::about(Arc { radius, ..arc }))
+            }
+        }
+    }
+    /// The round at `radius` from the end of piece `i`, on the side `side` of
+    /// the outline. None where the corner turns to that side, and at an end.
+    fn corner(&self, i: usize, radius: f64, side: f64) -> Option<Arc> {
+        if self.open && i + 1 == self.edges.len() {
+            return None;
+        }
+        let edge = &self.edges[i];
+        let (u, v) = (edge.way(1.), self.edges[self.next(i)].way(0.));
+        let (across, on) = (cross(u, v), dot(u, v));
+        // A corner that turns right back turns both ways.
+        if side * across >= 0. && on > -1e9 * across.abs() {
+            return None;
+        }
+        // The tangents of a half and of a quarter of what it turns.
+        let half = -side * half_turn(unit(u), v).abs();
+        let quarter = half / (1. + (1. + half * half).sqrt());
+        let quarter = if half.is_finite() { quarter } else { -side };
+        let start = unit([-side * u[1], side * u[0]]);
+        Some(Arc::new(edge.b, radius, turned(start, quarter), quarter))
     }
     /// The piece nearest to `p` and its distance; `near` is a guess at it.
     fn nearest(&self, p: Point, near: usize) -> (usize, f64) {
@@ -453,7 +517,7 @@ impl Outline {
         &self,
         extent: &[f64; 4],
         reach: f64,
-        mut passes: impl FnMut(&Edge) -> bool,
+        mut passes: impl FnMut(usize, &Edge) -> bool,
     ) -> bool {
         let leaves = self.boxes.len() / 2;
         let mut stack = [0usize; 64];
@@ -466,7 +530,7 @@ impl Outline {
                 continue;
             }
             if i >= leaves {
-                if !passes(&self.edges[i - leaves]) {
+                if !passes(i - leaves, &self.edges[i - leaves]) {
                     return false;
                 }
                 continue;
@@ -545,7 +609,7 @@ fn no_nearer(source: &Outline, edge: &Edge, least: f64, guard: f64) -> bool {
     let extent = edge.extent();
     let middle = edge.middle();
     let half = edge.half(middle);
-    source.all_near(&extent, least, |s| {
+    source.all_near(&extent, least, |_, s| {
         if s.distance(middle) - half >= least {
             return true;
         }
@@ -589,54 +653,15 @@ impl Check<'_> {
     fn miss(&self, what: &'static str, at: Point, distance: f64) -> Miss {
         Miss { what, at, distance }
     }
-    /// The piece after `i` on its loop.
-    fn next(&self, i: usize) -> usize {
-        let k = self.source.loops.partition_point(|&start| start <= i);
-        if i + 1 == self.source.loops[k] {
-            self.source.loops[k - 1]
-        } else {
-            i + 1
-        }
-    }
-    fn before(&self, i: usize) -> usize {
-        let k = self.source.loops.partition_point(|&start| start <= i);
-        if i == self.source.loops[k - 1] {
-            self.source.loops[k] - 1
-        } else {
-            i - 1
-        }
-    }
-    /// The round of the offset at the end of piece `i`, at `radius` from the
-    /// corner. None where the corner turns to the offset's side.
-    fn corner(&self, i: usize, radius: f64) -> Option<Arc> {
-        let edge = &self.source.edges[i];
-        let (u, v) = (edge.way(1.), self.source.edges[self.next(i)].way(0.));
-        let (across, on) = (cross(u, v), dot(u, v));
-        // A corner that turns right back turns both ways.
-        if self.side * across >= 0. && on > -1e9 * across.abs() {
-            return None;
-        }
-        // The tangents of a half and of a quarter of what it turns.
-        let half = -self.side * half_turn(unit(u), v).abs();
-        let quarter = half / (1. + (1. + half * half).sqrt());
-        let quarter = if half.is_finite() {
-            quarter
-        } else {
-            -self.side
-        };
-        let start = unit([-self.side * u[1], self.side * u[0]]);
-        Some(Arc::new(edge.b, radius, turned(start, quarter), quarter))
-    }
-
     /// Of a piece `q` of the result: whether it keeps to the band by the
     /// source's piece `i` alone, and what of that it runs past.
     fn runs_past(&mut self, q: &Edge, i: usize) {
         let s = &self.source.edges[i];
         let feet = [s.foot(q.a), s.foot(q.b)];
         // Past an end of it: round that corner.
-        for (end, corner) in [(0., self.before(i)), (1., i)] {
+        for (end, corner) in [(0., self.source.before(i)), (1., i)] {
             if feet == [end; 2]
-                && let Some(round) = self.corner(corner, self.size)
+                && let Some(round) = self.source.corner(corner, self.size, self.side)
             {
                 let shares = [q.a, q.b].map(|p| round.share(sub(p, round.centre)));
                 self.past
@@ -684,23 +709,32 @@ impl Check<'_> {
             // both go the same way where one is the other's offset. Between
             // two sides just that far apart either is the nearer.
             let way = q.way(0.5);
-            let faces = |s: &Edge| {
+            let faces = |j: usize, s: &Edge| {
                 let t = s.foot(m);
                 if t > 0. && t < 1. {
-                    dot(s.way(t), way) > 0.
+                    // Which side of a run it is on is asked here: there is no
+                    // inside to ask of.
+                    let on = s.way(t);
+                    let beside = || self.side * cross(on, sub(m, s.at(t))) > 0.;
+                    dot(on, way) > 0. && (!self.source.open || beside())
+                } else if self.source.open
+                    && (t == 0. && j == 0 || t > 0. && j + 1 == self.source.edges.len())
+                {
+                    // Nothing goes round an end of a run.
+                    false
                 } else {
                     // Round a corner: square to the way from it.
                     let v = if t == 0. { s.a } else { s.b };
                     self.side * cross(sub(m, v), way) < 0.
                 }
             };
-            if faces(&self.source.edges[i]) {
+            if faces(i, &self.source.edges[i]) {
                 self.runs_past(&q, i);
                 continue;
             }
             let at = [m[0], m[1], m[0], m[1]];
-            let alone = self.source.all_near(&at, most + self.guard, |s| {
-                s.distance(m) > most + self.guard || !faces(s)
+            let alone = self.source.all_near(&at, most + self.guard, |j, s| {
+                s.distance(m) > most + self.guard || !faces(j, s)
             });
             if alone && !small {
                 return Err(self.miss(OTHER_SIDE, m, distance));
@@ -730,7 +764,7 @@ impl Check<'_> {
     /// corner, where the result was not found to run past it.
     fn none_missing(&self, line: &Edge, level: f64, near: usize) -> Result<(), Miss> {
         // Mostly the next piece takes it from where the outline turns to it.
-        if [self.next(near), self.before(near)]
+        if [self.source.next(near), self.source.before(near)]
             .into_iter()
             .any(|k| line.farthest(&self.source.edges[k]) < level - self.guard)
         {
@@ -782,25 +816,12 @@ impl Check<'_> {
                 at += 1;
             }
             let line = if i < count {
-                let s = &self.source.edges[i];
-                match s.arc {
-                    None => {
-                        let d = sub(s.b, s.a);
-                        let off = self.side * level / norm(d);
-                        let n = [-off * d[1], off * d[0]];
-                        Edge::line(along(s.a, n, 1.), along(s.b, n, 1.))
-                    }
-                    Some(arc) => {
-                        // The left of a counterclockwise arc is its inside.
-                        let radius = arc.radius - self.side * arc.bulge.signum() * level;
-                        if radius <= 0. {
-                            continue;
-                        }
-                        Edge::about(Arc { radius, ..arc })
-                    }
-                }
+                let Some(line) = self.source.beside(i, level, self.side) else {
+                    continue;
+                };
+                line
             } else {
-                let Some(round) = self.corner(i - count, level) else {
+                let Some(round) = self.source.corner(i - count, level, self.side) else {
                     continue;
                 };
                 Edge::about(round)
@@ -909,14 +930,14 @@ fn guard(outline: &Outline) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::planar) mod tests {
     use super::super::super::{ConstructionOptions, PlanarRegion, PreparedRegion};
     use super::*;
     use std::f64::consts::{FRAC_PI_8, TAU};
 
     const OPTIONS: ConstructionOptions = ConstructionOptions { tolerance_mm: 1e-5 };
 
-    fn region(loops: &[Vec<[f64; 3]>]) -> PlanarRegion {
+    pub(in crate::planar) fn region(loops: &[Vec<[f64; 3]>]) -> PlanarRegion {
         let boundary = |v: &Vec<[f64; 3]>| Boundary {
             vertices: v.clone(),
         };
@@ -1148,20 +1169,26 @@ mod tests {
     }
 
     /// A repeatable sequence in 0..1.
-    struct Random(u64);
+    pub(in crate::planar) struct Random(pub u64);
     impl Random {
-        fn next(&mut self) -> f64 {
+        pub fn next(&mut self) -> f64 {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             (self.0 >> 11) as f64 / (1u64 << 53) as f64
         }
-        fn within(&mut self, low: f64, high: f64) -> f64 {
+        pub fn within(&mut self, low: f64, high: f64) -> f64 {
             low + (high - low) * self.next()
         }
         /// A loop round `centre`, its corners at uneven angles and distances,
         /// some of its sides bowed.
-        fn star(&mut self, centre: Point, size: f64, corners: usize, bowed: f64) -> Vec<[f64; 3]> {
+        pub fn star(
+            &mut self,
+            centre: Point,
+            size: f64,
+            corners: usize,
+            bowed: f64,
+        ) -> Vec<[f64; 3]> {
             let mut angle = self.within(0., TAU);
             (0..corners)
                 .map(|_| {
@@ -1228,7 +1255,7 @@ mod tests {
 
     /// An outline as a sliced mesh gives it: many short facets round a waved
     /// oval, its corners rounded to a file's decimals, some with noise.
-    fn sliced(r: &mut Random, case: i32) -> PreparedRegion {
+    pub(in crate::planar) fn sliced(r: &mut Random, case: i32) -> PreparedRegion {
         let facets = 20 + (r.next() * 1500.) as usize;
         let round = 10f64.powi(3 + case % 4);
         let noise = [0., 1e-6, 1e-5, 1e-4][(case % 4) as usize];
