@@ -355,7 +355,7 @@ class RoundTheBar(unittest.TestCase):
         self.within(spans, -370, 10)
         self.assertGreater(spans["slot"][2] - spans["slot"][1], 0.98 * math.tau)
 
-    def left(self, op, tool, **travel):
+    def left(self, op, tool, ramps=False, **travel):
         """The stock an operation leaves of a bar on a table so made, the angles it turns to, and its report."""
         joint = camlib.RotaryJoint("A", "work", (-1, 0, 0), (0, 0, 0), 5400, **travel)
         kinematics, frame = camlib.Kinematics((joint,), gauge_mm=(0, 0, 400)), asdict(camlib.WorkFrame())
@@ -377,7 +377,7 @@ class RoundTheBar(unittest.TestCase):
                 turn = (motion.get("axis") or {}).get("angle_rad", 0.0)
                 at += turn
                 low, high = min(low, at), max(high, at)
-                if motion["kind"] == "plunge":
+                if motion["kind"] == "plunge" and not ramps:
                     self.assertAlmostEqual(turn, 0, 9)
                 if abs(turn) > 1e-9 and motion["kind"] == "rapid":
                     # Turned at rapid only where nothing of the bar is.
@@ -463,6 +463,59 @@ class RoundTheBar(unittest.TestCase):
                         # Off the part it turns to the work and home, and a turn back for every one of them, no more.
                         self.assertLess(self.idle, (rewinds[k] + 4.01) * math.tau)
                     DeeperThanTheFlutes.same_stock(self, stock, endless)
+
+    def test_every_kind_of_wrapped_work_goes_on_across_the_end(self):
+        # The kinds and entries the test above has not: down a ramp the tool turns as it comes down, and where the retract
+        # is below the clearance one cut follows the other without the axis being free to turn back.
+        tool, size = end_mill(4), 20 * math.radians(1)
+        fed = dict(CUT, clearance_z_mm=3)
+
+        def bit(name, diameter, tip):
+            cutter = camlib.ChamferMill(name, diameter=diameter, tip_diameter=tip, flute_length=16, overall_length=70)
+            return camlib.ToolAssembly(name, cutter, 45, 80, (camlib.HolderSection(45, 80, 10, 10),))
+
+        blunt, sharp = bit("v8", 8, 0.5), bit("v6", 6, 0)
+        corners = [(x, turn * size) for x, turn in ((7, 120), (20, 120), (20, 240), (7, 240))]
+        region = PlanarRegion("slot", (Component(Boundary.polygon(corners)),))
+        thin = PlanarRegion(
+            "letter",
+            (Component(Boundary.polygon([(x, t * size) for x, t in ((10, 120), (12, 120), (12, 240), (10, 240))])),),
+        )
+        ring = camlib.TracePath(corners[0], tuple(camlib.TraceLine(p) for p in (*corners[1:], corners[0])))
+        ramp, helix = camlib.RampEntry(5, min_length_mm=4), camlib.HelicalEntry()
+        low = dict(CUT, clearance_z_mm=6, retract_z_mm=2, feed_z_mm=1)
+        cases = {
+            "an adaptive pocket": (
+                camlib.AdaptivePocket("work", tool, region, 0, -2, 2, 1, max_engagement_deg=90, entry=helix, **fed),
+                tool,
+            ),
+            "a chamfer": (
+                camlib.Chamfer("work", blunt, region, 0, 0.5, 3, boundaries="outer", tip_clearance_mm=0.3, **CUT),
+                blunt,
+            ),
+            "a V-carve": (camlib.VCarve("work", sharp, thin, 0, 3, **CUT), sharp),
+            "a pocket down a ramp": (camlib.Pocket("work", tool, region, 0, -2, 1, 1.5, entry=ramp, **fed), tool),
+            "a pocket down a helix": (camlib.Pocket("work", tool, region, 0, -2, 1, 1.5, entry=helix, **fed), tool),
+            "a trace down a ramp": (
+                camlib.Trace("work", tool, (ring,), 0, -1, 0.5, entry=camlib.RampEntry(3), **fed),
+                tool,
+            ),
+            "a contour down a ramp": (
+                camlib.Contour("work", tool, region, -2, 1, 3, boundaries="outer", entry=camlib.RampEntry(3), **CUT),
+                tool,
+            ),
+            "a low retract": (camlib.Pocket("work", tool, region, 0, -2, 1, 1.5, **low), tool),
+        }
+        for name, (work, cutter) in cases.items():
+            op, ramps = camlib.Wrap(work, AXIS, 20), "ramp" in name
+            endless, _, whole = self.left(op, cutter, ramps, wraps=True)
+            self.assertEqual(whole["rewinds"], 0)
+            with self.subTest(name):
+                stock, (low_end, high_end), report = self.left(op, cutter, ramps, travel_deg=(-180, 180))
+                self.assertGreaterEqual(low_end, -math.pi - 1e-7)
+                self.assertLessEqual(high_end, math.pi + 1e-7)
+                self.assertGreater(report["rewinds"], 0)
+                DeeperThanTheFlutes.same_stock(self, stock, endless)
 
 
 class DeeperThanTheFlutes(unittest.TestCase):
