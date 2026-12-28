@@ -21,6 +21,7 @@
 use crate::gcode::{Engine, LoweringOptions, Machine};
 use crate::motion::{Coolant, Event, Motion, Program, Vec3, WorkFrame};
 use crate::post_intent::Output;
+use crate::second_run::Unmodelled;
 use crate::stock::CancelSignal;
 use crate::stream::{
     DEFAULT_FRAME_LIMIT, GaugePose, InPlacePose, RunIdentity, StreamManifest, StreamProducer,
@@ -360,9 +361,15 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
             });
         }
     }
+    // The avoid areas of the program's first moves, which the replayed ones
+    // do not have: a second run's way to its start keeps out of them.
+    let avoid = (manifest.operations.first())
+        .and_then(|op| op.limits())
+        .map_or(vec![], |limits| limits.avoid.clone());
     let machine_report = check_machine(
         &machine,
         &replay,
+        avoid,
         &engine.definition,
         &chunks,
         &journaled,
@@ -871,9 +878,11 @@ fn replay_tool_change(
 }
 
 /// `PostedRun.check_machine`.
+#[allow(clippy::too_many_arguments)]
 fn check_machine(
     machine: &Machine,
     replay: &StreamManifest,
+    avoid: Vec<crate::limits::AvoidArea>,
     definition: &Value,
     chunks: &[Output],
     journaled: &impl Fn(&Output) -> bool,
@@ -881,20 +890,28 @@ fn check_machine(
     cancel: &impl CancelSignal,
 ) -> Result<Value, String> {
     let Some(model) = &machine.crash_model else {
+        let mut findings = vec![json!({
+            "kind": "unchecked_machine",
+            "bodies": ["machine", "program"],
+            "detail": "no declared machine crash model; supply Machine.crash_model or explicitly accept unchecked_machine",
+        })];
+        // The next run's way to its start needs no machine to be followed.
+        let mut again = Unmodelled::new(definition, replay.clone(), avoid);
+        for chunk in chunks.iter().filter(|c| journaled(c)) {
+            again.take(&chunk.chunk.lines, &chunk.chunk.checked);
+        }
+        findings.extend(again.findings(cancel));
         return Ok(json!({
             "status": "unchecked_machine",
             "complete": false,
-            "findings": [{
-                "kind": "unchecked_machine",
-                "bodies": ["machine", "program"],
-                "detail": "no declared machine crash model; supply Machine.crash_model or explicitly accept unchecked_machine",
-            }],
+            "findings": findings,
         }));
     };
     let model: crate::machine::Model =
         serde_json::from_value(model.clone()).map_err(|e| format!("machine model: {e}"))?;
     // Configuration errors are actionable errors, never clear results.
     let mut session = crate::machine::Session::new(model, replay.clone(), definition, cancel)?;
+    session.keep_off(avoid);
     let result = (|| {
         for chunk in chunks.iter().filter(|c| journaled(c)) {
             // With its posted blocks: an axis no block commanded since a

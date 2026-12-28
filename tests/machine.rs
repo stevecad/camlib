@@ -1235,3 +1235,128 @@ fn a_canned_cycle_block_commands_its_axes_from_where_its_first_move_starts() {
         "{found:?}"
     );
 }
+
+/// Rapids from the start pose, each with the block that writes it, after the
+/// change to t1: the checked records of a posted program.
+fn rapids(blocks: &[(&str, Vec3)]) -> (Vec<camlib::post::Line>, Vec<camlib::post::Checked>) {
+    let line = |number: usize, text: &str| camlib::post::Line {
+        number,
+        event_index: Some(number - 1),
+        operation: None,
+        motion_id: None,
+        text: text.into(),
+        holds_axes: false,
+    };
+    let check = |number: usize, motion: Option<Motion>, effects| camlib::post::Checked {
+        event_index: number - 1,
+        line_interval: [number; 2],
+        motion,
+        deviation_bound_mm: None,
+        control_effects: effects,
+        cycle_event_index: None,
+        opens_cycle: false,
+        seconds: None,
+        axis_move: None,
+        machine_mm: None,
+        offset_turns: None,
+    };
+    let mut at = [0., 0., 35.];
+    let change = Event::ToolChange {
+        tool: "t1".into(),
+        number: 1,
+        length_register: 1,
+        position_after_mm: at,
+    };
+    let mut lines = vec![line(1, "T1 M6")];
+    let mut checked = vec![check(1, None, Some(vec![change]))];
+    for (k, (text, end)) in blocks.iter().enumerate() {
+        lines.push(line(k + 2, text));
+        let motion = Motion {
+            id: k as u64 + 1,
+            operation: "round".into(),
+            tool: "t1".into(),
+            kind: MoveKind::Rapid,
+            curve: Curve::Line {
+                start: at,
+                end: *end,
+            },
+            feed_mm_min: None,
+            axis: Default::default(),
+        };
+        checked.push(check(k + 2, Some(motion), None));
+        at = *end;
+    }
+    (lines, checked)
+}
+/// Every finding on the program's second run, once its first is clear.
+fn second_run(m: Model, blocks: &[(&str, Vec3)]) -> Vec<Finding> {
+    let mut definition = definition(&m);
+    definition["machine"]["dialect"] = json!({
+        "axes": ["X", "Y", "Z"], "parentheses_comments": true, "x_diameter": false,
+        "tool_change": "m6",
+        "commands": [{"effect": "rapid", "code": "G0"}, {"effect": "linear", "code": "G1"}],
+    });
+    let mut s = Session::new(m, manifest(), &definition, &NEVER).unwrap();
+    let (lines, checked) = rapids(blocks);
+    s.chunk(&lines, &checked, &NEVER).unwrap();
+    let report = s.finish(blocks.len() as u64, &NEVER).unwrap();
+    assert!(report.complete);
+    let again = |f: &&Finding| f.route.as_deref() == Some("second_run");
+    assert_eq!(report.findings.iter().filter(again).count(), report.findings.len());
+    report.findings.clone()
+}
+#[test]
+fn a_program_run_again_is_followed_from_where_it_ends() {
+    // Down beside the blank at X 120, round it, and to its other side at the
+    // same height: the next run's first block goes back through it.
+    let round = [
+        ("G0 X120 Y105", [120., 105., 35.]),
+        ("G0 X120 Y105 Z2", [120., 105., 2.]),
+        ("G0 X120 Y90 Z2", [120., 90., 2.]),
+        ("G0 X90 Y90 Z2", [90., 90., 2.]),
+        ("G0 X90 Y105 Z2", [90., 105., 2.]),
+    ];
+    let found = second_run(model(), &round);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].status, Status::Violation);
+    assert_eq!(found[0].kind, "second_run");
+    assert_eq!(found[0].bodies, ["@tool".to_string(), "@stock".into()]);
+    let text = &found[0].detail;
+    assert!(text.contains("From X90 Y105 Z2 to X120 Y105 Z2"), "{text}");
+    assert!(text.contains("end_position"), "{text}");
+    // Up again before it ends, by its own move or by what the control's end
+    // code is declared to do, it is clear.
+    let mut up = round.to_vec();
+    up.push(("G0 X90 Y105 Z35", [90., 105., 35.]));
+    assert!(second_run(model(), &up).is_empty());
+    let mut lifts = model();
+    lifts.program_end_route_mm = vec![[None, None, Some(60.)]];
+    assert!(second_run(lifts, &round).is_empty());
+    // The spindle head meets what stands higher than the tool does.
+    let mut high = model();
+    fixture(&mut high, [104., 104., 30.], [106., 106., 34.]);
+    let found = second_run(high, &round);
+    let clamp = found
+        .iter()
+        .find(|f| f.bodies.contains(&"clamp".into()) && f.bodies.contains(&"head".into()))
+        .unwrap();
+    assert_eq!(clamp.status, Status::Violation);
+}
+#[test]
+fn a_tool_change_that_lifts_z_may_be_left_out() {
+    let round = [
+        ("G0 X120 Y105", [120., 105., 35.]),
+        ("G0 X120 Y105 Z2", [120., 105., 2.]),
+        ("G0 X120 Y90 Z2", [120., 90., 2.]),
+        ("G0 X90 Y90 Z2", [90., 90., 2.]),
+        ("G0 X90 Y105 Z2", [90., 105., 2.]),
+    ];
+    let mut m = model();
+    let route = m.tool_change_routes.get_mut("t1").unwrap();
+    route.before_index_mm = vec![[None, None, Some(60.)]];
+    // The tool the program ends with is the one it begins with.
+    let found = second_run(m, &round);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].status, Status::Uncertain);
+    assert!(found[0].detail.contains("a control that skips the change"));
+}

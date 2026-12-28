@@ -1,3 +1,4 @@
+mod again;
 mod carried;
 
 use super::geometry::{Contact, Pair, mul};
@@ -8,6 +9,7 @@ use crate::{
     tool::PreparedAssembly,
 };
 
+use again::Again;
 use carried::Carried;
 
 const LIMIT: usize = 64 * 1024 * 1024;
@@ -104,9 +106,30 @@ pub struct Session {
     /// The bound post definition, which every setup of the program is
     /// checked against (`next_setup`).
     definition: serde_json::Value,
+    /// What the program's second run is followed from (`Session::run_again`).
+    again: Option<Again>,
 }
 impl Session {
     pub fn new(
+        model: Model,
+        mut manifest: StreamManifest,
+        definition: &serde_json::Value,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        // The next run begins as this one did, on another blank. Of the
+        // setup's own checks it is held to the scene.
+        let scene = (manifest.verification.take())
+            .and_then(|checks| checks.scene)
+            .map(|check| check.scene);
+        let again = Again::new(definition, &manifest, scene);
+        let mut session = Self::open(model, manifest, definition, cancel)?;
+        if let Some(mut again) = again {
+            again.begins(&session);
+            session.again = Some(again);
+        }
+        Ok(session)
+    }
+    fn open(
         model: Model,
         mut manifest: StreamManifest,
         definition: &serde_json::Value,
@@ -318,6 +341,7 @@ impl Session {
             finished: false,
             last_event: None,
             definition: definition.clone(),
+            again: None,
         };
         if let Some(t) = &s.active {
             let (frame, offset) = s.placement(t)?;
@@ -395,7 +419,11 @@ impl Session {
                 m.remove("rotary_setup");
             }
         }
-        let mut next = Self::new(model, manifest, &definition, cancel)?;
+        let mut next = Self::open(model, manifest, &definition, cancel)?;
+        next.again = self.again.take();
+        if let Some(again) = &mut next.again {
+            again.opening.settle();
+        }
         let found = std::mem::replace(&mut next.report, self.report.clone());
         if found.status == Status::Violation || next.report.status == Status::Clear {
             next.report.status = found.status;
@@ -986,6 +1014,8 @@ impl Session {
         if !(self.failed || self.finished) {
             self.exact = [None; 3];
             self.cycle_axes = None;
+            // Nor what they name on a second run.
+            self.again = None;
         }
         self.dispatch(event, event_index, [true; 3], cancel)
     }
@@ -1123,6 +1153,9 @@ impl Session {
     ) -> Result<(), String> {
         if self.failed || self.finished {
             return Err("machine session is failed or finished".into());
+        }
+        if let Some(again) = &mut self.again {
+            again.opening.take(lines, checked);
         }
         let mut next = 0;
         for check in checked {
@@ -1448,11 +1481,16 @@ impl Session {
         }
         Ok(())
     }
-    fn change_tool(
+    /// The declared route of a change to `tool` from where the machine
+    /// stands, which leaves it in the spindle: its waypoints, and the index
+    /// envelope where the tool is changed. `again`: on a second run, whose
+    /// envelope is declared for the change the program begins with, not for
+    /// the tool it ends with. That tool is examined itself, where it goes.
+    fn mount(
         &mut self,
         tool: &str,
-        tip: Vec3,
-        mut at: Attribution,
+        at: &mut Attribution,
+        again: bool,
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
         let r = self
@@ -1463,7 +1501,7 @@ impl Session {
             .ok_or("decoded tool has no declared complete route")?
             .clone();
         at.route = Some(format!("tool_change:{tool}:before_index"));
-        self.waypoints(&r.before_index_mm, &at, cancel)?;
+        self.waypoints(&r.before_index_mm, at, cancel)?;
         at.route = Some(format!("tool_change:{tool}:index"));
         let mut work = Budget {
             remaining: self.prepared.model.options.max_axis_tests,
@@ -1498,7 +1536,7 @@ impl Session {
         self.active = saved.clone();
         for (state, bodies) in [(saved, old), (Some(tool.into()), new?)] {
             for b in bodies {
-                if !r.replaces.contains(&b.id) {
+                if again || !r.replaces.contains(&b.id) {
                     continue;
                 }
                 let error = if b.tip {
@@ -1545,14 +1583,23 @@ impl Session {
         }
         retained.push(envelope);
         if self.carried.is_some() {
-            self.carried_route(self.axes, false, Some(retained), &at, cancel)?;
+            self.carried_route(self.axes, false, Some(retained), at, cancel)?;
         } else {
             let path = Path::absolute(self.axes, self.axes, false);
-            self.check_bodies(&retained, &path, &at, false, &mut work)?;
+            self.check_bodies(&retained, &path, at, false, &mut work)?;
         }
         self.active = Some(tool.into());
         at.route = Some(format!("tool_change:{tool}:after_index"));
-        self.waypoints(&r.after_index_mm, &at, cancel)?;
+        self.waypoints(&r.after_index_mm, at, cancel)
+    }
+    fn change_tool(
+        &mut self,
+        tool: &str,
+        tip: Vec3,
+        mut at: Attribution,
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
+        self.mount(tool, &mut at, false, cancel)?;
         let (frame, offset) = self.placement(tool)?;
         let expected = add(transform(&frame, tip), offset);
         if (0..3)
@@ -1616,6 +1663,7 @@ impl Session {
             },
             cancel,
         )?;
+        self.run_again(cancel)?;
         self.report.complete = true;
         self.finished = true;
         self.failed = false;

@@ -199,6 +199,16 @@ class FourFaces(unittest.TestCase):
         self.assertEqual(done.machine['tool_changes'], 1)
         self.assertEqual(done.material['status'], 'clear')
 
+    def test_a_table_it_does_not_turn_back_is_a_premise(self):
+        # Told that the table starts at A0, the program writes no word for it before the first slot, and leaves it at
+        # A270: the next bar's first face would be cut there. The operator puts it back, and nothing is refused.
+        machine = replace(on_linuxcnc(), crash_model=bodies(post_beside(32)))
+        done = self.job().post_program(machine=machine, executable=engine())
+        self.assertEqual((done.findings, done.machine['status']), ((), 'clear'))
+        (said,) = [p for p in done.premises if 'does not turn' in p]
+        self.assertIn('does not turn A before its first cut, and ends at A270', said)
+        self.assertIn('must stand at A0 as it starts', said)
+
     def test_the_table_turns_with_the_spindle_at_the_end_of_its_travel(self):
         # The index position is the top of Z, and the work offset is known to
         # 0.02: G53 goes there all the same, and no word brings Z back to it.
@@ -524,6 +534,21 @@ class OneSetupAlone(unittest.TestCase):
             report = run.check_machine()
         self.assertNotEqual(report['status'], 'clear')
         self.assertEqual({frozenset(f['bodies']) for f in report['findings']}, {frozenset(('jaw', '@tool'))})
+
+
+    def test_run_again_it_is_followed_from_where_it_ends(self):
+        # The program ends with the tip at X45 Y0 Z30, the spindle at Z100 and the table at A90. Run again it goes up to
+        # Z150 there, over to X20 and turns nothing. The first run came from X0 Y50, and never went up at X45.
+        beam = body('beam', 'fixed', (40, -5, 160), (50, 5, 170))
+        with self.posted(beam) as run:
+            report = run.check_machine()
+            # It turns the table to A90 itself, wherever that stands.
+            self.assertFalse(any('does not turn' in p for p in run.premises))
+        self.assertEqual(report['status'], 'violation', report)
+        self.assertTrue(report['complete'])
+        found = {(f['kind'], f['route'], *sorted(f['bodies'])) for f in report['findings']}
+        self.assertEqual(found, {('second_run', 'second_run', 'beam', 'head')})
+        self.assertIn('the run before ends with mill6 at machine X45 Y0 Z100', report['findings'][0]['detail'])
 
 
 class Times(unittest.TestCase):

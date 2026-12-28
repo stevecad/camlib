@@ -114,6 +114,7 @@ pub mod regeneration;
 pub mod requests;
 pub mod resources;
 pub mod rotary;
+pub mod second_run;
 pub mod session;
 pub mod silhouette;
 pub mod slot;

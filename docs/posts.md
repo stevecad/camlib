@@ -631,10 +631,9 @@ G1 X5 Y0 Z-4 F300
 On the first run the block moves nothing. On the next it goes level from where
 the last run ended to there, at the height the last run ended at (a tool change
 that lifts Z first aside), and on a control whose rapids run each axis at its own
-rate anywhere in the rectangle between the two. No check of the program covers
-that way: it is no move of the plan, and where the last run ended may be below
-the next blank. End the setup clear of it and of the clamps
-(`Setup.end_position`).
+rate anywhere in the rectangle between the two. That way is no move of the plan,
+and where the last run ended may be below the next blank: it is
+[followed and checked](#run-again-for-the-next-part) as the program is released.
 
 A program that goes over the work
 first (`G0 X40 Y30`, then `Z3`) names both on the way and is written as it
@@ -786,6 +785,62 @@ controller's moves, and each is checked against the planned motion it covers.
 Pass it with `job.post(..., post=MyShopPost)`. See
 [`examples/python_post.py`](../examples/python_post.py).
 
+### Run again for the next part
+
+The release of a mill's program (`Job.post_nc`, `PostedRun.export`, the Rust
+post) follows its second run from where the first one ends to where both stand at
+the same place (`src/second_run.rs`). Nothing of the job is simulated again. The
+way is made of what is known already:
+
+- **Where the run ends**: the program's last move, or the setup's
+  [`end_position`](#program-end-position), and what the end code moves where the
+  machine declares it (`MachineModel.program_end_route_mm`).
+- **Which tool is in the spindle**: the program's last one. The first change of
+  the second run puts the first tool there, where the machine's tool change
+  leaves it: over the declared route, at Z home, at its table position, or in
+  place, higher or lower by the difference of the two gauge lengths. Where both
+  are the same tool some controls skip the change and its moves, so the way is
+  followed without them too.
+- **What the first blocks name**, up to the first cut or until X, Y and Z are all
+  named: an axis goes where its word sends it, and stays where it is without one.
+- **The next blank**: the stock the program began with, not the one it left.
+
+The first tool, its neck, shank and holder, must be clear of the blank, of the
+fixtures and the part of the setup's scene, and of the avoid areas of the
+program's first operation, all along that way. So must the last tool where it
+stands when the new blank is put in. A finding has the kind and the route
+`second_run`, the two things that meet, where, and what to change:
+
+```
+run again for the next part, em10 runs into the next blank on its way to where
+the program starts: the run before ends with em10 at work X5 Y8 Z12. From X5 Y8
+Z12 to X45 Y8 Z12, its cutter is in it with the tip at X25 Y8 Z12. End the
+program clear of the next blank and of what holds it:
+Setup(end_position=EndPosition(gauge_z_mm=..., xy_mm=...)); a gauge_z_mm above
+90 is above everything declared
+```
+
+With a declared machine (`Machine.crash_model`) it is a violation where the tool
+certainly passes there, and `uncertain` otherwise: rapids that run each axis at
+its own rate, a change that may be skipped, a body known by its outer envelope
+([more](machine.md#the-second-run)). Without one, what the end code moves and how
+rapids run are not known, and rapids are taken as straight lines, as by every
+other check. What is found is then part of the `unchecked_machine` report
+(`PostedProgram.machine["findings"]`): it refuses nothing that
+`accept={"unchecked_machine"}` releases, and it is there to read. Such a program
+does not name X and Y before it goes down either (see above), so it goes down
+where the last run ended and across from there: ending higher does not help it,
+and the finding asks for an end over the start.
+
+The program itself is the same whatever is found. Not followed are:
+
+- lathes: the planner checks the first tool on the next bar
+  ([Operations](operations.md#the-first-tool-on-the-next-part));
+- plasma and laser tables: the head runs above the sheet between cuts, at a
+  height that is its controller's, and finds the sheet anew at every pierce;
+- a machine with rotary axes without a crash model, since only that says what
+  turns with them.
+
 ## Machines with rotary axes
 
 A machine with one or two rotary axes, in the table or the head, is declared
@@ -863,7 +918,9 @@ have the tool at the planned places before and after each turn.
 Where the joints stand as the program starts is a premise:
 `RotarySetup.start_rotary_deg`, or the crash model's `initial_rotary_deg`.
 Without either the first setup needs its own index position, and the program
-turns every axis to it there.
+turns every axis to it there. A program that is told the angles writes no word
+for an axis that is there already. If it ends at another angle, the next part
+begins there: `report["premises"]` says which axis to put back.
 
 **The modes** (`RotarySetup.mode`):
 

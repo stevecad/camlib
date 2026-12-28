@@ -1782,6 +1782,7 @@ class RotaryPostEngine(PostEngine):
         start = setup.start_rotary_deg or (self._declared_start() if first else None)
         if first and start is not None:
             d.rot = [self.post.grid_angle(v) for v in start]
+            self._start_rot = tuple(d.rot)
         elif setup.start_rotary_deg is not None:
             raise ValueError(f'setup {name}: start_rotary_deg is where the joints stand at the program\'s start only')
         now = tuple(d.rot) if None not in d.rot else None
@@ -2572,6 +2573,35 @@ class RotaryPostEngine(PostEngine):
     # Whether the tool is still to come down for the first time: as the
     # program is written, and as it is read back.
     _starts = _unread = False
+    # Where the rotary axes were said to stand as the program starts.
+    _start_rot = None
+
+    def _rest_on_angles(self):
+        """A program run again finds the rotary axes where the last run left them. One that was told where they stand
+        turns only those that have to go elsewhere: an axis it has not turned by its first cut, and that ends at
+        another angle, has to be put back before the next part."""
+        start, end = self._start_rot, self.decoder.rot
+        if start is None or None in end:
+            return
+        turned = set()
+        for b in (b for s in self.setups for b in s['blocks']):
+            if b.motion is not None and b.motion.kind not in _TRAVERSES:
+                break
+            if None not in (*b.rotary_start, *b.rotary_end):
+                turned |= {i for i, (x, y) in enumerate(zip(b.rotary_start, b.rotary_end)) if abs(x - y) > _SAME}
+        left = [
+            i for i, (x, y) in enumerate(zip(start, end)) if i not in turned and abs((y - x + 180) % 360 - 180) > _SAME
+        ]
+        if left:
+            words = [self.kin.joints[i].word for i in left]
+            self._premise(
+                f'the program does not turn {" and ".join(words)} before its first cut, and ends at '
+                f'{" ".join(f"{w}{end[i]:g}" for w, i in zip(words, left))}: every time it is run the machine must '
+                f'stand at {" ".join(f"{w}{start[i]:g}" for w, i in zip(words, left))} as it starts '
+                "(RotarySetup.start_rotary_deg, or the crash model's initial_rotary_deg). Turn it back before the next "
+                'part, or state no start angles and give the first setup its index_position_mm: the program then turns '
+                'every rotary axis there itself'
+            )
 
     def _probe(self, event):
         """A probing cycle stores what it measured in the work offset, which is the part's place with the table at
@@ -3858,6 +3888,7 @@ class RotaryPostEngine(PostEngine):
         self.finished = True
         row.lines.extend(lines)
         self.report['joint_blocks'] = [len(s['blocks']) for s in self.setups]
+        self._rest_on_angles()
         rows, self._rows = [*self._rows, row], []
         self._stamp(rows, self.program)
         return self._chunk(rows)

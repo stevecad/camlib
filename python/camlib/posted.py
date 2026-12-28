@@ -34,7 +34,7 @@ _LIMIT = 512 * 1024
 # within a bound carries (#424; turning::ops::REGROUP_READ_BACK in the
 # engine). Change both together.
 _REGROUP_READ_BACK = 'the tool change as the posted program was read back'
-_MANIFEST_LIMIT = 2 * 1024 * 1024
+_MANIFEST_LIMIT = 64 * 1024 * 1024
 _FRAME = struct.Struct('<8sQI32s32s')
 _CHUNK = struct.Struct('<QIIQQQQ32s')
 _MOVE = struct.Struct('<QIIQ32s')
@@ -574,6 +574,10 @@ class PostedRun(RecordedRun):
             raise ValueError("the posted replay's rapid rate is the machine's (Machine.rapid_mm_min)")
         options['rapid_mm_min'] = machine.rapid_mm_min
         planned_tool_change = options.pop('planned_tool_change', None)
+        # The avoid areas of the program's first moves, as their dicts: the
+        # replayed moves have none, and a second run's way to its start keeps
+        # out of them (`check_machine`).
+        self._avoid = list(options.pop('avoid', None) or ())
         if getattr(machine, 'kinematics', None) is not None:
             # In the setup's own coordinates, which turn with the machine.
             options['tool_change'] = planned_tool_change
@@ -755,6 +759,8 @@ class PostedRun(RecordedRun):
                     'not controller execution'
                 ),
             )
+            if self._avoid:
+                manifest['avoid'] = self._avoid
             for key in ('nominal_normal_acceleration', 'nominal_axis_feed', 'motion_scheduling'):
                 if key in self._begin.data:
                     manifest[key] = self._begin.data[key]
@@ -1304,6 +1310,9 @@ class PostedRun(RecordedRun):
 
         Replays stock with the native kernel. This checks declared geometry
         and controller routes, not the physical setup on a real machine.
+        A mill's program is also followed as it is run again for the next
+        part, from where it ends to its start (docs/posts.md, "Run again for
+        the next part"); without a model that is all that is checked.
         """
         from ._buffers import native
         from .playback import _JournalFiles
@@ -1316,31 +1325,67 @@ class PostedRun(RecordedRun):
         if model is None:
             from .export import unchecked_machine
 
-            return unchecked_machine()
+            return unchecked_machine(self._second_run(manifest))
         # Configuration errors are actionable errors, never clear results.
         session = native.MachineCrashSession(
             _encode(model).decode(),
             self.wait_ready().payload.tobytes().decode(),
             _encode(manifest["definition"]).decode(),
         )
-        identity_json = _encode(self._post_identity).decode()
+        if manifest.get("avoid"):
+            session.keep_off(_encode(manifest["avoid"]).decode())
         cancel = getattr(self, "_post_cancel", None)
         with _JournalFiles(self.directory) as files:
             try:
                 for index in range(self._post_chunks):
-                    raw, first, last, _, count, _ = self._read_post_raw(index, files, verify_manifest=False)
-                    payload = self._unpack_post_payload(index, raw)
-                    try:
-                        native.validate_post_chunk_payload(
-                            payload, identity_json, self._post_run_id, first, last, count, False
-                        )
-                        chunk_text = payload.decode("utf-8")
-                    except (ValueError, UnicodeDecodeError) as error:
-                        raise ProtocolError(str(error)) from error
-                    session.push(chunk_text, cancel)
+                    session.push(self._chunk_text(index, files), cancel)
                 return json.loads(session.finish(self.posting_status()["checked_motions"], cancel))
             except ValueError as error:
                 return json.loads(session.incomplete(str(error)))
+
+    def _chunk_text(self, index, files):
+        """One retained chunk's JSON, verified, for a native check."""
+        from ._buffers import native
+
+        raw, first, last, _, count, _ = self._read_post_raw(index, files, verify_manifest=False)
+        payload = self._unpack_post_payload(index, raw)
+        try:
+            identity = _encode(self._post_identity).decode()
+            native.validate_post_chunk_payload(payload, identity, self._post_run_id, first, last, count, False)
+            return payload.decode("utf-8")
+        except (ValueError, UnicodeDecodeError) as error:
+            raise ProtocolError(str(error)) from error
+
+    def _second_run(self, manifest):
+        """What the program meets when it is run again for the next part, without a declared machine: read from its
+        first blocks and from where it ends, and nothing of the job is replayed."""
+        from ._buffers import native
+        from .playback import _JournalFiles
+
+        run = native.SecondRun(
+            _encode(manifest["definition"]).decode(),
+            self.wait_ready().payload.tobytes().decode(),
+            _encode(manifest.get("avoid", [])).decode(),
+        )
+        if not run.follows():
+            return ()
+        with _JournalFiles(self.directory) as files:
+            read = 0
+            while read < self._post_chunks:
+                read += 1
+                if run.push(self._chunk_text(read - 1, files)):
+                    break
+            # Its end: the last chunk that moves an axis or changes the tool.
+            for index in range(self._post_chunks - 1, read - 1, -1):
+                text = self._chunk_text(index, files)
+                if any(
+                    check["motion"] is not None
+                    or any(e["kind"] == "tool_change" for e in check.get("control_effects") or ())
+                    for check in json.loads(text)["checked"]
+                ):
+                    run.push(text)
+                    break
+        return tuple(json.loads(run.finish(getattr(self, "_post_cancel", None))))
 
     def check_release(self, *, accept=(), timeout=300):
         """Run the export gate without collecting text or writing an NC file.

@@ -330,13 +330,15 @@ def gate(findings, accept):
         raise ExportRefused(refused, {f["status"] for f in refused})
 
 
-def unchecked_machine():
-    """The machine check's report for a machine without a crash model."""
+def unchecked_machine(second_run=()):
+    """The machine check's report for a machine without a crash model. ``second_run``: what the program meets on its
+    way to the start when it is run again for the next part, which needs no machine to be followed
+    (src/second_run.rs)."""
     detail = "no declared machine crash model; supply Machine.crash_model or explicitly accept unchecked_machine"
     return dict(
         status="unchecked_machine",
         complete=False,
-        findings=[dict(kind="unchecked_machine", bodies=["machine", "program"], detail=detail)],
+        findings=[dict(kind="unchecked_machine", bodies=["machine", "program"], detail=detail), *second_run],
     )
 
 

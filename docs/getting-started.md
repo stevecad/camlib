@@ -225,7 +225,9 @@ gauge line is at `gauge_z_mm`, then at rapid to `xy_mm` (leave it out to keep
 X and Y). Both moves are planned, checked against stock, fixtures and machine
 travel, posted before the spindle and coolant stop, and decoded like every
 other move. camlib assumes no end position: give none and the program ends as
-it does today. Lathe setups end at their turret index position
+it does today. The next part begins from there: a program that ends low beside a
+taller blank or a clamp goes through it as it is run again, which its release
+[finds](posts.md#run-again-for-the-next-part). Lathe setups end at their turret index position
 (`initial_position_mm`) and take no end position.
 
 ## Reading the results

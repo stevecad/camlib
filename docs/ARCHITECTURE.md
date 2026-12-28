@@ -618,6 +618,13 @@ none (its columns reach its box's faces).
   against actual decoded output and native stock replay. Export requires it,
   or explicit `unchecked_machine` acceptance. See [machine coverage](machine.md)
   for the exact physical-input contract and unsupported paths.
+- A clear program is not yet clear for the next part: it is run again with the
+  axes where it ended and a new blank on the table. `src/second_run.rs` reads
+  the opening blocks out of the checked records and works out where they lead
+  from there; `machine::Session::run_again` follows them on a declared machine,
+  `second_run::Unmodelled` without one. Both take the axes a block moves from
+  its words, not from the plan: an axis whose word the post left out stays where
+  the last run ended.
 
 - Some arcs cannot be written with equal start and end radii at 3 decimals; see
   `docs/posts.md` and issue #58.

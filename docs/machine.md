@@ -286,6 +286,44 @@ it, index moves included, on the stock the setups share.
 joints before there is a program: index moves are refused by it, naming the two
 bodies and the angles.
 
+### The second run
+
+After the last block and the declared end route the check follows the program as
+it is run again for the next part ([posts.md](posts.md#run-again-for-the-next-part)
+says what the way is made of). The machine stands where the first run left it,
+with that run's last tool, and the stock is the one the program began with:
+
+- That tool, the head and the other bodies must be clear of the new blank as they
+  stand there.
+- The change to the first tool runs over its declared route from there. Its index
+  envelope is examined where it is changed. The envelope of the first change need
+  not hold the program's last tool: that one is examined itself, on its way there.
+- Every opening block runs from where the machine stands to the axes it names. All
+  body pairs are examined over it like a route between machine positions, in the
+  whole box of its ends with `rapid_mode="axis_independent"`. The tool is held to
+  the blank by its own profile, and to the scene's bodies and the first
+  operation's avoid areas, which no crash model has.
+
+`program_end_route_mm` is what M30 moves: a control that sends Z home at the end
+of the program is clear by that. The calibration intervals count wherever a
+machine position or another tool's length puts the tool; one tool that ends where
+its own words sent it stands beside the blank as exactly as it cut the last one.
+Findings are in the report with the route `second_run` and no motion ID. They are
+gated like the others: a violation where the machine certainly passes there, else
+`uncertain`.
+
+With rotary joints the same is done from the angles the program ends at, over the
+machine positions (`G53`) and the turns it makes before its first tool. A program
+that begins with those is brought to one place whatever it finds, but the way
+there, and the turn back with a new blank on the table, are the second run's own.
+A program that was told where its joints start (`start_rotary_deg`,
+`initial_rotary_deg`) and does not turn them all back there itself is not
+followed: they stand where the operator puts them, and the program's premises say
+so.
+
+Not covered: what an operator moves by hand between two parts, and the change to
+a tool other than the program's own last one, when another program ran between.
+
 ## Limits and external premises
 
 - The actual machine, work offset, H/D tables, tool lengths, fixture positions,

@@ -17,7 +17,7 @@ import threading
 import os
 
 from .playback import RecordedRun
-from .posted import PostedRun, _CHUNK, _MOVE
+from .posted import PostedRun, _CHUNK, _MANIFEST_LIMIT, _MOVE
 from .simulation import Frame, FRAME_LIMIT, MANIFEST_LIMIT, ProtocolError, SimulationError, VerificationStream, _Decoder
 
 _META_LIMIT = 4 * 1024**2
@@ -149,7 +149,7 @@ class SavedPostedRun(SavedRecordedRun, PostedRun):
     def __init__(self, directory, saved, *, executable=None):
         super().__init__(directory, saved, executable=executable)
         path = self.directory / 'post-manifest.json'
-        if path.stat().st_size > 2 * 1024**2:
+        if path.stat().st_size > _MANIFEST_LIMIT:
             raise ProtocolError('oversized saved post manifest')
         raw = path.read_bytes()
         post = json.loads(raw)

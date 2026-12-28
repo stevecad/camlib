@@ -139,7 +139,7 @@ pub fn premise(axes: &[usize], position: Vec3, room: Option<&StartRoom>) -> Stri
 }
 
 /// Whether a dialect in its JSON form is a lathe's (`_is_lathe`).
-fn is_lathe(dialect: &Value) -> bool {
+pub(crate) fn is_lathe(dialect: &Value) -> bool {
     dialect.get("x_diameter") == Some(&Value::Bool(true))
         || dialect.get("tool_change").and_then(Value::as_str) == Some("lathe_t")
         || dialect

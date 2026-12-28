@@ -220,9 +220,28 @@ impl Carried {
     pub fn tool(&self) -> &Rigid {
         &self.tool
     }
+    /// Where the setup is in the part.
+    pub fn setup_frame(&self) -> &WorkFrame {
+        &self.frame
+    }
     /// Where the rotary joints stand.
     pub fn rotary(&self) -> [f64; 2] {
         self.rotary
+    }
+    /// The joints stand at `rotary`.
+    pub fn stand_at(&mut self, rotary: [f64; 2]) {
+        self.rotary = rotary;
+    }
+    /// The program begins again in its first setup, at `frame` in the part,
+    /// on a new blank. The joints stay where they are.
+    pub fn begin_again(&mut self, frame: &WorkFrame) {
+        self.frame = frame.clone();
+        self.bored = Bored::default();
+        self.tree = None;
+        self.seconds = None;
+        self.follows = Follows::Unknown;
+        self.named = [None; 3];
+        self.stands = Follows::Unknown;
     }
     /// The time the next move's blocks state.
     pub fn state_time(&mut self, seconds: Option<f64>) -> Result<(), String> {
@@ -245,7 +264,12 @@ impl Carried {
     }
     /// The linear joints as a rigid image of the program's coordinates with
     /// the rotary joints at `rotary`, and what the tool adds.
-    fn placed(&self, prepared: &Prepared, rotary: &[f64; 2], gauge: Vec3) -> (WorkFrame, Vec3) {
+    pub fn placed(
+        &self,
+        prepared: &Prepared,
+        rotary: &[f64; 2],
+        gauge: Vec3,
+    ) -> (WorkFrame, Vec3) {
         let rig = &prepared.rig;
         rig.placement(&self.frame, rotary, rig.tip_zero(&self.tool, gauge))
     }
@@ -415,7 +439,7 @@ impl Session {
         self.carried_joints(to, held, independent, bodies, at, cancel)
     }
     /// The same with the rotary joints turning to `rotary`.
-    fn carried_joints(
+    pub(super) fn carried_joints(
         &mut self,
         to: Vec3,
         rotary: [f64; 2],
