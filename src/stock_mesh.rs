@@ -708,7 +708,7 @@ fn bounded_mesh(
 /// [`Stock::finished_mesh`]). Neighbouring cells share their vertices exactly
 /// (no T-junctions), so the mesh passes [`StockMesh::new`]'s checks, and read
 /// back on the same grid it gives the same upper bounds. Cells of one height
-/// beside each other in a row are one face, up to [`FACE_CELLS`] of them, so
+/// beside each other in a row are one face, up to 64 of them (`FACE_CELLS`), so
 /// flat stock is a small mesh. Where every cell has a height of its own (a
 /// finely finished surface) it is some 250 bytes a cell.
 pub fn height_field_mesh(
