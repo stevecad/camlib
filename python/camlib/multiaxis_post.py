@@ -3422,6 +3422,12 @@ class RotaryPostEngine(PostEngine):
         d, post, rw, m = self.decoder, self.post, self.rw, self.machine
         block, _, upto = out.pieces[-1]
         motion = block.motion
+        if isinstance(motion.curve, Arc):
+            # The comparison below is of straight blocks: it would not see the arc cut off.
+            raise ValueError(
+                f'{motion.operation}: move {motion.id} is an arc, and a block of joint positions is written as a '
+                'straight line: give the arc as a planned move, or as chords'
+            )
         if post.switches_law and self.mode == 'tool_centre_point':
             declared = 'tip_line' if rw.tool_centre_law == 'joints' else 'great_circle'
             law = 'tip_line' if block.reposition else declared

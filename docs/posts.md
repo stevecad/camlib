@@ -990,6 +990,11 @@ a head that would have to turn over one place with the beam on is refused, and
 so is any program read back with its beam on in a rapid or while the head turns
 on the spot.
 
+A sheet no edge of which leans is posted without the tool centre point mode, its
+arcs as `G2` and `G3`; with a leaning edge in the program, the arcs of its upright
+cuts are short lines. A SINUMERIK's clearance control needs the transformation, so
+with `height_control` its program has `TRAORI` either way.
+
 **A plasma torch:**
 
 | | LinuxCNC (`post_linuxcnc_bevel`) | EDGE Connect (`post_edge_connect`) |
