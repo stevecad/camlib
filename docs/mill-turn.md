@@ -284,6 +284,9 @@ the dialect's decoder reads from its blocks; every move ends where it was
 planned on the part, by the declared kinematics worked out apart from the
 engine; and the program as read runs through every check above from the bar.
 
+Two-axis turning alone on a Haas lathe has a post of its own, for an ordinary
+lathe setup: [Haas lathe post](haas-lathe-post.md).
+
 ## Not covered
 
 - `TurnToolChange` modes of the turning setup: a mill-turn job has one place

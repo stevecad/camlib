@@ -97,7 +97,7 @@ premises.
 
 Postprocessors: every machine is a `camlib.post.Machine` with a declared dialect
 (`GCodeDialect.linuxcnc()` for LinuxCNC). Documented Python controller posts:
-GRBL 1.1h (with laser mode), Haas NGC, [Makera Carvera](docs/carvera-post.md), FANUC 0i-MB and FANUC lathes (system A), LNC milling (LNC-M8000),
+GRBL 1.1h (with laser mode), Haas NGC (mill and [lathe](docs/haas-lathe-post.md)), [Makera Carvera](docs/carvera-post.md), FANUC 0i-MB and FANUC lathes (system A), LNC milling (LNC-M8000),
 Siemens 808D (native and ISO) and Centroid CNC12 (mill, lathe and plasma),
 LinuxCNC QtPlasmaC and WinCNC (plasma). Posts for rotary axes: LinuxCNC,
 Haas NGC, FANUC 30i/31i/32i-B, SINUMERIK 840D sl and Centroid CNC12

@@ -419,7 +419,7 @@ and [FANUC 0i-MB](fanuc-0imb-post.md) uses `controller.name="fanuc_0i_mb"`.
 All three Python examples stay available. Remaining controller
 subclasses require Python. Rust job replay does not yet support lathe setups.
 
-Python controller posts (examples): GRBL 1.1h (laser mode `M4 S`), Haas NGC, Makera Carvera,
+Python controller posts (examples): GRBL 1.1h (laser mode `M4 S`), Haas NGC (mill and lathe), Makera Carvera,
 FANUC 0i-MB, FANUC lathe (G-code system A), LNC milling (LNC-M8000), Siemens 808D (native and ISO),
 Centroid CNC12 (mill, lathe and plasma), LinuxCNC QtPlasmaC, WinCNC plasma.
 With rotary axes: LinuxCNC, Haas NGC, FANUC 30i/31i/32i-B, SINUMERIK 840D sl and
