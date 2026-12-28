@@ -1444,8 +1444,8 @@ fn an_offset_along_another_axis_is_not_turned_onto_this_one() {
     assert_eq!(run(None), Status::Uncertain);
 }
 
-/// What a second run finds of an avoid area `gap` beside the cutter (radius
-/// 1) at Y0, on its way level from the end over to the start, which the first
+/// What a second run finds of an avoid area `gap` beside the cutter of radius
+/// 1 at Y0, on its way level from the end over to the start, which the first
 /// run goes round above. The offset is known to 0.1 in Y.
 fn level_again(m: &Model, frame: &WorkFrame, blocks: Vec<(Line, Checked)>, gap: f64) -> Status {
     let mut m = m.clone();
