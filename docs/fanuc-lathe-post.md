@@ -83,14 +83,21 @@ and no axis moves, so the new tool's point is not where the old one's was
 the tool move by the offset at the T code (the first row). With LGT = 1 and
 LWM = 1 it moves with the next axis command, which is the third row's rapid.
 
-With `tool_change_tip_within_mm` each `T<tt><oo>` after the first is
-followed by the rapid of the new tool's tip to the job's start position
-(`T0202`, then `G0 X120. Z80.`): the one rapid here that may move both
-axes at once. The new tool has been checked everywhere
+After the program's first `T<tt><oo>`, whichever row it is, comes the rapid of
+X and Z to the job's start position (`T0101`, then `G0 X60. Z20.`). camlib
+starts a program with its first tool there. Run again for the next part, that
+is only so once the tool is brought there: `T0101` finds the turret where the
+last tool was put away, and the first tool's tip is off the start by the
+difference of the two offsets. That rapid is not checked against the new bar:
+start where the first tool, too, clears it from anywhere the offsets can put it.
+
+With `tool_change_tip_within_mm` each later `T<tt><oo>` is followed by the same
+rapid (`T0202`, then `G0 X120. Z80.`). These are the only rapids here that may
+move both axes at once. A tool after the first has been checked everywhere
 within the bound of where the old one stopped, and so on every path that
 rapid can take (see
 [The carriage kept within a stated bound](operations.md#the-carriage-kept-within-a-stated-bound)).
-Read back, any other block after the `T` word is refused.
+Read back, any other block after such a `T` word is refused.
 
 Arcs need exactly consistent words (`radius_tolerance_mm=0`) within
 `min(machine.tolerance_mm, setup.tolerance_mm)`: an arc that cannot be written

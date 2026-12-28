@@ -5893,9 +5893,12 @@ read back, and the refusal names the setup's start position, where the
 program writes it and the output resolution: give a start the output writes
 exactly (on the grid of its decimals), or one further from the work.
 
-The program's first tool is the one mounted when the program starts, with
-its point at the start position: there is no tool before it and nothing to
-regroup. Tools may still declare `carriage_to_tip_mm` (they are not read);
+The program's first tool starts with its point at the start position. Its `T`
+word is followed by the same rapid, on every lathe and in every mode: run again
+for the next part, the change finds the turret where the last run left it
+([Before the tool first comes down](posts.md#before-the-tool-first-comes-down)).
+There is no tool before it in the plan, so no box is checked for it: start where
+it, too, clears a new bar from anywhere the offsets can put it. Tools may still declare `carriage_to_tip_mm` (they are not read);
 two declared offsets further apart than the bound are refused, since the
 bound is then false. Without `tip_within_mm`, `carriage_kept()` is the
 exact form above and nothing about it changes.

@@ -758,6 +758,14 @@ impl Dialect {
     pub fn declares(&self, effect: &str) -> bool {
         self.commands.iter().any(|c| c.effect == effect)
     }
+    /// A lathe's dialect (`_is_lathe`): X words are diameters, tools change
+    /// with lathe T words, or it declares a lathe X mode (LinuxCNC G7/G8).
+    pub fn is_lathe(&self) -> bool {
+        self.x_diameter
+            || self.tool_change == "lathe_t"
+            || self.declares("lathe_diameter_mode")
+            || self.declares("lathe_radius_mode")
+    }
     pub fn fixed(&self, effect: &str) -> bool {
         self.fixed_modes.iter().any(|m| m == effect)
     }

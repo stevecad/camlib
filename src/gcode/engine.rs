@@ -6,6 +6,7 @@ use super::decode::{Context, Decoder};
 use super::machine::Machine;
 use super::post::{DefaultPost, Hook};
 use super::rotary::Indexed;
+use crate::first_descent::StartRoom;
 use crate::motion::{Curve, Event, Program};
 use crate::post_intent::{IntentChecker, Output, Settings};
 use crate::stock::CancelSignal;
@@ -178,6 +179,7 @@ impl Engine {
             .collect();
         let start = header.initial_position_mm;
         let start = indexed.as_ref().map_or(start, |i| i.point_to_words(start));
+        let beam = !beams.is_empty();
         let mut decoder = Decoder::new(&bare, start, beams)?;
         decoder.set_probing_tools(&header.tools);
         post.geometry_tolerance_mm = header.tolerance_mm;
@@ -201,6 +203,16 @@ impl Engine {
             "decoder": identity.decoder,
             "decoder_version": identity.decoder_version,
         });
+        // X and Y are named before the tool first comes down, unless the
+        // blocks that turn the table have sent them to machine positions.
+        if !beam {
+            let room = StartRoom::new(&definition["machine"], None);
+            let opening: &[String] = indexed.as_ref().map_or(&[], |i| i.lines.as_slice());
+            if !m.dialect.is_lathe() && !opening.iter().any(|l| l.starts_with("G53")) {
+                decoder.stand_at_start(room.clone())?;
+            }
+            post.name_the_start(room, opening);
+        }
         let settings = Settings {
             capabilities: m.capabilities(),
             tolerance_mm: m.tolerance_mm,
@@ -263,6 +275,12 @@ impl Engine {
             },
             first,
         ))
+    }
+
+    /// What the program rests on besides the machine's declaration, one
+    /// sentence each (`PostEngine.premises`).
+    pub fn premises(&self) -> Vec<String> {
+        self.post.start_premise.iter().cloned().collect()
     }
 
     /// The decoded position, where the controller is, in the setup's

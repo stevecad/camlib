@@ -53,7 +53,12 @@ from .postprocessor import (
     NativeGCodeDecoder,
     PostEngine,
     RotarySetup,
+    _axis_words,
+    _beam_tools,
     _kind,
+    _may_name,
+    _start_premise,
+    _start_room,
     _tool_table_mismatch,
     _typed,
     _uncommented,
@@ -310,6 +315,8 @@ class RotaryDecoder:
         self.blocks = []
         self._fed = None
         self._cols = None
+        # X and Y some block read has named, and some block before the last.
+        self.said = self.said_before = (False, False)
         self._per_minute = None
         if self.feed_mode is None:
             code = machine.dialect.code('feed_per_minute')
@@ -882,7 +889,15 @@ class RotaryDecoder:
     def _read(self, lines, context=None):
         self.blocks = []
         out = []
-        for event in super()._read(lines, context):
+        read = super()._read(lines, context)
+        named = [
+            _axis_words(line, self.machine.dialect)[:2]
+            for k, line in enumerate(lines)
+            if k >= len(self.held) or not self.held[k]
+        ]
+        self.said_before = tuple(s or any(w[i] for w in named[:-1]) for i, s in enumerate(self.said))
+        self.said = tuple(s or any(w[i] for w in named) for i, s in enumerate(self.said))
+        for event in read:
             if isinstance(event, _LengthOn):
                 continue
             if isinstance(event, Motion) and (not self.blocks or all(event is not b.motion for b in self.blocks)):
@@ -1312,6 +1327,8 @@ class RotaryPost:
     # The mode is cancelled before the retract in machine coordinates, not
     # after it.
     leaves_before_retract = False
+    # The engine names X and Y before the tool first comes down.
+    names_start = False
     # A mode's first moves write X and Y in one block and Z in another.
     states_xy_then_z = False
     # The control has words for the law of the tool axis (on_law), and a turn
@@ -1673,6 +1690,7 @@ class RotaryPostEngine(PostEngine):
         self.decoder = self.decoder_type(m, program)
         self.post.geometry_tolerance_mm = program.tolerance_mm
         self.post.setup_tolerance_mm = self.setup_tolerance_mm
+        self._starts = self._unread = not _beam_tools(program.tools)
         lines = self.post._call('on_begin', replace(program, events=()), limit=32)
         actions = self.decoder.read(lines)
         if self.decoder.ended or any(
@@ -2164,6 +2182,10 @@ class RotaryPostEngine(PostEngine):
             self._face_sense = rw.declared('polar_sense', '1 when the second word points along machine +Y, else -1')
         self._start_mode(row, mode)
 
+    @property
+    def premises(self):
+        return tuple(self.report['premises'])
+
     def _premise(self, text):
         if text not in self.report['premises']:
             self.report['premises'].append(text)
@@ -2194,11 +2216,13 @@ class RotaryPostEngine(PostEngine):
             if height < 0:
                 self._move_own(row, over, (2,))
             self._move_own(row, over, (0, 1))
+            self._come_down(start, row)
             self._move_own(row, start, (2,))
             return
         if math.dist(over, here) > _SAME or post.prefix or d.unstated:
             self._move_own(row, over, (0, 1, 2))
         if math.dist(over, start) > _SAME:
+            self._come_down(start, row)
             self._move_own(row, start, (0, 1, 2))
 
     def _move_own(self, row, tip, axes, hold=True):
@@ -2538,6 +2562,9 @@ class RotaryPostEngine(PostEngine):
         self._rows.append(_Row(lines, effects=[e.to_dict() for e in read] or [event.to_dict()]))
 
     _pending = None
+    # Whether the tool is still to come down for the first time: as the
+    # program is written, and as it is read back.
+    _starts = _unread = False
 
     def _probe(self, event):
         """A probing cycle stores what it measured in the work offset, which is the part's place with the table at
@@ -2550,6 +2577,7 @@ class RotaryPostEngine(PostEngine):
                 'rotary axis at 0: on a turned table the error would go to the wrong axes. Probe in a setup in the '
                 'part\'s own frame with the table at 0'
             )
+        self._come_down()
         post.position_mm = d.position
         lines = post._call('on_probe', event)
         read = d.read(lines, {'probe': event.to_dict()})
@@ -2609,6 +2637,7 @@ class RotaryPostEngine(PostEngine):
         if not covered:
             self._ready(c.start)
             self._at_setup_axis()
+            self._come_down(c.end)
         self._plan_at = tuple(c.end)
         rapid = motion.kind in ('rapid', 'shift') and motion.feed_mm_min is None
         if rapid and not covered and m.traverse_feed_mm_min is not None:
@@ -2696,6 +2725,56 @@ class RotaryPostEngine(PostEngine):
         self._move_own(row, self.decoder.tip, tuple(i for i in range(3) if placed[i]), hold=False)
         if row.lines:
             self._rows.append(row)
+
+    def _come_down(self, end=None, row=None):
+        """Before the tool first comes down, on its way to ``end`` (setup coordinates; None: a probing cycle), X and Y
+        are named at the height it stands at (PostProcessor._come_down): run again, a program that does not begin with
+        machine positions (G53) finds the machine where the last run left it. The block goes into ``row``, or one of
+        its own."""
+        post, d = self.post, self.decoder
+        if not self._starts or d.tip is None:
+            return
+        if all(post._named):
+            self._starts = False
+            return
+        half = 0.5 * (25.4 if self.machine.output_units == 'inch' else 1) * 10**-self.machine.decimals
+        if end is not None and _dot(_sub(d.tip, end), d.setup_axis()) <= half:
+            return
+        self._starts = False
+        room = _start_room(self.machine)
+        may = _may_name(room, d.position) if self.mode == 'joints' else (False, False)
+        due = [i for i in (0, 1) if not post._named[i]]
+        axes = tuple(i for i in due if may[i])
+        if axes:
+            into = _Row([]) if row is None else row
+            self._move_own(into, d.tip, axes, hold=False)
+            if row is None and into.lines:
+                self._rows.append(into)
+        left = [i for i in due if not may[i]]
+        if left:
+            why = None if self.mode == 'joints' else f"the words of the {self.mode} mode are not the machine's own axes"
+            self._premise(_start_premise(left, d.position, room, why))
+
+    def _read_start(self, b):
+        """Refuse a program whose tool first comes down over an X or Y no block before that one has named, where a word
+        would have stayed inside the travel: from the lines as they were read."""
+        d = self.decoder
+        if not self._unread or b.tip_start is None or b.tip_end is None or None in b.start:
+            return
+        if _dot(_sub(b.tip_start, b.tip_end), d.setup_axis()) <= 2 * self.machine.tolerance_mm:
+            return
+        self._unread = False
+        room = _start_room(self.machine)
+        if self.mode != 'joints' or room is None:
+            return
+        may = _may_name(room, _sub(b.start, room[0]), 1e-6)
+        missing = [i for i in (0, 1) if may[i] and not d.said_before[i]]
+        if missing:
+            raise ValueError(
+                f'{self._operation}: the tool first comes down and no block has named '
+                f'{" and ".join("XY"[i] for i in missing)}: run again for the next part, the program finds the '
+                'machine where the last run left it'
+            )
 
     def _through_hook(self, source, mapped, interval):
         """A move written by the control's three-axis post: ``mapped`` is the plan in the program's words."""
@@ -3139,6 +3218,7 @@ class RotaryPostEngine(PostEngine):
         d = self.decoder
         self._ready(blocks[0].motion.curve.start)
         self._check_start(blocks[0])
+        self._come_down(blocks[0].motion.curve.end)
         held = [
             j.word
             for i, j in enumerate(self.kin.joints)
@@ -3596,6 +3676,7 @@ class RotaryPostEngine(PostEngine):
     def _check_block(self, b):
         """A decoded block against the machine's own travel, rates and feeds."""
         m = self.machine
+        self._read_start(b)
         for j, a, z in zip(self.kin.joints, b.rotary_start, b.rotary_end):
             for v in (a, z):
                 if (

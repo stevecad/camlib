@@ -70,6 +70,7 @@ pub mod engagement;
 pub mod facing;
 pub mod feed_policy;
 pub mod finishing;
+pub mod first_descent;
 mod fixture_grip;
 pub mod fixtures;
 pub mod flat;

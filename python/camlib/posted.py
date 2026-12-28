@@ -277,8 +277,7 @@ def _check_lathe_tool_change(machine, config):
             native.check_lathe_machine_route(json.dumps(change))
         if machine.tip_travel_mm is not None:
             # Check the regroup region against tip_travel_mm before any
-            # simulation or program is written (#432). The first tool is
-            # already mounted at the start position (nothing to regroup).
+            # simulation or program is written (#432).
             active = None
             for op in turning['operations']:
                 tool = op['tool']
@@ -1024,7 +1023,17 @@ class PostedRun(RecordedRun):
                 max_chunk_bytes=self._post_largest,
                 **({'arc_output': arc} if (arc := self._arc_output_status()) is not None else {}),
                 **({'motion_scheduling': deepcopy(self._post_scheduling)} if self._post_scheduling is not None else {}),
+                **({'premises': list(premises)} if (premises := self.premises) else {}),
             )
+
+    @property
+    def premises(self):
+        """What the program rests on besides the machine's declaration, one sentence each (a machine that must stand
+        at the setup's start each time the program is run)."""
+        saved = getattr(self, '_post_premises', None)
+        if saved is not None:
+            return tuple(saved)
+        return tuple(getattr(getattr(self, '_engine', None), 'premises', ()))
 
     def _arc_output_status(self):
         # Live lowered runs report their engine's counts; reopened snapshots
@@ -1391,6 +1400,7 @@ class PostedRun(RecordedRun):
             unchecked=unchecked(self._verification_config(), turning=self._config.get('turning') is not None)
             + (("machine",) if machine["status"] == "unchecked_machine" else ()),
             material=material,
+            premises=self.premises,
         )
 
     def _iter_export_line_chunks(self):

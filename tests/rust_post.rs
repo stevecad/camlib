@@ -545,12 +545,13 @@ fn a_t_word_within_a_stated_bound_must_be_followed_by_its_regroup_rapid() {
         .lines()
         .map(String::from)
         .collect();
-    // The second T word, then the rapid of X (a diameter) and Z to the
-    // start position (radius 20, z 5); the first tool gets none.
+    // Each T word, then the rapid of X (a diameter) and Z to the start
+    // position (radius 20, z 5): run again, the first one finds the turret
+    // with the last tool's tip there.
     let change = program.iter().position(|l| l == "T0404").unwrap();
     assert_eq!(program[change + 1], "G0 X40 Z5");
     let first = program.iter().position(|l| l == "T0203").unwrap();
-    assert_eq!(program[first + 1], "M3 S800");
+    assert_eq!(program[first + 1..first + 3], ["G0 X40 Z5", "M3 S800"]);
 
     // The decoder alone, on the same blocks as far as the T word.
     let input: Value = serde_json::from_str(LATHE_REGROUP).unwrap();
@@ -561,10 +562,26 @@ fn a_t_word_within_a_stated_bound_must_be_followed_by_its_regroup_rapid() {
         kind: MoveKind::Rapid,
     };
     let mut decoder = Decoder::new(&machine, [20., 0., 5.], Default::default()).unwrap();
-    for line in &program[..change] {
+    let read = |decoder: &mut Decoder, lines: &[String]| {
         decoder
-            .read(std::slice::from_ref(line), Some(&context))
-            .unwrap_or_else(|e| panic!("{line}: {e}"));
+            .read(lines, Some(&context))
+            .unwrap_or_else(|e| panic!("{lines:?}: {e}"));
+    };
+    for line in &program[..first] {
+        read(&mut decoder, std::slice::from_ref(line));
+    }
+    // The first T word alone, or with another block after it, is refused.
+    for blocks in [&["T0203"][..], &["T0203", "M3 S800"], &["T0203", "G0 Z5"]] {
+        let lines: Vec<String> = blocks.iter().map(|b| b.to_string()).collect();
+        let error = decoder.clone().read(&lines, Some(&context)).unwrap_err();
+        assert!(
+            error.contains("the first T word is followed by the rapid of X and Z to the program's start position, radius 20, z 5 mm"),
+            "{blocks:?}: {error}"
+        );
+    }
+    read(&mut decoder, &program[first..first + 2]);
+    for line in &program[first + 2..change] {
+        read(&mut decoder, std::slice::from_ref(line));
     }
     let after = |blocks: &[&str]| {
         let lines: Vec<String> = blocks.iter().map(|b| b.to_string()).collect();

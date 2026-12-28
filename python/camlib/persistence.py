@@ -163,6 +163,7 @@ class SavedPostedRun(SavedRecordedRun, PostedRun):
         self._post_largest, self._post_finished = status['max_chunk_bytes'], True
         self._post_scheduling = deepcopy(status.get('motion_scheduling'))
         self._post_arc_output = deepcopy(status.get('arc_output'))
+        self._post_premises = tuple(status.get('premises', ()))
         if status['finished'] is not True or self._post_count != self._available:
             raise ProtocolError('saved journal has no complete checked finish')
         if status['run_id'] != self._post_run_id or status['identity'] != self._post_identity:

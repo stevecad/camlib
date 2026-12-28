@@ -467,9 +467,10 @@ class LatheToolChangeWithinABoundTest(unittest.TestCase):
             # The T word, then the rapid of both axes to the start position.
             i = text.index("T0202")
             self.assertEqual(text[i + 1], regroup_block(module))
-            # The first tool is the one mounted at the start: no regroup.
+            # The first tool too: run again, the T word finds the turret with
+            # the last tool's tip at the start.
             j = text.index("T0101")
-            self.assertNotEqual(text[j + 1], regroup_block(module))
+            self.assertEqual(text[j + 1], regroup_block(module))
             # Against the program of a turret that brings every tool to the
             # start: that one block more, and the blade's first move then
             # names X as well (the regroup commanded both axes under the new
@@ -563,7 +564,7 @@ class LatheToolChangeWithinABoundTest(unittest.TestCase):
             class Edited(post):
                 def on_tool_change(self, event):
                     super().on_tool_change(event)
-                    if len(self._lines) > 1:
+                    if event.tool == "groove2":
                         self._lines = edit(list(self._lines))
 
             return Edited
@@ -851,10 +852,11 @@ class LatheToolChangeTipTravelTest(unittest.TestCase):
             with self.assertRaisesRegex(Exception, "machine X.*90.000200 mm, above its limit 90.000000"):
                 nc(off_plan, off_machine, post, decoder)
 
-    def test_the_first_tool_is_not_regrouped_and_not_checked_against_a_regroup_box(self):
-        # One-tool job: cnmg is mounted at the start (60, 0, 80). No second tool
-        # means no regroup rapid; tip_travel_mm covers (60, 0, 80) and all moves,
-        # while (60, 80) ± (30, 40) reaches (90, 120) outside tip_travel_mm.
+    def test_the_first_tool_goes_to_the_start_and_is_not_checked_against_a_regroup_box(self):
+        # One-tool job: the plan starts with cnmg at the start (60, 0, 80), and
+        # the T word is followed by the rapid there. No second tool means no box
+        # to check; tip_travel_mm covers (60, 0, 80) and all moves, while
+        # (60, 80) ± (30, 40) reaches (90, 120) outside tip_travel_mm.
         one_tool = job(
             tools=(camlib.TurnToolSetting(cnmg(), 1, 1),),
             operations=(
@@ -870,7 +872,8 @@ class LatheToolChangeTipTravelTest(unittest.TestCase):
             m = bounded(module, plan, tip_travel_mm=tight)
             text = nc(plan, m, post, decoder).splitlines()
             j = text.index("T0101")
-            self.assertNotEqual(text[j + 1], regroup_block(module))
+            self.assertEqual(text[j + 1], regroup_block(module))
+            self.assertEqual(text.count(regroup_block(module)), 1)
 
     def test_a_bounded_job_without_tip_travel_is_byte_identical_to_7c7ffbc(self):
         import json
@@ -934,7 +937,9 @@ class ByteIdentityTest(unittest.TestCase):
 # fed from X44 through 6.7 mm of air in nine pecks. The compiled setups and the
 # machine definitions are the ones of before; every .nc hash below (here, in
 # BEFORE_421 and in BOUNDED_NO_TRAVEL_7C7FFBC) differs from the earlier
-# commit's program by those blocks only.
+# commit's program by those blocks, and by the first tool's way to the start:
+# the rapid of X and Z after T0101, and the word of the axis that the first
+# rapids keep (they left it out while no block had named it).
 TIP_KEPT_SHA256 = {
     "centroid_lathe_post": "cdabbe0d8c36c893b1f585bbd6766348870f29c8fca231bc78d1d4210bf159f0",
     "fanuc_lathe_post": "b15c9603db17eff135f163781351179d8c4fb2b315a388afa0d83083486c9cf7",

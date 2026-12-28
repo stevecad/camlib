@@ -114,6 +114,12 @@ class StartPoseTest(unittest.TestCase):
         self.assertEqual(released.machine['status'], 'clear', released.machine)
         self.assertTrue(released.machine['complete'])
         self.assertEqual(tuple(released.findings), ())
+        # X and Y stay unnamed as the tool comes down: their words could take
+        # them past their travel. The program rests on the machine standing there.
+        self.assertEqual(len(released.premises), 1)
+        self.assertIn('does not name X and Y before the tool first comes down', released.premises[0])
+        self.assertIn(f'stand at work X{home[0]:g} Y{home[1]:g} then', released.premises[0])
+        self.assertIn('past the end of its travel', released.premises[0])
         # The Rust post writes the same program and releases it too.
         source = post_job_input(job, 'top', machine=m, run_id='homed-facing-fixture')
         source['manifest']['run']['id'] = 'homed-facing-fixture'
@@ -121,6 +127,7 @@ class StartPoseTest(unittest.TestCase):
         self.assertTrue(rust['released'], rust.get('refused'))
         self.assertEqual(rust['program'], released.text)
         self.assertEqual(rust['machine']['status'], 'clear')
+        self.assertEqual(rust['premises'], list(released.premises))
         # tests/machine.rs posts this input without Python.
         path = ROOT / 'fixtures/posts/rust/homed-facing'
         self.assertEqual(plain(source), json.loads(path.with_suffix('.json').read_text()))

@@ -734,20 +734,20 @@ class RustPostEventsTest(unittest.TestCase):
     def test_a_lathe_tool_change_within_a_bound_regroups_in_both_posts(self):
         """#421: a lathe whose T word moves no axis and whose tool post
         states only a bound (preserve_carriage with
-        tool_change_tip_within_mm): each T word after the first is followed
-        by the rapid of X and Z to the start, and each post's own decoder
-        reads it back."""
+        tool_change_tip_within_mm): each T word is followed by the rapid of
+        X and Z to the start, and each post's own decoder reads it back."""
         program, machine = lathe_regroup()
         text = self.assert_same(program, machine).splitlines()
         self.assertEqual(text[text.index("T0404") + 1], "G0 X40 Z5")
-        # The first tool is the one mounted at the start: nothing to regroup.
-        self.assertEqual(text[text.index("T0203") + 1], "M3 S800")
+        # The first tool too: run again, its T word finds the turret with the
+        # last tool's tip at the start.
+        self.assertEqual(text[text.index("T0203") + 1 :][:2], ["G0 X40 Z5", "M3 S800"])
         # tests/rust_post.rs reads this program with the Rust decoder alone;
         # its input must stay what this test posts.
         fixture = json.loads((ROOT / "fixtures/posts/rust/lathe-regroup.json").read_text())
         self.assertEqual(fixture, plain(dict(program=program.to_dict(), machine=machine.to_dict())))
         # The exact form of the same machine (every tool's offset declared)
-        # writes no such block, in either post.
+        # writes no such block after the second, in either post.
         tools = tuple(replace(t, carriage_to_tip_mm=(-25, -40)) for t in machine.tools)
         exact = replace(machine, tools=tools, tool_change_tip_within_mm=None)
         text = self.assert_same(program, exact).splitlines()

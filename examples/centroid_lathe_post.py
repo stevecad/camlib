@@ -12,6 +12,7 @@ Program shape:
     G54
     T0101                          tool 01, offset 01 (a new tool number runs
                                    the tool change: Z home, spindle and coolant off)
+    G0 X.. Z..                     to the start position
     G50 S3000 / G96 S200 M3        constant surface speed with its rpm limit
     (or M3 S<rpm>)
     G99 F0.25                      feed per revolution (G98 per minute)
@@ -40,7 +41,10 @@ Premises (declared, not checked on the machine):
   ToolSetting.carriage_to_tip_mm, or, when the offsets are only in the
   control's Offset Library, one bound for the tool post,
   tool_change_tip_within_mm: the T word is then followed by one rapid of X
-  and Z to the start position). The T word written is the same.
+  and Z to the start position). The T word written is the same. After the
+  program's first T word the same rapid is written whichever way the change
+  is declared: run again for the next part, the change finds the carriage
+  where the last run left it, with another tool's offset in force.
 - G0 runs each axis at its own maximum rate: a rapid moving both X and Z
   would not follow a straight line, so rapids move one axis at a time
   (refused otherwise; an axis that only settles onto its rounded word,
@@ -225,10 +229,10 @@ class CentroidLatheDecoder(NativeGCodeDecoder):
             self.hold_axes()
             return []
         words = text.split(' ')
-        # (The regroup rapid after a T word under tool_change_tip_within_mm
-        # is the one rapid that moves both axes: the tool was checked over
-        # the whole box that holds every path it can take. The generic
-        # decoder reads it and refuses anything else in its place.)
+        # (The rapid to the start after the first T word, and after every one
+        # under tool_change_tip_within_mm, is the one rapid that moves both
+        # axes: it stays where tools are changed. The generic decoder reads
+        # it and refuses anything else in its place.)
         if words[0] == d.code('rapid') and not self.regroup_pending:
             x = next((float(w[1:]) for w in words if w.startswith('X')), None)
             z = next((float(w[1:]) for w in words if w.startswith('Z')), None)
