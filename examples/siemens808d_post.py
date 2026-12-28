@@ -36,6 +36,32 @@ _CYCLE84 = (
     'VRT',
 )
 _NUMBER = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)')
+# The words of the native language this reference writes.
+NATIVE_COMMANDS = {
+    'units_mm': 'G710',
+    'units_inch': 'G700',
+    'absolute': 'G90',
+    'plane_xy': 'G17',
+    'feed_per_minute': 'G94',
+    'radius_off': 'G40',
+    'length_off': 'D0',
+    'cycles_off': 'MCALL',
+    'frame_reset': 'TRANS',
+    'exact_stop': 'G60',
+    'language_native': 'G290',
+    'compression_off': 'COMPOF',
+    'rapid': 'G0',
+    'linear': 'G1',
+    'arc_cw': 'G2',
+    'arc_ccw': 'G3',
+    'spindle_cw': 'M3',
+    'spindle_ccw': 'M4',
+    'spindle_off': 'M5',
+    'tool_change': 'M6',
+    'stop': 'M0',
+    'optional_stop': 'M1',
+    'end': 'M2',
+}
 
 
 def _check_coolant(codes):
@@ -58,6 +84,13 @@ class ReferenceMachine(Machine):
     # POSS, the oriented spindle stop CYCLE84 makes before tapping (manual
     # 166, 168), in degrees: 0 <= angle < 360 (SPOS, manual 109).
     tap_spindle_position_deg: float | None = None
+
+    # What a later SINUMERIK's reference says differently (siemens828d_post.py).
+    largest_edge = 9
+    stored_offsets = ('G54', 'G55', 'G56', 'G57', 'G58', 'G59')
+
+    def native_commands(self):
+        return NATIVE_COMMANDS
 
     def __post_init__(self):
         super().__post_init__()
@@ -82,41 +115,20 @@ class ReferenceMachine(Machine):
         if (
             self.planes != ('xy',)
             or self.max_tool_number > 32000
-            or self.max_length_register > 9
+            or self.max_length_register > self.largest_edge
             or len(self.tools) > 64
         ):
-            raise ValueError('reference subset requires G17, T1..32000, D1..9 and <=64 configured tool/edge fields')
+            raise ValueError(
+                f'reference subset requires G17, T1..32000, D1..{self.largest_edge} and <=64 configured '
+                'tool/edge fields'
+            )
         if math.dist(self.work_to_machine.z, (0, 0, 1)) > 1e-12:
             raise ValueError('reference subset requires vertical machine tool axis')
         if self.dialect.length_activation != 'tool_edge' or self.dialect.radius_tolerance_mm != 0:
             raise ValueError('reference uses per-tool D and uncorrected exact-IJK circles only')
         if self.arcs != (self.curve_policy == 'exact_ijk') or self.helices != (self.curve_policy == 'exact_ijk'):
             raise ValueError('curve capabilities must match reference policy')
-        expected = {
-            'units_mm': 'G710',
-            'units_inch': 'G700',
-            'absolute': 'G90',
-            'plane_xy': 'G17',
-            'feed_per_minute': 'G94',
-            'radius_off': 'G40',
-            'length_off': 'D0',
-            'cycles_off': 'MCALL',
-            'frame_reset': 'TRANS',
-            'exact_stop': 'G60',
-            'language_native': 'G290',
-            'compression_off': 'COMPOF',
-            'rapid': 'G0',
-            'linear': 'G1',
-            'arc_cw': 'G2',
-            'arc_ccw': 'G3',
-            'spindle_cw': 'M3',
-            'spindle_ccw': 'M4',
-            'spindle_off': 'M5',
-            'tool_change': 'M6',
-            'stop': 'M0',
-            'optional_stop': 'M1',
-            'end': 'M2',
-        }
+        expected = self.native_commands()
         if any(self.dialect.code(effect) != code for effect, code in expected.items()):
             raise ValueError('native reference command mapping differs from documented subset')
         if (
@@ -137,7 +149,7 @@ class ReferenceMachine(Machine):
             raise ValueError('native reference exceeds documented feed/RPM or single-turn subset')
         if any(not math.isfinite(v) or abs(v) > _WORD_LIMIT_MM for t in self.tools for v in t.position_after_mm or ()):
             raise ValueError('reference tool/edge work poses exceed bounded software coordinate range')
-        if self.dialect.work_offsets != ('G54', 'G55', 'G56', 'G57', 'G58', 'G59'):
+        if self.dialect.work_offsets != self.stored_offsets:
             raise ValueError('native reference supports six explicit stored work offsets')
 
     def require_tapping(self):
@@ -153,28 +165,10 @@ class ReferenceMachine(Machine):
             )
 
 
-def define_machine(
-    name, tools, *, tool_change, coolant_codes, work_to_machine, curve_policy='linear', stop_window='fine', **settings
-):
-    """Define the machine in Python. Required OEM bindings are not inferred.
-
-    coolant_codes is {'off': 'M...', 'flood': 'M...', 'mist': 'M...'}; flood/mist
-    optional. The caller supplies the actual PLC meanings and tool/edge poses.
-    Linear policy uses bounded G1 for curves. exact_ijk permits only circles whose
-    emitted start/end radii match exactly; unspecified controller corrections reject.
-    Tapping (CYCLE84) needs position_controlled_spindle=True and
-    tap_spindle_position_deg (POSS); without them a tapping motion is refused.
-    """
+def native_dialect(*, tool_change, coolant_codes, **codes):
+    """The native language as a dialect, with the builder's words. ``codes``: what another SINUMERIK writes instead."""
     _check_coolant(coolant_codes)
-    d = replace(
-        GCodeDialect(),
-        length_word='D',
-        tool_change=tool_change,
-        length_activation='tool_edge',
-        parentheses_comments=False,
-        radius_tolerance_mm=0,
-        fixed_modes=('center_incremental', 'rpm_mode'),
-    ).with_commands(
+    native = dict(
         units_mm='G710',
         units_inch='G700',
         center_incremental=None,
@@ -202,10 +196,33 @@ def define_machine(
         flood=coolant_codes.get('flood'),
         mist=coolant_codes.get('mist'),
     )
+    return replace(
+        GCodeDialect(),
+        length_word='D',
+        tool_change=tool_change,
+        length_activation='tool_edge',
+        parentheses_comments=False,
+        radius_tolerance_mm=0,
+        fixed_modes=('center_incremental', 'rpm_mode'),
+    ).with_commands(**{**native, **codes})
+
+
+def define_machine(
+    name, tools, *, tool_change, coolant_codes, work_to_machine, curve_policy='linear', stop_window='fine', **settings
+):
+    """Define the machine in Python. Required OEM bindings are not inferred.
+
+    coolant_codes is {'off': 'M...', 'flood': 'M...', 'mist': 'M...'}; flood/mist
+    optional. The caller supplies the actual PLC meanings and tool/edge poses.
+    Linear policy uses bounded G1 for curves. exact_ijk permits only circles whose
+    emitted start/end radii match exactly; unspecified controller corrections reject.
+    Tapping (CYCLE84) needs position_controlled_spindle=True and
+    tap_spindle_position_deg (POSS); without them a tapping motion is refused.
+    """
     return ReferenceMachine(
         name,
         tools,
-        dialect=d,
+        dialect=native_dialect(tool_change=tool_change, coolant_codes=coolant_codes),
         planes=('xy',),
         arcs=curve_policy == 'exact_ijk',
         helices=curve_policy == 'exact_ijk',
@@ -222,6 +239,8 @@ def define_machine(
 
 class Siemens808DPost(GCodePost):
     version = '808d-advanced-490-native-2'
+    # CYCLE84's two parameters after AXN: internal on this control (p.167).
+    tap_internal = ('0', '0')
 
     def on_begin(self, program):
         self._active_number = None
@@ -296,8 +315,7 @@ class Siemens808DPost(GCodePost):
             speed,  # SST
             speed,  # SST1
             '3',  # AXN: third axis of G17, Z (p.168-169)
-            '0',
-            '0',
+            *self.tap_internal,
             '0',  # VARI: one pass
         )
         # p.154: a cycle call stands in its own block; trailing parameters
@@ -315,6 +333,7 @@ class Siemens808DDecoder(NativeGCodeDecoder):
     """
 
     version = '808d-advanced-490-native-model-1'
+    tap_internal = (0, 0)
 
     def __init__(self, machine, program):
         super().__init__(machine, program)
@@ -429,8 +448,13 @@ class Siemens808DDecoder(NativeGCodeDecoder):
             raise ValueError('CYCLE84 subset: no SDIS, DPR, DTB or MPIT (absolute depth DP and lead PIT only)')
         if p['DP'] is None or not p['DP'] < start[2] or abs(p['DP']) > _WORD_LIMIT_MM:
             raise ValueError('CYCLE84 needs an absolute final depth DP below the reference plane')
-        if p['AXN'] != 3 or p['PSYS1'] != 0 or p['PSYS2'] != 0 or p['VARI'] != 0 or p['DAM'] or p['VRT']:
-            raise ValueError('CYCLE84 subset: AXN=3 (Z in G17), internal parameters 0 and VARI=0 (one pass)')
+        internal = (p['PSYS1'], p['PSYS2'])
+        if p['AXN'] != 3 or internal != self.tap_internal or p['VARI'] != 0 or p['DAM'] or p['VRT']:
+            first, second = self.tap_internal
+            raise ValueError(
+                f'CYCLE84 subset: AXN=3 (Z in G17), the two parameters after it {first} and {second}, and VARI=0 '
+                '(one pass)'
+            )
         if p['POSS'] is None or abs(p['POSS'] - m.tap_spindle_position_deg) > 1e-9:
             raise ValueError('CYCLE84 POSS differs from the declared tap_spindle_position_deg')
         if self.rpm <= 0 or p['SST'] != self.rpm or p['SST1'] != self.rpm:

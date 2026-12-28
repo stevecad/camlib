@@ -20,6 +20,11 @@ _CYCLE800 = re.compile(r'CYCLE800\((.*)\)')
 _MODE_XYZ = 57
 # TRACYL's Y, the way round the cylinder, apart from the machine's own Y.
 _ROUND = 'round'
+# The 5th and 6th stored work offset: G58 and G59 on 828D, where G505 and G506
+# are not available; on 840D sl G58 and G59 replace parts of the programmable
+# offset instead (SPG, pp. 150-151, 330-331).
+_OFFSETS_828D = ('G54', 'G55', 'G56', 'G57', 'G58', 'G59')
+_OFFSETS = ('G54', 'G55', 'G56', 'G57', 'G505', 'G506')
 
 
 def rotary_words(
@@ -108,8 +113,22 @@ def rotary_words(
     )
 
 
-def define_machine(name, tools, kinematics, words, *, coolant_codes, tool_change='m6', **settings):
-    """A SINUMERIK mill with rotary axes. ``coolant_codes`` are the builder's, ``{'off': 'M9', 'flood': 'M8'}``."""
+def define_machine(name, tools, kinematics, words, *, coolant_codes, tool_change='m6', compressor=None, **settings):
+    """A SINUMERIK mill with rotary axes. ``coolant_codes`` are the builder's, ``{'off': 'M9', 'flood': 'M8'}``.
+
+    ``compressor``: whether the control has NC block compression, which the program then ends with ``COMPOF``. An 828D
+    may not have it (an option in SPG, p. 458; standard on its mills in software 5.25, S828, p. 1146) and the word comes
+    with it, so it is declared there; 840D sl and ONE take the word.
+    """
+    on_828d = words.option('control') == '828D'
+    if on_828d and type(compressor) is not bool:
+        raise ValueError(
+            'declare compressor for an 828D: True where it has NC block compression (COMPON, COMPCURV, COMPCAD: '
+            'standard on a mill in software 5.25, an option in older software), so the program ends it with COMPOF; '
+            'False where it has none, and COMPOF is no word of it'
+        )
+    if not on_828d and compressor is False:
+        raise ValueError('COMPOF is written on 840D sl and ONE: compressor=False belongs to an 828D without it')
     dialect = GCodeDialect(
         length_word='D',
         tool_change=tool_change,
@@ -118,6 +137,7 @@ def define_machine(name, tools, kinematics, words, *, coolant_codes, tool_change
         radius_tolerance_mm=0,
         fixed_modes=('center_incremental', 'rpm_mode'),
         rotary_words=words,
+        work_offsets=_OFFSETS_828D if on_828d else _OFFSETS,
     ).with_commands(
         units_mm='G710',
         units_inch='G700',
@@ -128,7 +148,7 @@ def define_machine(name, tools, kinematics, words, *, coolant_codes, tool_change
         cycles_off='MCALL',
         frame_reset='TRANS',
         exact_stop='G60',
-        compression_off='COMPOF',
+        compression_off=None if on_828d and not compressor else 'COMPOF',
         end='M30',
         tap_synchronized=None,
         dwell=None,
@@ -183,7 +203,7 @@ def _wrapped(kinematics):
 
 
 class Siemens840DRotaryPost(RotaryPost, GCodePost):
-    version = 'sinumerik-840d-rotary-1'
+    version = 'sinumerik-840d-rotary-2'
     switches_law = True
     # Whether SUPA also suppresses CYCLE800's system frames is not stated: the
     # swivel is cancelled first, and the retract is along machine Z.
@@ -194,6 +214,9 @@ class Siemens840DRotaryPost(RotaryPost, GCodePost):
         # Without rounding between blocks and with F at the cutter's centre.
         self.emit('G601')
         self.emit('CFTCP')
+        # G0 with the axes interpolated together, not each on its own (SPG,
+        # pp. 186-189).
+        self.emit('RTLION')
 
     def on_tool_change(self, event):
         d = self.machine.dialect
@@ -323,18 +346,18 @@ def _part_axes(kin):
 class Siemens840DRotaryDecoder(RotaryDecoder, NativeGCodeDecoder):
     """Reads the program back from its blocks alone, by the manuals' rules."""
 
-    version = 'sinumerik-840d-rotary-nominal-1'
+    version = 'sinumerik-840d-rotary-nominal-2'
 
     def __init__(self, machine, program):
         super().__init__(machine, program)
-        self._window = self._centre_feed = False
+        self._window = self._centre_feed = self._rapids_together = False
         # The two orientation words last read: (ORIWKS or ORIMKS, the other).
         self._reference = self._path = None
 
     def validate_initialized(self):
         super().validate_initialized()
-        if not self._window or not self._centre_feed:
-            raise ValueError('G601 and CFTCP must be explicit')
+        if not self._window or not self._centre_feed or not self._rapids_together:
+            raise ValueError('G601, CFTCP and RTLION must be explicit')
 
     def tip_law(self):
         if self._reference == 'ORIWKS' and self._path == 'ORIVECT':
@@ -370,6 +393,9 @@ class Siemens840DRotaryDecoder(RotaryDecoder, NativeGCodeDecoder):
             return []
         if body == 'CFTCP':
             self._centre_feed = True
+            return []
+        if body == 'RTLION':
+            self._rapids_together = True
             return []
         if body in ('ORIWKS', 'ORIMKS'):
             self._reference = body

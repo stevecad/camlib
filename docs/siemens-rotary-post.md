@@ -31,7 +31,8 @@ done = post_setups(setups, machine, post=Siemens840DRotaryPost, decoder=Siemens8
 
 | Topic | Choice |
 | --- | --- |
-| Start | `G601` and `CFTCP`: exact stop at every block end, and `F` at the cutter's centre |
+| Start | `G601` and `CFTCP`: exact stop at every block end, and `F` at the cutter's centre; `RTLION`: `G0` moves the axes together along a line, not each on its own (SPG, pp. 186-189) |
+| Work offset | `G54` to `G57`, then `G505` and `G506` on 840D sl and ONE, `G58` and `G59` on 828D. On 840D sl `G58` and `G59` replace parts of the programmable offset instead, and 828D has no `G505` or `G506` (SPG, pp. 150-151, 330-331) |
 | Before a turn | the mode is left first, then `G0 SUPA Z... D0`, `G0 SUPA X... Y... D0`, Siemens' own form. `SUPA` suppresses every frame for its block, `D0` the tool length |
 | Rotary words | `A=90` for an axis between limits; `C=ACP(270)` or `C=ACN(270)` for one that runs round (`RotaryJoint.wraps`), so the way is stated. `DC`, the shorter way, is refused when read |
 | Tilted plane | `CYCLE800(0,"record",0,57,X,Y,Z,A,B,C,0,0,0,dir,0,1)`, ..., `CYCLE800()`. `_MODE` 57 turns about X, then the new Y, then the new Z. The axes are at their angles before it, and `_DIR` is the side of the reference axis they stand on: the decoder works out both pairs of angles and refuses a call that would turn the machine over the part |
@@ -54,6 +55,10 @@ done = post_setups(setups, machine, post=Siemens840DRotaryPost, decoder=Siemens8
 - `cylinder=dict(sense=, zero_deg=)` (MD24810, MD24800) and
   `face=dict(sense=, zero_deg=)` (MD24910, MD24900).
 - `coolant_codes`: the builder's M codes.
+- `compressor`, on an 828D: whether it has NC block compression, an option there
+  in 2013 (SPG, p. 458) and standard on its mills in software 5.25 (S828,
+  p. 1146). The program ends it with `COMPOF` where it does; where it doesn't,
+  the control has no such word.
 
 ## Not written
 
