@@ -847,8 +847,8 @@ Heads and the other modes are the Python posts'.
 ### Bevel heads
 
 `examples/bevel_head_post.py` posts [`BevelCut`](operations.md#plasma-and-laser-bevel-cutting-bevelcut)
-for a torch on a rotator and a tilt. What the words mean is quoted in
-[Multi-axis controllers](multi-axis-controllers.md), sections 4 and 6.
+for a torch or a laser on a rotator and a tilt. What the words mean is quoted in
+[Multi-axis controllers](multi-axis-controllers.md), sections 2.6, 4 and 6.
 
 A cut is taken as a whole, from the rapids that bring the torch to it to the
 end of the beam. The head turns to it with the beam off. Where an upright cut
@@ -856,6 +856,8 @@ is followed by a tilted one, the rotator turns on the way along the upright cut;
 a head that would have to turn over one place with the beam on is refused, and
 so is any program read back with its beam on in a rapid or while the head turns
 on the spot.
+
+**A plasma torch:**
 
 | | LinuxCNC (`post_linuxcnc_bevel`) | EDGE Connect (`post_edge_connect`) |
 | --- | --- | --- |
@@ -881,6 +883,40 @@ the pivot (the nozzle `cut_height_mm` up the beam from it) the nozzle stays that
 far up the beam, as it is planned; on another head it rises or sinks, up to
 `standoff_tolerance_mm`. The program's points are placed so that the beam's line
 stays the planned one.
+
+**A laser.** Two controls, each with a post and a decoder of its own:
+
+| | LinuxCNC (`post_linuxcnc_laser_bevel`) | SINUMERIK 840D sl (`post_siemens_laser_bevel`, `examples/siemens840d_bevel_laser_post.py`) |
+| --- | --- | --- |
+| Head | `five_axis_kins` | any `Kinematics` with a rotator about machine Z and a tilt square to it, under `TRAORI` with the rotary axes linear |
+| Beam | `M3 S1`, `M5` | `$A_OUT[n]=1`, and `STOPRE` `$A_OUT[n]=0` after the last cut has come to its end |
+| Power, each pass its own | `M68 E Q` before the beam, `M67 E Q` with the move it changes at | `$A_OUTA[m]=<mV>` before the beam, `WHEN TRUE DO $A_OUTA[m]=<mV>` with the move |
+| Path mode | `G64 P Q0` | `G642` with the beam on, `G60` with it off |
+| Assist gas | `gas=("M64 P1", "M65 P1")` or `("M8", "M9")`, opened before the beam and waited for (`gas_flow_s`), shut after it | `gas=("$A_OUT[2]=1", "$A_OUT[2]=0")` or the builder's M codes, likewise |
+| Pierce | `G4 P` with the beam on, at the power the plate is then cut at | `G4 F` |
+| Height | the program's, `cut_height_mm` up the beam at every tilt. With `height_control` the head's follower works on `M62`/`M63` | the same. With `height_control` clearance control along a vertical vector, `CLC(3)`, let go and held by `CLC_GAIN` |
+| Must be declared | `beam_off_when_stopped`, the outputs, the power output's value at full power and its delay (the servo period), the rest as for a torch | `beam_off_when_stopped`, the outputs, `CTOL`, `OTOL` and MD20480, the orientation machine data, `clearance`'s direction axes |
+
+- **A stop inside a cut is the machine's to make safe.** The program fires the beam only with the head standing over
+  the pierce, stops it before every rapid and every turn over one place, and says at its start that it is off, the gas
+  shut and the height follower let go. No word of it acts once the operator, an alarm or an emergency stop holds it
+  inside a cut. LinuxCNC stops the spindle, and so the beam, at an abort, and leaves it on in a pause and with the feed
+  held; a SINUMERIK output keeps its value even at a RESET. So the machine's HAL or PLC has to stop the beam then:
+  `beam_off_when_stopped=True` says that it does, and without it both posts refuse.
+- Which tilt a height sensor reads the sheet at is the head's to say:
+  `height_sensor_max_tilt_deg`. A plan whose `height_control` is on over a
+  steeper cut is refused, and so is one on a machine that declares no sensor.
+- The focus is the head's: it stays where it is from the nozzle, so along the
+  beam, at every tilt. Neither control documents a word for it.
+- The kerf of each pass is the head's at its angle
+  (`LaserHead(leaning_kerfs={30: 0.32})`, [operations](operations.md#plasma-and-laser-bevel-cutting-bevelcut)).
+- The decoder reads the beam, its power, its gas and its path mode from the
+  words alone, and refuses a beam fired without its gas, a power on the way that
+  does not belong to a move, a stop at a block end with the beam on, and a move
+  to the next cut with the height follower still on. The power read at every
+  block is held to the plan's.
+- A hole's later passes over an open kerf (`slug="falls"`) are fired like any
+  other: a laser needs no plate to start on.
 
 ### Writing a post for another control
 
@@ -918,7 +954,8 @@ them against your machine before use:
 | `haas_rotary_post.py` | Haas NGC, rotary axes | [setup notes](haas-rotary-post.md); explicit positions, `G254`, `G268`, `G234`, `G107` |
 | `linuxcnc_rotary_post.py` | LinuxCNC 2.9, rotary axes | [setup notes](linuxcnc-rotary-post.md); explicit positions, tool centre point through switchable kinematics |
 | `centroid_rotary_post.py` | Centroid CNC12 mill, rotary axes | [setup notes](centroid-rotary-post.md); explicit positions, `G43.4` |
-| `bevel_head_post.py` | LinuxCNC 2.9 with `5axiskins`, and Hypertherm EDGE Connect with a tilt-rotator (bevel cutting) | [Bevel heads](#bevel-heads); `M428`, `M3`/`M5`, `G93`; or `M29`, `M90`, `G01 X Y A`, `M07`/`M08` |
+| `bevel_head_post.py` | LinuxCNC 2.9 with `5axiskins` (plasma or laser), and Hypertherm EDGE Connect with a tilt-rotator (bevel cutting) | [Bevel heads](#bevel-heads); `M428`, `M3`/`M5`, `G93`, for a laser `M67`/`M68` and its gas; or `M29`, `M90`, `G01 X Y A`, `M07`/`M08` |
+| `siemens840d_bevel_laser_post.py` | SINUMERIK 840D sl, a laser on a turning and tilting head (bevel cutting) | [Bevel heads](#bevel-heads); `TRAORI`, `$A_OUT`/`$A_OUTA`, `G642`, `CLC(3)` |
 | `qtplasmac_post.py` | LinuxCNC 2.9 QtPlasmaC (plasma) | [setup notes](qtplasmac-post.md) |
 | `centroid_plasma_post.py` | Centroid CNC12 plasma (Acorn THC) | [setup notes](centroid-plasma-post.md) |
 | `wincnc_plasma_post.py` | WinCNC 3.x plasma (WinCNC THC) | [setup notes](wincnc-plasma-post.md) |

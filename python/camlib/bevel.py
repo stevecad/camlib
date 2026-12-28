@@ -8,7 +8,7 @@ of the finished parts; the sheet is tri-dexel stock (``DexelStockSpec``), which 
 from dataclasses import dataclass, field
 import math
 
-from .operations import Lead
+from .operations import Lead, _head_limits
 
 _FACES = ("land", "top", "bottom")
 
@@ -31,46 +31,58 @@ class Bevel:
 
     ``feed_mm_min`` is the feed of the tilted passes along the sheet's top. The tilted beam goes through more plate than
     a straight one (:meth:`beam_through_mm`), so take it, the kerf and the heights from cutting data for that thickness;
-    camlib has none of its own."""
+    camlib has none of its own.
+
+    ``power_percent`` is a laser's power on them; None: that of the straight cuts of the same loop. An X or K bevel may
+    have its bottom face cut at a feed and power of its own, ``bottom_feed_mm_min`` and ``bottom_power_percent`` (None:
+    the top face's). Every shape takes ``power_percent=``, and the last two take all three. The kerf of a pass is the
+    head's at its angle (``LaserHead(leaning_kerfs=)``)."""
 
     shape: dict
     drawn: str = field(kw_only=True)
     feed_mm_min: float = field(kw_only=True)
+    power_percent: float | None = field(default=None, kw_only=True)
+    bottom_feed_mm_min: float | None = field(default=None, kw_only=True)
+    bottom_power_percent: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         if self.drawn not in _FACES:
             raise ValueError(f'drawn must be "top", "bottom" or "land", not {self.drawn!r}')
+        second = (self.bottom_feed_mm_min, self.bottom_power_percent) != (None, None)
+        if second and self.shape["kind"] not in ("x", "k"):
+            raise ValueError(
+                "bottom_feed_mm_min and bottom_power_percent are the second tilted face's of an X or K bevel; the "
+                "others have one, whose are feed_mm_min and power_percent"
+            )
 
     @classmethod
-    def v(cls, angle_deg, *, drawn, feed_mm_min):
-        return cls({"kind": "v", "angle_deg": angle_deg}, drawn=drawn, feed_mm_min=feed_mm_min)
+    def v(cls, angle_deg, **cut):
+        return cls({"kind": "v", "angle_deg": angle_deg}, **cut)
 
     @classmethod
-    def a(cls, angle_deg, *, drawn, feed_mm_min):
-        return cls({"kind": "a", "angle_deg": angle_deg}, drawn=drawn, feed_mm_min=feed_mm_min)
+    def a(cls, angle_deg, **cut):
+        return cls({"kind": "a", "angle_deg": angle_deg}, **cut)
 
     @classmethod
-    def y_top(cls, angle_deg, *, land_mm, drawn, feed_mm_min):
-        shape = {"kind": "y_top", "angle_deg": angle_deg, "land_mm": land_mm}
-        return cls(shape, drawn=drawn, feed_mm_min=feed_mm_min)
+    def y_top(cls, angle_deg, *, land_mm, **cut):
+        return cls({"kind": "y_top", "angle_deg": angle_deg, "land_mm": land_mm}, **cut)
 
     @classmethod
-    def y_bottom(cls, angle_deg, *, land_mm, drawn, feed_mm_min):
-        shape = {"kind": "y_bottom", "angle_deg": angle_deg, "land_mm": land_mm}
-        return cls(shape, drawn=drawn, feed_mm_min=feed_mm_min)
+    def y_bottom(cls, angle_deg, *, land_mm, **cut):
+        return cls({"kind": "y_bottom", "angle_deg": angle_deg, "land_mm": land_mm}, **cut)
 
     @classmethod
-    def x(cls, top_angle_deg, bottom_angle_deg, *, top_depth_mm, drawn, feed_mm_min):
+    def x(cls, top_angle_deg, bottom_angle_deg, *, top_depth_mm, **cut):
         shape = {
             "kind": "x",
             "top_angle_deg": top_angle_deg,
             "bottom_angle_deg": bottom_angle_deg,
             "top_depth_mm": top_depth_mm,
         }
-        return cls(shape, drawn=drawn, feed_mm_min=feed_mm_min)
+        return cls(shape, **cut)
 
     @classmethod
-    def k(cls, top_angle_deg, bottom_angle_deg, *, top_depth_mm, land_mm, drawn, feed_mm_min):
+    def k(cls, top_angle_deg, bottom_angle_deg, *, top_depth_mm, land_mm, **cut):
         shape = {
             "kind": "k",
             "top_angle_deg": top_angle_deg,
@@ -78,7 +90,7 @@ class Bevel:
             "top_depth_mm": top_depth_mm,
             "land_mm": land_mm,
         }
-        return cls(shape, drawn=drawn, feed_mm_min=feed_mm_min)
+        return cls(shape, **cut)
 
     def beam_through_mm(self, thickness_mm):
         """The plate a tilted pass goes through, at its steepest: the thickness the cutting data must be for."""
@@ -87,7 +99,11 @@ class Bevel:
 
     def to_dict(self):
         shape = {k: v if k == "kind" else float(v) for k, v in self.shape.items()}
-        return {"shape": shape, "drawn": self.drawn, "feed_mm_min": float(self.feed_mm_min)}
+        out = {"shape": shape, "drawn": self.drawn, "feed_mm_min": float(self.feed_mm_min)}
+        for name in ("power_percent", "bottom_feed_mm_min", "bottom_power_percent"):
+            if getattr(self, name) is not None:
+                out[name] = float(getattr(self, name))
+        return out
 
 
 @dataclass(frozen=True)
@@ -160,6 +176,12 @@ class BevelCut:
     changes only along a straight stretch. A lead then needs a radius or runs in line with the edge, and a sharp inside
     corner between bevels is refused.
 
+    ``power_percent`` is a laser's power on the straight cuts, and on the tilted ones of a ``Bevel`` that states none.
+    ``features`` gives the straight cuts of chosen loops a power and feed of their own, as ``ThermalCut``'s
+    (``CutFeature``). The plate is pierced at the power it is then cut at, and where one firing goes from an edge to
+    another at another power, the power changes on the move in the scrap between them (``BeamPower``), which the post's
+    control must have a way for. A plasma supply takes no power from the program: 100, and no other.
+
     A hole cut in several passes needs ``slug``: ``"stays"`` when the piece its first pass cuts free stays where it lies
     (it is pierced again) or ``"falls"`` (the later passes fire in the open hole, which the post must have a word for).
 
@@ -184,6 +206,7 @@ class BevelCut:
     lead_in: Lead = field(kw_only=True)
     lead_out: Lead = field(kw_only=True)
     pass_order: tuple = field(default=(), kw_only=True)
+    features: tuple = field(default=(), kw_only=True)
     overcut_mm: float = field(default=0, kw_only=True)
     pierce_clearance_mm: float | None = field(default=None, kw_only=True)
     height_control: str = field(default="off", kw_only=True)
@@ -201,6 +224,7 @@ class BevelCut:
     def __post_init__(self):
         object.__setattr__(self, "bevels", tuple(self.bevels))
         object.__setattr__(self, "pass_order", tuple(self.pass_order))
+        object.__setattr__(self, "features", tuple(self.features))
         for face in self.pass_order:
             if face not in _FACES:
                 raise ValueError(f'pass_order names faces "land", "top" and "bottom", not {face!r}')
@@ -219,12 +243,15 @@ class BevelCut:
             parts=self.parts.to_dict() if hasattr(self.parts, "to_dict") else self.parts,
             bevels=[b.to_dict() for b in self.bevels],
             pass_order=list(self.pass_order),
+            features=[f.to_dict() for f in self.features],
             lead_in=self.lead_in.to_dict(),
             lead_out=self.lead_out.to_dict(),
         )
         for name in ("pierce_clearance_mm", "slug"):
             if result[name] is None:
                 result.pop(name)
-        if not self.pass_order:
-            result.pop("pass_order")
+        for name in ("pass_order", "features"):
+            if not result[name]:
+                result.pop(name)
+        _head_limits(self.tool, result)
         return result

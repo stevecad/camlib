@@ -9,7 +9,7 @@ use camlib::{
     planar::{Boundary, Component, PlanarRegion},
     stock::*,
     thermal::bevel::{BevelCutOperation, BevelCutPlan, CornerKind, CutFace, beam_sweep},
-    tool::{Cutter, CutterShape, HolderSection, ToolAssembly},
+    tool::{Cutter, CutterShape, HolderSection, LeaningKerf, ToolAssembly},
 };
 use std::f64::consts::{PI, TAU};
 
@@ -26,7 +26,7 @@ fn torch() -> ToolAssembly {
         cutter: Cutter {
             id: "nozzle".into(),
             name: String::new(),
-            shape: CutterShape::Beam,
+            shape: CutterShape::BEAM,
             diameter_mm: KERF,
             cutting_length_mm: 1.,
             overall_length_mm: 40.,
@@ -45,6 +45,21 @@ fn torch() -> ToolAssembly {
             radius_max_mm: 8.,
         }],
     }
+}
+/// The torch with another kerf, and others where its beam leans.
+fn head(kerf: f64, leaning: &[(f64, f64)]) -> ToolAssembly {
+    let mut head = torch();
+    head.cutter.diameter_mm = kerf;
+    head.cutter.shape = CutterShape::Beam {
+        leaning: leaning
+            .iter()
+            .map(|&(angle_deg, kerf_width_mm)| LeaningKerf {
+                angle_deg,
+                kerf_width_mm,
+            })
+            .collect(),
+    };
+    head
 }
 fn polygon(points: &[[f64; 2]]) -> Boundary {
     Boundary {
@@ -114,11 +129,18 @@ fn run(
     spec: &StockSpec,
     from: Vec3,
 ) -> Result<(Vec<Event>, BevelCutPlan), String> {
+    run_with(&torch(), op, spec, from)
+}
+fn run_with(
+    tool: &ToolAssembly,
+    op: BevelCutOperation,
+    spec: &StockSpec,
+    from: Vec3,
+) -> Result<(Vec<Event>, BevelCutPlan), String> {
     let never = || false;
-    let tool = torch();
     let prepared = tool.prepare().unwrap();
     let mut stock = Stock::new(spec.clone()).unwrap();
-    let mut plan = BevelCutPlan::prepare(op, &tool, spec, from, 1, &never)?;
+    let mut plan = BevelCutPlan::prepare(op, tool, spec, from, 1, &never)?;
     let mut events = plan.take_events();
     while let Some(motion) = plan.next_motion_with_stock(&stock, &never)? {
         let counted = Motion {
@@ -1540,4 +1562,359 @@ fn a_bevel_program_read_back_runs_on_a_jobs_shared_stock() {
     manifest(true).unwrap();
     let refused = manifest(false).unwrap_err();
     assert!(refused.contains("height-field stock"), "{refused}");
+}
+
+/// A stadium 15 mm about the line from (50, 50) to (90, 50), and how far
+/// outside it a point is.
+fn stadium() -> Boundary {
+    let mut outer = polygon(&[[50., 35.], [90., 35.], [90., 65.], [50., 65.]]);
+    outer.vertices[1][2] = 1.;
+    outer.vertices[3][2] = 1.;
+    outer
+}
+fn beyond_stadium(p: [f64; 2]) -> f64 {
+    (p[0] - p[0].clamp(50., 90.)).hypot(p[1] - 50.) - 15.
+}
+fn lean(m: &Motion, s: f64) -> f64 {
+    pose(m).pose(s).unwrap().axis[2].min(1.).acos().to_degrees()
+}
+
+#[test]
+fn each_pass_of_a_laser_has_its_own_kerf_feed_and_power() {
+    // A K on lines and arcs: the land 0.4 mm wide, the top bevel at 30 degrees
+    // 0.6 and the bottom one at 45 degrees 0.8.
+    let laser = head(0.4, &[(30., 0.6), (45., 0.8)]);
+    let bevels = serde_json::json!([{
+        "on": {"kind": "all"},
+        "bevel": {"shape": {"kind": "k", "top_angle_deg": 30., "bottom_angle_deg": 45.,
+                            "top_depth_mm": 4., "land_mm": 2.},
+                  "drawn": "land", "feed_mm_min": 700., "power_percent": 90.,
+                  "bottom_feed_mm_min": 500., "bottom_power_percent": 100.}
+    }]);
+    let extra = serde_json::json!({"pass_order": ["top", "bottom", "land"], "power_percent": 60.});
+    let op = operation(part(stadium()), bevels, extra);
+    let (events, plan) = run_with(&laser, op, &sheet(140., 100.), [0., 0., 40.]).unwrap();
+    joined(&moves(&events));
+    let (mut power, mut seen) = (0., [0; 3]);
+    for e in &events {
+        match e {
+            Event::Beam { power_percent } => power = *power_percent,
+            Event::BeamPower { .. } => panic!("each pass is a firing of its own"),
+            Event::Motion { motion } if motion.kind == MoveKind::Cut => {
+                let angle = lean(motion, 0.5);
+                let (pass, kerf, wanted) = match angle {
+                    a if a < 1. => (0, 0.4, 60.),
+                    a if a < 40. => (1, 0.6, 90.),
+                    _ => (2, 0.8, 100.),
+                };
+                assert_eq!(power, wanted, "move {}", motion.id);
+                seen[pass] += 1;
+                for s in [0., 0.5, 1.] {
+                    for z in [0., 5., 10.] {
+                        // The face carried on through the sheet: the land, the
+                        // bevel over it from 6 mm up, the one under it from 4.
+                        let face = [0., (6. - z) * TAN30, z - 4.][pass];
+                        let off = beyond_stadium(foot(motion, s, z)) - face;
+                        let square = off * angle.to_radians().cos();
+                        assert!(
+                            (square - kerf / 2. - KEPT).abs() < 0.004,
+                            "move {} at {angle} degrees, {z} mm up: {square}",
+                            motion.id
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
+    let report = plan.report();
+    assert_eq!((report.passes, report.pierces, report.kerf_mm), (3, 3, 0.4));
+    for (face, kerf, feed, power) in [
+        (CutFace::Top, 0.6, 700., 90.),
+        (CutFace::Bottom, 0.8, 500., 100.),
+        (CutFace::Land, 0.4, 1200., 60.),
+    ] {
+        let row = report.faces.iter().find(|f| f.face == face).unwrap();
+        assert_eq!((row.kerf_mm, row.feed_mm_min, row.power_percent), (kerf, feed, power));
+        assert!((row.kerf_across_mm - kerf * row.beam_through_mm / 10.).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn one_firing_takes_each_edge_at_its_own_kerf_and_power() {
+    // V along y = 25 and y = 65, the other two sides straight. The bevel is
+    // the slower, so its power is the corner loops' too.
+    let laser = head(0.4, &[(30., 0.6)]);
+    let bevels = serde_json::json!([{
+        "on": {"kind": "edges", "points_mm": [[60., 25.], [60., 65.]]},
+        "bevel": {"shape": {"kind": "v", "angle_deg": 30.}, "drawn": "top", "feed_mm_min": 900.,
+                  "power_percent": 90.}
+    }]);
+    let extra = serde_json::json!({"power_percent": 60.});
+    let op = operation(part(rect(30., 25., 90., 65.)), bevels, extra);
+    let (events, _) = run_with(&laser, op, &sheet(120., 90.), [0., 0., 40.]).unwrap();
+    joined(&moves(&events));
+    let (mut power, mut changes, mut sides) = (0., vec![], [0; 2]);
+    for (k, e) in events.iter().enumerate() {
+        match e {
+            Event::Beam { power_percent } => power = *power_percent,
+            Event::BeamPower { power_percent } => {
+                power = *power_percent;
+                changes.push(power);
+                // It is the next move's.
+                assert!(matches!(&events[k + 1],
+                    Event::Motion { motion } if motion.feed_mm_min.is_some()));
+            }
+            Event::Motion { motion } if motion.kind == MoveKind::Cut => {
+                let (a, b) = (foot(motion, 0., 10.), foot(motion, 1., 10.));
+                let run = [(b[0] - a[0]).abs(), (b[1] - a[1]).abs()];
+                let tilted = lean(motion, 0.5) > 1.;
+                assert!(!tilted || power == 90., "move {}", motion.id);
+                // The sides themselves, at their middles, by where the beam's
+                // axis runs off them at the top.
+                let across = usize::from(run[0] > run[1]);
+                let along = 1 - across;
+                let past = [60., 45.][along];
+                if run[along] < 5.
+                    || run[across] > 1e-9
+                    || (a[along] - past) * (b[along] - past) > 0.
+                {
+                    continue;
+                }
+                let middle = [60., 45.][across];
+                let off = (a[across] - middle).abs() - [30., 20.][across];
+                let (kerf, cos, wanted) = [(0.4, 1., 60.), (0.6, COS30, 90.)][across];
+                assert!((off - (kerf / 2. + KEPT) / cos).abs() < 1e-6, "move {}: {off}", motion.id);
+                assert_eq!((tilted, power), (across == 1, wanted), "move {}", motion.id);
+                sides[across] += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(changes, [60., 90., 60., 90.]);
+    assert!(sides.iter().all(|n| *n >= 2), "{sides:?}");
+}
+
+#[test]
+fn a_loop_of_straight_cuts_has_its_features_power_and_feed() {
+    let parts = region(vec![Component {
+        outer: rect(20., 20., 100., 80.),
+        holes: vec![circle([60., 50.], 12.)],
+    }]);
+    let bevels = serde_json::json!([{
+        "on": {"kind": "outlines"},
+        "bevel": {"shape": {"kind": "v", "angle_deg": 30.}, "drawn": "top", "feed_mm_min": 900.}
+    }]);
+    let extra = serde_json::json!({
+        "power_percent": 80.,
+        "features": [{"loops": [{"part": 0, "hole": 0}], "power_percent": 45., "feed_mm_min": 600.}],
+        "head_limits": {"power_percent": [10., 100.], "feed_mm_min": [200., 6000.]}
+    });
+    let laser = head(0.4, &[(30., 0.6)]);
+    let try_with = |change: serde_json::Value| {
+        let mut extra = extra.clone();
+        for (k, v) in change.as_object().unwrap() {
+            extra[k] = v.clone();
+        }
+        let op = operation(parts.clone(), bevels.clone(), extra);
+        run_with(&laser, op, &sheet(120., 100.), [0., 0., 40.])
+    };
+    let (events, plan) = try_with(serde_json::json!({})).unwrap();
+    let fired: Vec<f64> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Beam { power_percent } if *power_percent > 0. => Some(*power_percent),
+            _ => None,
+        })
+        .collect();
+    // The hole first. The bevel states no power: it has the outline's.
+    assert_eq!(fired, [45., 80.]);
+    let feeds: Vec<_> = plan.report().faces.iter().map(|f| (f.hole, f.feed_mm_min)).collect();
+    assert_eq!(feeds, [(None, 900.), (Some(0), 600.)]);
+    // Every value is held to what the head is run at.
+    for (change, says) in [
+        (serde_json::json!({"power_percent": 5.}), "the cut: power 5 %"),
+        (
+            serde_json::json!({"head_limits": {"power_percent": [10., 100.], "feed_mm_min": [1000., 6000.]},
+                               "features": []}),
+            "bevels[0]: feed 900 mm/min",
+        ),
+        (serde_json::json!({"head_limits": null}), "power_range_percent"),
+    ] {
+        let refused = try_with(change).err().unwrap();
+        assert!(refused.contains(says), "{refused}");
+    }
+}
+
+#[test]
+fn a_leaning_kerf_that_is_the_upright_one_changes_nothing() {
+    let cut = |tool: &ToolAssembly| {
+        let op = operation(part(rect(30., 25., 90., 65.)), v30("top"), serde_json::json!({}));
+        run_with(tool, op, &sheet(120., 90.), [0., 0., 40.]).unwrap().0
+    };
+    assert!(cut(&torch()) == cut(&head(KERF, &[(30., KERF)])));
+}
+
+#[test]
+fn a_kerf_is_declared_for_the_angle_it_is_used_at() {
+    let try_with = |tool: ToolAssembly, bevel: serde_json::Value| {
+        let bevels = serde_json::json!([{"on": {"kind": "all"}, "bevel": bevel}]);
+        let op = operation(part(rect(30., 25., 90., 65.)), bevels, serde_json::json!({}));
+        run_with(&tool, op, &sheet(120., 90.), [0., 0., 40.]).err().unwrap()
+    };
+    let v = |angle: f64| {
+        serde_json::json!({"shape": {"kind": "v", "angle_deg": angle}, "drawn": "top", "feed_mm_min": 900.})
+    };
+    let refused = try_with(head(0.4, &[(30., 0.6), (45., 0.8)]), v(35.));
+    assert!(refused.contains("leans 35.000 degrees") && refused.contains("30, 45"), "{refused}");
+    let mut second = v(30.);
+    second["bottom_power_percent"] = 50.0.into();
+    let refused = try_with(head(0.4, &[(30., 0.6)]), second);
+    assert!(refused.contains("X or K bevel"), "{refused}");
+    // Rising, a degree or more apart, and wider than nothing.
+    for wrong in [vec![(0.5, 0.6)], vec![(45., 0.8), (30., 0.6)], vec![(30., 0.6), (30.5, 0.6)], vec![(30., 0.)]] {
+        assert!(head(0.4, &wrong).prepare().is_err(), "{wrong:?}");
+    }
+    let laser = head(0.4, &[(30., 0.6), (45., 0.5)]);
+    // Upright, half way to 30 degrees, at it as a machine reads it back, from
+    // there half way on, and from the one to the other over the widest.
+    for (lean, kerf) in [
+        ([0., 0.], 0.4),
+        ([0., 15.], 0.5),
+        ([29.995, 30.], 0.6),
+        ([29.9, 30.1], 0.6),
+        ([37.5, 45.], 0.55),
+        ([45., 45.], 0.5),
+        ([0., 45.], 0.6),
+        ([45.004, 45.02], 0.5),
+    ] {
+        let found = laser.cutter.kerf_mm(lean);
+        assert!((found - kerf).abs() < 1e-12, "{lean:?}: {found}");
+    }
+}
+
+#[test]
+fn a_beam_saved_without_leaning_kerfs_is_the_same_beam() {
+    let saved = r#"{"kind":"beam"}"#;
+    let shape: CutterShape = serde_json::from_str(saved).unwrap();
+    assert_eq!(shape, CutterShape::BEAM);
+    assert_eq!(serde_json::to_string(&shape).unwrap(), saved);
+    let leaning = head(0.4, &[(30., 0.6)]).cutter.shape;
+    let saved = serde_json::to_string(&leaning).unwrap();
+    assert!(saved.contains("leaning"), "{saved}");
+    assert_eq!(serde_json::from_str::<CutterShape>(&saved).unwrap(), leaning);
+}
+
+/// An L whose one inside corner is at (50, 50).
+fn ell() -> Boundary {
+    polygon(&[[30., 30.], [90., 30.], [90., 50.], [50., 50.], [50., 90.], [30., 90.]])
+}
+
+#[test]
+fn an_inside_corner_between_a_bevel_and_a_straight_edge_keeps_both_kerfs_off_both_faces() {
+    // The V along y = 50 ends against the straight edge along x = 50. Leaning
+    // on the way into the corner the beam's kerf grows from 0.4 to 0.6 mm.
+    let laser = head(0.4, &[(30., 0.6)]);
+    let bevels = serde_json::json!([{
+        "on": {"kind": "edges", "points_mm": [[70., 50.]]},
+        "bevel": {"shape": {"kind": "v", "angle_deg": 30.}, "drawn": "top", "feed_mm_min": 900.}
+    }]);
+    let op = operation(part(ell()), bevels, serde_json::json!({}));
+    let (events, plan) = run_with(&laser, op, &sheet(130., 130.), [0., 0., 40.]).unwrap();
+    let motions = moves(&events);
+    joined(&motions);
+    let leant = plan.report().corners.iter().filter(|c| c.kind == CornerKind::Leant).count();
+    assert_eq!(leant, 1);
+    let (mut bevel, mut straight) = (f64::INFINITY, f64::INFINITY);
+    for m in motions.iter().filter(|m| !m.kind.is_rapid()) {
+        for k in 0..=8 {
+            let s = f64::from(k) / 8.;
+            let axis = pose(m).pose(s).unwrap().axis;
+            let half = 0.2 + 0.1 * (lean(m, s) / 30.).min(1.);
+            for z in DEPTHS {
+                let [x, y] = foot(m, s, z);
+                let face = 50. + (10. - z) * TAN30;
+                if !(x > 49. && x < 85. && y > face - 1. && y < 85.) {
+                    continue;
+                }
+                // From the axis to each face square to it, less what of half
+                // a kerf lies that way.
+                let across = axis[1] * COS30 + axis[2] * 0.5;
+                let off = (y - face) * COS30 - half * (1. - across * across).sqrt();
+                let wall = x - 50. - half * (1. - axis[0] * axis[0]).sqrt();
+                assert!(off > 0. && wall > 0., "move {} at {s}, {z} mm up: {off} {wall}", m.id);
+                (bevel, straight) = (bevel.min(off), straight.min(wall));
+            }
+        }
+    }
+    assert!(bevel < 2. * KEPT && straight < 2. * KEPT, "{bevel} {straight}");
+}
+
+#[test]
+fn a_corner_leant_into_past_the_steepest_declared_kerf_is_refused_with_its_angle() {
+    let try_with = |leaning: &[(f64, f64)]| {
+        let op = operation(part(ell()), v30("top"), serde_json::json!({}));
+        run_with(&head(0.4, leaning), op, &sheet(130., 130.), [0., 0., 40.])
+    };
+    // Two V faces of 30 degrees meet in a line at atan(sqrt(2) tan 30).
+    let refused = try_with(&[(30., 0.6)]).err().unwrap();
+    assert!(
+        refused.contains("leans 39.232 degrees") && refused.contains("up to which"),
+        "{refused}"
+    );
+    let (_, plan) = try_with(&[(30., 0.6), (40., 0.7)]).unwrap();
+    assert!(plan.report().corners.iter().any(|c| c.kind == CornerKind::Leant));
+}
+
+#[test]
+fn the_sheet_loses_the_kerf_the_beam_has_where_it_leans() {
+    // One move of a head with two kerfs takes from the sheet what a head with
+    // the one kerf of that lean takes, by either way into the stock.
+    let never = || false;
+    let spec = DexelStockSpec {
+        version: 1,
+        units: "mm".into(),
+        model: DexelModel::TriDexel,
+        min_mm: [0., 0., 0.],
+        max_mm: [20., 10., 4.],
+        cell_size_mm: 0.25,
+        max_rays: 1 << 22,
+        max_intervals: 1 << 24,
+        blank: None,
+    };
+    let after = |tool: ToolAssembly, axis: Vec3, posed: bool| {
+        let tool = tool.prepare().unwrap();
+        let cut = Motion {
+            id: 1,
+            operation: "cut".into(),
+            tool: "torch".into(),
+            kind: MoveKind::Cut,
+            curve: Curve::Line {
+                start: [12., 2., 8.],
+                end: [12., 8., 8.],
+            },
+            feed_mm_min: Some(1000.),
+            axis: camlib::kinematics::turn_between(axis, axis).unwrap(),
+        };
+        let mut stock = DexelStock::new(spec.clone()).unwrap();
+        let options = SweepOptions::default();
+        let delta = if posed {
+            stock.preview_sweep_pose(&tool, &cut, &pose(&cut), 1., options, &never)
+        } else {
+            beam_sweep(&stock, &tool, &cut, &pose(&cut), 1., options, &never)
+        };
+        let delta = delta.unwrap();
+        stock.apply_delta(&delta).unwrap();
+        stock
+    };
+    let same = |a: &DexelStock, b: &DexelStock| (0..3).all(|axis| a.rays(axis) == b.rays(axis));
+    let laser = || head(0.4, &[(30., 0.9)]);
+    for posed in [false, true] {
+        let leaning = after(laser(), [0.5, 0., COS30], posed);
+        assert!(same(&leaning, &after(head(0.9, &[]), [0.5, 0., COS30], posed)));
+        assert!(!same(&leaning, &after(head(0.4, &[]), [0.5, 0., COS30], posed)));
+        let upright = after(laser(), [0., 0., 1.], posed);
+        assert!(same(&upright, &after(head(0.4, &[]), [0., 0., 1.], posed)));
+    }
 }

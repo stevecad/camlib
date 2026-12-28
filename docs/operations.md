@@ -5485,7 +5485,30 @@ cut = BevelCut("bevel", torch, parts,
   `beam_through_mm` give it. Take the kerf, heights and the bevel's own
   `feed_mm_min` for that thickness. The feed is along the sheet's top: on an
   arc the nozzle, on another radius, is given the feed that makes it so.
-- **The kerf in three dimensions.** The tool's `kerf_width` is square to the
+- **One kerf or one for each angle.** A beam that leans goes through more
+  plate, and a laser's kerf there is not the upright one's.
+  `LaserHead(kerf_width=0.25, leaning_kerfs={30: 0.32, 45: 0.41})` (and
+  `Torch`) declares the kerf by the beam's angle from the vertical, square to
+  the beam: each pass is offset by its own, every move is proven clear with the
+  widest it has on the way, and the simulated sheet is cut by the same. With any
+  declared, a pass at an angle without one is refused by name. Where the head
+  turns from one angle to another, at corners, the kerf is taken to go evenly
+  between the declared ones. In an inside corner the beam leans further than
+  its two faces (39.2 degrees between two of 30), and that angle needs a kerf at
+  it or beyond it too. None declared: `kerf_width` at every angle, and the cut
+  is as it was.
+- **Power, for a laser.** `power_percent` is the straight cuts'. A `Bevel`
+  states its own (`power_percent`), and an X or K bevel another feed and power
+  for its bottom face (`bottom_feed_mm_min`, `bottom_power_percent`).
+  `features=(CutFeature(loops, power_percent=, feed_mm_min=),)` gives the
+  straight cuts of chosen loops theirs, as in
+  [`ThermalCut`](#laser-power-per-feature-corner-ramps-and-fly-cutting). The
+  plate is pierced at the power of the pass. Where one firing goes from a bevel
+  to a straight edge at another power, the power changes on the move
+  (`BeamPower`), and the loop between them runs at the slower edge's feed and
+  power. Everything is held to the limits the `LaserHead` declares. The report's
+  `faces` give each pass's `kerf_mm`, `feed_mm_min` and `power_percent`.
+- **The kerf in three dimensions.** The kerf is square to the
   beam. Across the edge it is `kerf / cos(a)` at both faces of the sheet, and
   the beam's axis runs `(kerf / 2 + allowance) / cos(a)` off the finished
   face, on arcs (where it sweeps a cone) as on lines. The allowance is the
@@ -5569,9 +5592,11 @@ simulated edge has its bevel.
 
 **Posting.** The moves are planned with the beam's direction on each
 (`motion["axis"]`). `examples/bevel_head_post.py` lowers them to the head's
-joints and writes them for LinuxCNC with `5axiskins` and for Hypertherm EDGE
-Connect, reads the program back from its words, and compares every block's
-nozzle and tilt with the plan ([Posts](posts.md#bevel-heads)). `Job.post_program`
+joints and writes them for LinuxCNC with `5axiskins`, plasma or laser, and for
+Hypertherm EDGE Connect; `examples/siemens840d_bevel_laser_post.py` writes a
+laser's for a SINUMERIK 840D sl. Each reads the program back from its words and
+compares every block's nozzle and tilt, and a laser's power, with the plan
+([Posts](posts.md#bevel-heads)). `Job.post_program`
 of a job with a shared stock (`Job(stock=DexelStockSpec(...))`, the head in
 `Setup.rotary`) then cuts the sheet with the program as it was read back.
 

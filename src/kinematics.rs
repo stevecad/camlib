@@ -1128,6 +1128,20 @@ impl PoseMove {
         })
     }
 
+    /// The least and the greatest angle (degrees) of the axis to the +Z of
+    /// the coordinates the move is in, over its first `fraction`, looked at
+    /// in 33 places.
+    pub(crate) fn lean_deg(&self, fraction: f64) -> Result<[f64; 2], String> {
+        const STEPS: u32 = 32;
+        let mut lean = [f64::INFINITY, f64::NEG_INFINITY];
+        for k in 0..=STEPS {
+            let axis = self.pose(fraction * f64::from(k) / f64::from(STEPS))?.axis;
+            let angle = metallic::acos(axis[2].clamp(-1., 1.)).to_degrees();
+            lean = [lean[0].min(angle), lean[1].max(angle)];
+        }
+        Ok(lean)
+    }
+
     /// The stretch from `from` to `to` and its bounds. Every bound falls by
     /// four when the stretch is halved, but `axis_error_rad`, which falls by
     /// two.

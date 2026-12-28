@@ -276,7 +276,7 @@ impl ThermalMarkPlan {
                     format!("tool {:?} does not match the assembly {:?}", op.tool, assembly.id),
                 ),
                 (
-                    matches!(cutter.shape, CutterShape::Beam),
+                    matches!(cutter.shape, CutterShape::Beam { .. }),
                     "thermal marking needs a beam tool (camlib.tools.Torch or LaserHead)".into(),
                 ),
                 (

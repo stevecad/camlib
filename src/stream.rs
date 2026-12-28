@@ -648,7 +648,7 @@ impl StreamManifest {
                     && self
                         .tools
                         .iter()
-                        .any(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam))
+                        .any(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam { .. }))
                     && !self
                         .operations
                         .iter()
@@ -757,7 +757,7 @@ impl StreamManifest {
             && !self
                 .tools
                 .iter()
-                .any(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam));
+                .any(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam { .. }));
         if self.tool_change_retract_gauge_z().is_some() && !milling_operations {
             return Err("a retract before a tool change in place (retract_gauge_z_mm) is planned between the operations of a milling operation run; a run that is given its moves makes its own".into());
         }

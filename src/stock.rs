@@ -2600,7 +2600,7 @@ impl Stock {
         if tool.cutter().definition().undercuts() {
             return Err(UNDERCUT_STOCK.into());
         }
-        if matches!(tool.cutter().definition().shape, CutterShape::Beam) {
+        if matches!(tool.cutter().definition().shape, CutterShape::Beam { .. }) {
             self.beam_sweep(&mut delta, tool, motion, fraction, options, cancel)?;
             return Ok(delta);
         }
@@ -3338,7 +3338,7 @@ impl Stock {
         options: SweepOptions,
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
-        if !matches!(tool.cutter().definition().shape, CutterShape::Beam) {
+        if !matches!(tool.cutter().definition().shape, CutterShape::Beam { .. }) {
             return Err(
                 "a marking move needs a beam tool (camlib.tools.Torch or LaserHead)".into(),
             );

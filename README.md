@@ -65,7 +65,7 @@ and writes G-code through a postprocessor you can read and change.
 | Parallel, spiral, radial, project, pencil, scallop, waterline, ramp, steep-and-shallow, morph, flow finishing | Triangle-mesh surfaces: ball (certified error), flat and bull-nose end mills; slope limits; rest finishing from the stock |
 | Machining limits | Avoid areas (clamps) and containment regions for every operation, rapids and links |
 | Plasma and laser cutting | Kerf-compensated sheet parts: leads, pierce clearance, inner features first, small holes, micro-joints, common-line cutting, torch height control, programmed or controller heights; for lasers power and feed per feature, feed and power ramps at corners and fly cutting of straight-edged holes |
-| Plasma and laser bevels | V, A, Y, X and K weld preparations on a turning and tilting head: the kerf offset in three dimensions, corner loops proven clear, torch clearance at every tilt |
+| Plasma and laser bevels | V, A, Y, X and K weld preparations on a turning and tilting head: the kerf offset in three dimensions, corner loops proven clear, torch clearance at every tilt; for a laser each pass's own kerf, feed and power |
 | Plasma and laser marking | Part numbers and lines marked before the cut, in the marking process the machine declares; marks proven on their parts, the sheet left whole under them |
 | Sheet nesting | Parts with holes and arcs placed on a sheet or remnant (bottom-left fill, declared spacing, margin, rotations and quantities), also in holes of other parts; every layout proven by an independent exact check; unplaced parts refused or listed ([nesting](docs/nesting.md)) |
 | Feeds and speeds | rpm and feed from cutting data (chip thinning, ball effective diameter) |
@@ -102,7 +102,8 @@ Siemens 808D (native and ISO), 828D and 840D sl, and Centroid CNC12 (mill, lathe
 LinuxCNC QtPlasmaC and WinCNC (plasma). Posts for rotary axes: LinuxCNC,
 Haas NGC, FANUC 30i/31i/32i-B, SINUMERIK 840D sl and Centroid CNC12
 ([machines with rotary axes](docs/posts.md#machines-with-rotary-axes)); for
-mill-turn: LinuxCNC and Haas lathes.
+bevel heads: LinuxCNC (plasma, laser), Hypertherm EDGE Connect and
+SINUMERIK 840D sl (laser); for mill-turn: LinuxCNC and Haas lathes.
 How to write a multi-axis job and check a machine's signs before its first cut:
 [multi-axis guide](docs/multi-axis-guide.md). Its limits: at most two rotary
 joints; milling with a leaning or turning tool only on tri-dexel stock; the

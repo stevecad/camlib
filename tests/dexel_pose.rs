@@ -1043,7 +1043,7 @@ fn a_leaning_beam_cuts_its_kerf_through_the_sheet() {
         cutter: Cutter {
             id: "nozzle".into(),
             name: "test".into(),
-            shape: CutterShape::Beam,
+            shape: CutterShape::BEAM,
             diameter_mm: kerf,
             cutting_length_mm: 1.,
             overall_length_mm: 40.,

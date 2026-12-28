@@ -378,7 +378,8 @@ fn met(a: &[P2], b: &[P2]) -> usize {
 /// sheet: where there may be no plate left to pierce.
 #[derive(Default)]
 pub(super) struct Kerfs {
-    hulls: Vec<([Vec3; 4], f64)>,
+    /// The hull, its error and half the kerf cut about it.
+    hulls: Vec<([Vec3; 4], f64, f64)>,
     /// Where each firing's axis ran, at the sheet's top and at its bottom.
     tracks: Vec<[Vec<P2>; 2]>,
 }
@@ -386,9 +387,17 @@ impl Kerfs {
     pub fn is_empty(&self) -> bool {
         self.hulls.is_empty()
     }
-    /// A move just cut.
-    pub fn add(&mut self, pose: &PoseMove, sheet: [f64; 2], fine: f64) -> Result<(), String> {
-        self.hulls.extend(swept(pose, sheet, fine)?);
+    /// A move just cut, `half` the kerf to either side of its axis.
+    pub fn add(
+        &mut self,
+        pose: &PoseMove,
+        sheet: [f64; 2],
+        fine: f64,
+        half: f64,
+    ) -> Result<(), String> {
+        let swept = swept(pose, sheet, fine)?;
+        self.hulls
+            .extend(swept.into_iter().map(|(points, error)| (points, error, half)));
         Ok(())
     }
     /// The whole way of a firing just cut, at the sheet's top and bottom.
@@ -408,11 +417,12 @@ impl Kerfs {
         };
         at(0).max(at(1))
     }
-    /// No kerf's axis comes within `needed` of the beam from `a` to `b`, the
-    /// part of it that is in the sheet.
-    pub fn clear(&self, a: Vec3, b: Vec3, needed: f64) -> bool {
+    /// No kerf reaches the beam from `a` to `b`, the part of it that is in the
+    /// sheet, with its own `half` of a kerf about it.
+    pub fn clear(&self, a: Vec3, b: Vec3, half: f64) -> bool {
         let own = bounds(&[a, b]);
-        self.hulls.iter().all(|(points, error)| {
+        self.hulls.iter().all(|(points, error, other)| {
+            let needed = half + other;
             let (low, high) = bounds(points);
             apart(&own, &low, &high, needed + error)
                 || separation(&[a, b], points).0 >= needed + error

@@ -204,7 +204,7 @@ impl Session {
             }
             let p = t.prepare()?;
             let mut shapes = vec![];
-            if matches!(t.cutter.shape, crate::tool::CutterShape::Beam) {
+            if matches!(t.cutter.shape, crate::tool::CutterShape::Beam { .. }) {
                 return Err("thermal machinery needs its own physical process model; this checker covers milling and turning".into());
             }
             if !c.body_solids.is_empty() {

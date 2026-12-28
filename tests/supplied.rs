@@ -653,7 +653,7 @@ fn a_beam_or_a_probe_runs_no_supplied_toolpath() {
     let m = manifest(&input(None));
     let stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
     for (shape, message) in [
-        (camlib::tool::CutterShape::Beam, "three-axis milling"),
+        (camlib::tool::CutterShape::BEAM, "three-axis milling"),
         (camlib::tool::CutterShape::Probe, "is a probe"),
     ] {
         let mut tool = m.tools[0].clone();

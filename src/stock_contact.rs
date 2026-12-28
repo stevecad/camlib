@@ -409,7 +409,7 @@ impl<C: CancelSignal> Search<'_, C> {
         }
         Some(match c.shape {
             CutterShape::Indexable { .. } => return None,
-            CutterShape::Flat | CutterShape::Beam | CutterShape::Dovetail { .. } => 0.,
+            CutterShape::Flat | CutterShape::Beam { .. } | CutterShape::Dovetail { .. } => 0.,
             CutterShape::Ball | CutterShape::Probe | CutterShape::Lollipop => {
                 radius - (radius * radius - r * r).max(0.).sqrt()
             }

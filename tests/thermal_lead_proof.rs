@@ -33,7 +33,7 @@ fn torch() -> ToolAssembly {
         cutter: Cutter {
             id: "nozzle".into(),
             name: String::new(),
-            shape: CutterShape::Beam,
+            shape: CutterShape::BEAM,
             diameter_mm: KERF,
             cutting_length_mm: 1.,
             overall_length_mm: 40.,

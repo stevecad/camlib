@@ -2019,8 +2019,9 @@ class PostProcessor(_TransactionCopy):
     def _no_moving_power(self):
         op = getattr(self, '_operation', None)
         return ValueError(
-            f'{op + ": " if op else ""}the beam\'s power changes on the move (corner_ramp or fly_cut), and this '
-            'controller\'s post writes no such change: its dialect declares no documented way '
+            f'{op + ": " if op else ""}the beam\'s power changes on the move (corner_ramp, fly_cut, or a bevel and a '
+            'straight edge of one cut at different powers), and this controller\'s post writes no such change: its '
+            'dialect declares no documented way '
             "(GCodeDialect.beam_power_moving: 'speed_word', GRBL laser mode; 'analog_output', LinuxCNC M67). Plan "
             'without them, or post for a control that documents one'
         )

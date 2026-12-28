@@ -400,7 +400,7 @@ controller parameters, real offsets) is outside what camlib can check.
 | Drilling and boring cycles | G81/G82/G83/G73 with G98 or G99; G85/G89/G86 and G76 with G98; G80 cancellation, decoded back into moves and checked |
 | Rigid tapping | G33.1 (M3 right, M4 left), or G84 / G74 with feed or lead word; SINUMERIK 808D native `CYCLE84` (signed lead) |
 | Lathe threading | G33 K<lead> or G32 F<lead> (spindle-synchronized), decoded back |
-| Plasma and laser bevels | `BevelCut`: V, A, Y, X and K bevels per edge or loop on a turning and tilting head, the drawn size on a chosen face; the kerf offset in three dimensions on lines and arcs; corner loops found and proven clear, inside corners leant into, or pierced again; tilted leads and pierces on whole plate; torch clearance at every tilt; passes in the declared order; the sheet cut on tri-dexel stock. No physical-machine validation |
+| Plasma and laser bevels | `BevelCut`: V, A, Y, X and K bevels per edge or loop on a turning and tilting head, the drawn size on a chosen face; the kerf offset in three dimensions on lines and arcs; corner loops found and proven clear, inside corners leant into, or pierced again; tilted leads and pierces on whole plate; torch clearance at every tilt; passes in the declared order; for each pass its own kerf (by the beam's angle), feed and power, changed on the move within one firing; the sheet cut on tri-dexel stock. Posts for LinuxCNC (plasma and laser), Hypertherm EDGE Connect (plasma) and SINUMERIK 840D sl (laser). No physical-machine validation |
 | Plasma and laser marking | `ThermalMark`: caller-supplied lines and arcs (part numbers, bend lines) traced with the beam in the machine's marking process, before the cut; marking feed, height, power and line width declared by the caller; every mark proven inside its part (or explicitly allowed on the scrap), parts with marks not yet cut, sheet left whole under a mark (the stock refuses a mark over cut sheet) |
 | Lathe spindle and feed modes | G96 S (with G50 S or D limit) / G97, G95 or G99 F per revolution / G94 or G98, decoded back; per-move feed bounds checked |
 | Cutter compensation | G41/G42 with the tool's D register (wear), G40: on their own line (LinuxCNC, Centroid) or in the lead move's block (FANUC, Haas) |
@@ -426,7 +426,8 @@ Python controller posts (examples): GRBL 1.1h (laser mode `M4 S`), Haas NGC (mil
 FANUC 0i-MB, FANUC lathe (G-code system A), LNC milling (LNC-M8000), Siemens 808D (native and ISO), Siemens 828D and 840D sl,
 Centroid CNC12 (mill, lathe and plasma), LinuxCNC QtPlasmaC, WinCNC plasma.
 With rotary axes: LinuxCNC, Haas NGC, FANUC 30i/31i/32i-B, SINUMERIK 840D sl and
-Centroid CNC12 ([modes and checks](posts.md#machines-with-rotary-axes)).
+Centroid CNC12 ([modes and checks](posts.md#machines-with-rotary-axes)). Bevel heads: LinuxCNC (plasma,
+laser), Hypertherm EDGE Connect and SINUMERIK 840D sl (laser) ([Bevel heads](posts.md#bevel-heads)).
 
 ## Streaming, replay and reuse
 

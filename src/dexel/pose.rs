@@ -1812,15 +1812,20 @@ impl DexelStock {
     ) -> Result<[Vec<Body>; 2], String> {
         let def = tool.definition();
         let c = &def.cutter;
-        if !matches!(c.shape, CutterShape::Beam) {
+        if !matches!(c.shape, CutterShape::Beam { .. }) {
             return Ok([
                 cutting_bodies(tool, options.chord_error_mm, 0.)?,
                 assembly_bodies(&Profile::new(tool)?.pieces),
             ]);
         }
         // A plasma arc or laser beam cuts below the tip, right through; the
-        // nozzle and everything above it does not.
-        let radius = c.diameter_mm / 2.;
+        // nozzle and everything above it does not. A sheet's normal is the
+        // stock's +Z: a leaning beam may have a kerf of its own.
+        let radius = if c.shape.leaning_kerfs().is_empty() {
+            c.diameter_mm / 2.
+        } else {
+            c.kerf_mm(pose.lean_deg(fraction)?) / 2.
+        };
         let depth = self.beam_depth(pose, fraction, radius)?;
         let beam = Solid::cylinder([-depth, 0.], radius);
         let mut pieces = vec![Piece {
@@ -1880,7 +1885,7 @@ impl DexelStock {
             );
         }
         motion.validate_pose_feed(None)?;
-        let beam = matches!(tool.cutter().definition().shape, CutterShape::Beam);
+        let beam = matches!(tool.cutter().definition().shape, CutterShape::Beam { .. });
         let setup = pose.upright().map(|(curve, frame)| {
             (
                 Motion {
@@ -2231,7 +2236,9 @@ impl DexelStock {
         /// The start alone, as a piece of the move: this share of it, over
         /// which a part clear of the stock was clear at the start.
         const START: f64 = 1e-6;
-        if !pose.fixed_axis() || matches!(tool.cutter().definition().shape, CutterShape::Beam) {
+        if !pose.fixed_axis()
+            || matches!(tool.cutter().definition().shape, CutterShape::Beam { .. })
+        {
             return Ok(false);
         }
         let whole = pose.piece(0., fraction)?;
@@ -2275,7 +2282,7 @@ impl DexelStock {
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
         let c = tool.cutter().definition();
-        if matches!(c.shape, CutterShape::Beam) {
+        if matches!(c.shape, CutterShape::Beam { .. }) {
             return Err(assembly_contact(motion));
         }
         // Each part by itself, as wide as it is and from where it starts: one
@@ -2502,7 +2509,7 @@ impl DexelStock {
         options.validate()?;
         let def = tool.definition();
         if let Some((curve, frame)) = pose.upright()
-            && !matches!(def.cutter.shape, CutterShape::Beam)
+            && !matches!(def.cutter.shape, CutterShape::Beam { .. })
             && let Some(axis) = Axis::of(frame)
             && let Some(curve) = placed_curve(curve.curve(), frame)
         {
@@ -2518,7 +2525,7 @@ impl DexelStock {
             };
             return self.proves_clear_axis(tool, &placed, axis, options, cancel);
         }
-        let mut bodies = if matches!(def.cutter.shape, CutterShape::Beam) {
+        let mut bodies = if matches!(def.cutter.shape, CutterShape::Beam { .. }) {
             // The beam is off; the nozzle is among the parts that do not cut.
             let [_, still] = self.tool_bodies(tool, pose, 1., options)?;
             still

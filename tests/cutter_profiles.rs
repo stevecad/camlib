@@ -209,7 +209,7 @@ fn every_shape_has_the_pieces_worked_out_by_hand() {
             "{name}: {got:?}"
         );
     }
-    let beam = cutter(CutterShape::Beam, 1., 5.).prepare().unwrap();
+    let beam = cutter(CutterShape::BEAM, 1., 5.).prepare().unwrap();
     assert!(beam.profile_pieces().is_empty());
     assert!(
         beam.tip_for_contact([0.; 3], [0., 0., 1.], [0., 0., 1.], [1., 0., 0.])

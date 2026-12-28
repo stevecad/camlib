@@ -1413,7 +1413,7 @@ impl ProgramValidator {
             beams: program
                 .tools
                 .iter()
-                .filter(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam))
+                .filter(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam { .. }))
                 .map(|t| t.id.clone())
                 .collect(),
             beam_on: false,
