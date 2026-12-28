@@ -18,6 +18,9 @@ order of a cut, the head turned with the beam off and the comparison with the pl
   ``CLC(3)`` ([FBSP, 739]). Along the tool, its usual way, "the machining point on the workpiece surface is shifted" as
   soon as the beam leans ([FBSP, 729]). ``CLC`` itself "will induce a drop in velocity" ([FBSP, 740]), so it is
   switched with the beam off, and held and let go by its gain, which acts from the next block ([FBSP, 745]).
+- What the program has set stays set where it is stopped: "At the end of the program or on RESET, a specific default
+  value can be assigned by the PLC user program to every digital output" ([FB2, 36]), and by nothing else. The PLC has
+  to stop the beam then, and in an NC stop, and a machine must say that it does (``beam_off_when_stopped``).
 - The path-synchronous switching signal ``CC_FASTON`` is not used: it "will only run correctly with deactivated
   transformation" ([FBSP, 902]).
 
@@ -73,6 +76,7 @@ def laser_words(
     beam_output,
     power_output,
     power_at_full_mv,
+    beam_off_when_stopped,
     gas,
     gas_flow_s=0.0,
     clearance=None,
@@ -85,7 +89,9 @@ def laser_words(
     'Polynomial interpolation' option", [PG, 309]). ``axis_tolerance_deg`` holds ``otol_deg`` too.
 
     ``beam_output``: n of the digital output ``$A_OUT[n]`` that lets the beam out; ``power_output``: m of the analog
-    output ``$A_OUTA[m]`` that sets its power; ``power_at_full_mv``: its value, in millivolts, at full power. ``gas``:
+    output ``$A_OUTA[m]`` that sets its power; ``power_at_full_mv``: its value, in millivolts, at full power.
+    ``beam_off_when_stopped``: True when the PLC takes the beam's output back (DB10 DBB4 or DBB130, "disable digital NCK
+    outputs", [FB2, 35]) while the program is stopped, at a RESET, an alarm and an emergency stop. ``gas``:
     the pair of blocks that open and shut the assist gas, or None when the program does not work it; ``gas_flow_s``: how
     long it takes to flow, waited for before the beam is fired.
 
@@ -131,7 +137,12 @@ def laser_words(
     )
     control = dict(words.control)
     control.update(
-        laser_control(gas=_checked_gas(gas, beam_output), gas_flow_s=gas_flow_s, height_sensor_max_tilt_deg=most),
+        laser_control(
+            beam_off_when_stopped=beam_off_when_stopped,
+            gas=_checked_gas(gas, beam_output),
+            gas_flow_s=gas_flow_s,
+            height_sensor_max_tilt_deg=most,
+        ),
         beam_output=beam_output,
         power_output=power_output,
         power_at_full_mv=float(power_at_full_mv),
@@ -207,6 +218,8 @@ class Siemens840DLaserBevelPost(Siemens840DRotaryPost):
         texts = (
             f'$A_OUT[{rw.option("beam_output")}] = 1 lets the beam out and 0 stops it; '
             f'$A_OUTA[{rw.option("power_output")}] is its power, {rw.option("power_at_full_mv"):g} mV at full power',
+            'the PLC stops the beam while the program is stopped, at a RESET, an alarm and an emergency stop: the '
+            'output keeps its value by itself',
             'the focus stays where the head holds it from its nozzle: along the beam, the same at every tilt',
         )
         if rw.option('gas') is None:
@@ -215,6 +228,7 @@ class Siemens840DLaserBevelPost(Siemens840DRotaryPost):
             texts += (
                 'the clearance control\'s setpoint is the planned cut height, and its three direction axes are '
                 'referenced and enabled',
+                'CLC(3) does not evaluate the sensor\'s collision signal: the machine stops for it by other means',
             )
         return texts
 

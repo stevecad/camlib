@@ -602,12 +602,13 @@ class LaserBevelEngine(BevelEngine):
 
     def _sensed(self, run):
         on, most = False, self.rw.option('height_sensor_max_tilt_deg')
+        operation = next((e.operation for e in run if isinstance(e, Motion)), self._operation)
         for e in run:
             if isinstance(e, HeightControl):
                 on = e.on
                 if on and most is None:
                     raise ValueError(
-                        f'{self._operation}: the cut has height control on, and this machine declares no height '
+                        f'{operation}: the cut has height control on, and this machine declares no height '
                         'sensor: declare it with height_sensor_max_tilt_deg, the greatest tilt its maker says it reads '
                         'the sheet at, or plan with height_control="off", which holds the planned height'
                     )
@@ -632,8 +633,14 @@ class LaserBevelEngine(BevelEngine):
         self._rows.append(_Row(lines, effects=[event.to_dict()]))
 
 
-def laser_control(*, gas, gas_flow_s, height_sensor_max_tilt_deg):
+def laser_control(*, beam_off_when_stopped, gas, gas_flow_s, height_sensor_max_tilt_deg):
     """What every laser post needs said of the head, checked."""
+    if beam_off_when_stopped is not True:
+        raise ValueError(
+            'no word of a program stops the beam where the operator, an alarm or an emergency stop holds the program '
+            'inside a cut: the machine has to, and until it does a laser stays on over one place. Wire it so and '
+            'declare beam_off_when_stopped=True'
+        )
     if not (math.isfinite(gas_flow_s) and gas_flow_s >= 0) or gas is None and gas_flow_s:
         raise ValueError('gas_flow_s is the time from the opening of the assist gas (gas) to its full flow, 0 or more')
     most = height_sensor_max_tilt_deg
@@ -645,9 +652,22 @@ def laser_control(*, gas, gas_flow_s, height_sensor_max_tilt_deg):
 _LINUXCNC_GAS = re.compile(r'M64 P([0-9]+)')
 
 
-def linuxcnc_laser_words(*, gas, gas_flow_s=0.0, height_output=None, height_sensor_max_tilt_deg=None, **configuration):
+def linuxcnc_laser_words(
+    *,
+    beam_off_when_stopped,
+    gas,
+    gas_flow_s=0.0,
+    height_output=None,
+    height_sensor_max_tilt_deg=None,
+    **configuration,
+):
     """What a laser's program needs from the configuration: ``configuration`` is :func:`linuxcnc_words`'s, without
     ``arc_ok``.
+
+    ``beam_off_when_stopped``: True when the HAL stops the beam while the program is paused or its feed is held at 0. An
+    abort or an emergency stop stops the spindle by itself (``emcSpindleAbort``, src/emc/task/emctask.cc and
+    emctaskmain.cc); a pause, a feed hold or a feed override of 0 leaves ``spindle.0.on`` as it is, the head standing
+    over the cut. (Standing still alone is no such stop: the plate is pierced so.)
 
     ``gas``: the words that open and shut the assist gas, a digital output ``('M64 P1', 'M65 P1')`` ("turn on digital
     output immediately", m-code.adoc, M62-M65) or a coolant output ``('M8', 'M9')`` ("M7 and M8 can be used to turn on
@@ -671,7 +691,12 @@ def linuxcnc_laser_words(*, gas, gas_flow_s=0.0, height_output=None, height_sens
     words = linuxcnc_words(**configuration)
     control = dict(words.control)
     control.update(
-        laser_control(gas=gas, gas_flow_s=gas_flow_s, height_sensor_max_tilt_deg=height_sensor_max_tilt_deg),
+        laser_control(
+            beam_off_when_stopped=beam_off_when_stopped,
+            gas=gas,
+            gas_flow_s=gas_flow_s,
+            height_sensor_max_tilt_deg=height_sensor_max_tilt_deg,
+        ),
         height_output=height_output,
     )
     return replace(words, control=control)
@@ -708,6 +733,7 @@ class LinuxCNCLaserBevelPost(LinuxCNCBevelPost):
             *super().premises(),
             f'motion.analog-out-{d.beam_power_output:02d} is the laser\'s power, {d.beam_power_output_max:g} at full '
             'power, and M5 stops the beam whatever it says',
+            'the HAL stops the beam while the program is paused or its feed is held',
             'the focus stays where the head holds it from its nozzle: along the beam, the same at every tilt',
         )
         if self.rw.option('gas') is None:
@@ -717,6 +743,13 @@ class LinuxCNCLaserBevelPost(LinuxCNCBevelPost):
     def on_begin(self, program):
         super().on_begin(program)
         self._sensing = False
+        # A program stopped inside a cut leaves the digital outputs as they
+        # were: only the spindle and the coolant are stopped with it.
+        gas, follower = self.rw.option('gas'), self.rw.option('height_output')
+        if gas is not None and gas[1] != self.machine.dialect.code('coolant_off'):
+            self.emit(gas[1])
+        if follower is not None:
+            self.emit(f'M65 P{follower}')
 
     def on_beam(self, event):
         gas, flow = self.rw.option('gas'), self.rw.option('gas_flow_s')
@@ -747,12 +780,21 @@ class LinuxCNCLaserBevelDecoder(LinuxCNCBevelDecoder):
 
     def __init__(self, machine, program):
         super().__init__(machine, program)
-        self.gas = False
+        # Open or shut; None before the program has said.
+        self.gas = None
         # The wait for the gas, still to be read.
         self._flow = None
         # The height follower: None off, True on, False going off with the next
-        # move (M63).
+        # move (M63); and whether the program has stopped it at its start.
         self.sensing = None
+        self._let_go = False
+
+    def validate_initialized(self):
+        super().validate_initialized()
+        if self.rw.option('gas') is not None and self.gas is None:
+            raise ValueError('NC begins without its assist gas shut: a program stopped in a cut leaves it open')
+        if self.rw.option('height_output') is not None and not self._let_go:
+            raise ValueError('NC begins without its height follower off (M65): a program stopped in a cut leaves it on')
 
     def _commit(self, *block, **named):
         if block[4] and self.sensing is not None:
@@ -766,9 +808,13 @@ class LinuxCNCLaserBevelDecoder(LinuxCNCBevelDecoder):
             if text != want:
                 raise ValueError(f'the assist gas is opened and not waited for: {want!r} is missing')
             return []
+        if gas is not None and self.gas is None and text == gas[1]:
+            self.gas = False
+            if text != self.machine.dialect.code('coolant_off'):
+                return []
         if gas is not None and text == gas[0]:
-            if self.rpm or self.gas:
-                raise ValueError('NC opens the assist gas twice, or with the beam on')
+            if self.rpm or self.gas is not False or self.active is None:
+                raise ValueError('NC opens the assist gas twice, with the beam on, or before its tool is selected')
             self.gas = True
             flow = self.rw.option('gas_flow_s')
             self._flow = f'G4 P{_number(flow)}' if flow else None
@@ -791,6 +837,9 @@ class LinuxCNCLaserBevelDecoder(LinuxCNCBevelDecoder):
 
     def _follower(self, code):
         if code == '5':
+            if self.active is None:
+                self._let_go = True
+                return []
             if self.rpm or self.sensing is not False:
                 raise ValueError('NC stops the height follower at once (M65) with the beam on, or before M63')
             self.sensing = None

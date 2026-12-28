@@ -2,6 +2,7 @@
 for LinuxCNC and for SINUMERIK 840D sl, and read here again by readers of the test's own. What the words say is held to
 the finished edge by its definition, and the sheet is cut by the program as it was read back."""
 
+from dataclasses import replace
 from functools import lru_cache
 import math
 from pathlib import Path
@@ -15,6 +16,7 @@ from camlib.motion import BeamStart, Motion
 from camlib.planar import Boundary, Component, PlanarRegion
 from camlib.post import ToolSetting
 from camlib.simulation import Simulation, VerificationUpdate
+import test_bevel
 from test_bevel import changed, heads, nozzle_axis, once, settings, shared, words_of
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
@@ -162,6 +164,7 @@ def linuxcnc(**change):
         tool_length_wired=True,
         w_at_zero=True,
         blend_mm=0.002,
+        beam_off_when_stopped=True,
         gas=("M64 P1", "M65 P1"),
         gas_flow_s=0.3,
     )
@@ -241,6 +244,7 @@ def siemens_words(**change):
         beam_output=1,
         power_output=1,
         power_at_full_mv=10000,
+        beam_off_when_stopped=True,
         gas=("$A_OUT[2]=1", "$A_OUT[2]=0"),
         gas_flow_s=0.3,
     )
@@ -335,6 +339,19 @@ def foot(nozzle, axis, z):
     return nozzle[0] - run * axis[0], nozzle[1] - run * axis[1]
 
 
+def second(word):
+    """An edit that drops the second line that is ``word``."""
+    seen = []
+
+    def edit(line):
+        if line == word:
+            seen.append(line)
+        return None if line == word and len(seen) == 2 else line
+
+    edit.seen = seen
+    return edit
+
+
 class Declaration(unittest.TestCase):
     def test_what_a_head_and_a_bevel_say(self):
         shape = dict(head().cutter.shape)
@@ -362,6 +379,7 @@ class Declaration(unittest.TestCase):
             (dict(height_output=2), "height_sensor_max_tilt_deg together"),
             (dict(height_output=1, height_sensor_max_tilt_deg=5), "on one output"),
             (dict(arc_ok=(0, 3)), "no arc"),
+            (dict(beam_off_when_stopped=False), "stays on over one place"),
         ):
             with self.subTest(change), self.assertRaisesRegex(ValueError, says):
                 linuxcnc(**change)
@@ -371,6 +389,7 @@ class Declaration(unittest.TestCase):
             (dict(gas=("$A_OUT[1]=1", "$A_OUT[1]=0")), "one output"),
             (dict(clearance=dict(height_sensor_max_tilt_deg=5)), "direction_axes"),
             (dict(power_at_full_mv=0), "power_at_full_mv"),
+            (dict(beam_off_when_stopped=False), "stays on over one place"),
         ):
             with self.subTest(change), self.assertRaisesRegex(ValueError, says):
                 siemens(**change)
@@ -523,7 +542,10 @@ class LinuxCNCWords(unittest.TestCase):
         self.assertEqual(len(fire), 3)
         for k, power in zip(fire, ("9", "10", "6")):
             self.assertEqual(lines[k - 3 : k + 2], ["M64 P1", "G4 P0.3", f"M68 E0 Q{power}", "M3 S1", "G4 P0.5"])
-        # The header stops the beam too.
+        # The header stops the beam too, and shuts what a stopped program leaves open.
+        begin = lines.index("T1") if "T1" in lines else next(k for k, line in enumerate(lines) if line[:1] == "T")
+        self.assertLess(lines.index("M5"), begin)
+        self.assertLess(lines.index("M65 P1"), begin)
         for k in [k for k, line in enumerate(lines) if line == "M5"][1:]:
             self.assertEqual(lines[k + 1], "M65 P1")
         self.assertTrue(any("analog-out-00" in text for text in done.report["premises"]))
@@ -543,7 +565,8 @@ class LinuxCNCWords(unittest.TestCase):
             ("^M68 E0 Q9$", "M68 E0 Q8", "beam event"),
             ("^M67 E0 Q6$", "M67 E0 Q7", "beam_power event"),
             ("^M67", "M68", "set at once only with the beam off"),
-            ("^M65 P1$", None, "gas"),
+            ("^M65 P1$", None, "without its assist gas shut"),
+            ("^M5$", None, "spindle_off"),
         ):
             edit = once(pattern, new)
             with self.subTest(pattern), self.assertRaisesRegex(ValueError, says):
@@ -551,6 +574,14 @@ class LinuxCNCWords(unittest.TestCase):
                     programs("linuxcnc", "mixed")[1], linuxcnc(), post=changed(post, edit), decoder=decoder
                 )
             self.assertTrue(edit.done, pattern)
+        # After the cut, where the header has said the same before.
+        for word, says in (("M5", "beam|rapid"), ("M65 P1", "gas")):
+            edit = second(word)
+            with self.subTest(second=word), self.assertRaisesRegex(ValueError, says):
+                heads.post_setups(
+                    programs("linuxcnc", "mixed")[1], linuxcnc(), post=changed(post, edit), decoder=decoder
+                )
+            self.assertEqual(len(edit.seen), 2, word)
 
     def test_the_height_follower_works_where_its_sensor_reads(self):
         machine = linuxcnc(height_output=2, height_sensor_max_tilt_deg=5)
@@ -560,18 +591,21 @@ class LinuxCNCWords(unittest.TestCase):
         self.assertEqual((lines.count("M62 P2"), lines.count("M63 P2")), (2, 2))
         stop = [k for k, line in enumerate(lines) if line == "M5"][1]
         self.assertEqual(lines[stop : stop + 3], ["M5", "M65 P1", "M65 P2"])
+        self.assertLess(lines.index("M65 P2"), lines.index("M62 P2"))
+        self.assertEqual(lines.count("M65 P2"), 2)
         with self.assertRaisesRegex(ValueError, r"tilted 30\.0 degrees.*height_sensor_max_tilt_deg"):
             heads.post_linuxcnc_laser_bevel(programs("linuxcnc", "all")[1], machine)
         with self.assertRaisesRegex(ValueError, "declares no height sensor"):
             heads.post_linuxcnc_laser_bevel(programs("linuxcnc", "straight")[1], linuxcnc())
         post, decoder = POSTS["linuxcnc"]
-        with self.assertRaisesRegex(ValueError, "height follower"):
-            heads.post_setups(
-                programs("linuxcnc", "straight")[1],
-                machine,
-                post=changed(post, once("^M65 P2$", None)),
-                decoder=decoder,
-            )
+        for edit, says in (
+            (once("^M65 P2$", None), "begins without its height follower off"),
+            (second("M65 P2"), "rapid with the height follower on"),
+        ):
+            with self.subTest(says), self.assertRaisesRegex(ValueError, says):
+                heads.post_setups(
+                    programs("linuxcnc", "straight")[1], machine, post=changed(post, edit), decoder=decoder
+                )
 
     def test_a_laser_starts_over_an_open_hole(self):
         for control, (_, machine, post, read, _) in MACHINES.items():
@@ -645,6 +679,41 @@ class SiemensWords(unittest.TestCase):
                     post=changed(post, once(pattern, None)),
                     decoder=decoder,
                 )
+
+
+class WholeProgram(unittest.TestCase):
+    """``Job.post_program``, as an application releases a program: planned, written, read back and run on the sheet."""
+
+    def test_from_the_job_to_the_released_program(self):
+        operation, box = planned("mixed")
+        start = (0, 0, 35)
+        for control, (kinematics, machine, _, read, _) in MACHINES.items():
+            with self.subTest(control):
+                index = kinematics.linear(start, (0, 0), head().gauge_length_mm)
+                done, shown = test_bevel.WholeProgram.posted(
+                    self, operation, kinematics, machine(), *POSTS[control], box, start, index
+                )
+                fed, fired = read(done.text)
+                self.assertEqual(fired, [[90, True, 0.5]])
+                # Every fed move with the beam on is shown at a line that cuts.
+                lines = done.text.splitlines()
+                cuts = [lines[k - 1] for k, motion in shown if motion["feed_mm_min"] is not None]
+                # (A power that belongs to a move stands on the line before its G1.)
+                self.assertTrue(all(line.startswith(("G1 ", "WHEN TRUE DO ")) for line in cuts))
+                self.assertGreaterEqual(len(cuts), len(fed))
+                # The V along y = 16 and y = 40, with the kerf of its own angle.
+                state = self.sheet
+                cells = state.grid["cells"]
+                column = int(31 / (box[1][0] / cells[0]))
+                for k in range(cells[2]):
+                    z = (k + 0.5) * THICKNESS / cells[2]
+                    out = (THICKNESS - z) * TAN30 + KEPT / COS30
+                    possible, certain = state.ray("y", column * cells[2] + k)
+                    (most,) = [s for s in possible if s[0] < 28 < s[1]]
+                    (least,) = [s for s in certain if s[0] < 28 < s[1]]
+                    for side, edge, sign in ((0, 16 - out, -1), (1, 40 + out, 1)):
+                        self.assertGreaterEqual((most[side] - edge) * sign, -0.012)
+                        self.assertLessEqual((least[side] - edge) * sign, 0.012)
 
 
 if __name__ == "__main__":

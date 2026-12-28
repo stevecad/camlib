@@ -895,8 +895,14 @@ stays the planned one.
 | Assist gas | `gas=("M64 P1", "M65 P1")` or `("M8", "M9")`, opened before the beam and waited for (`gas_flow_s`), shut after it | `gas=("$A_OUT[2]=1", "$A_OUT[2]=0")` or the builder's M codes, likewise |
 | Pierce | `G4 P` with the beam on, at the power the plate is then cut at | `G4 F` |
 | Height | the program's, `cut_height_mm` up the beam at every tilt. With `height_control` the head's follower works on `M62`/`M63` | the same. With `height_control` clearance control along a vertical vector, `CLC(3)`, let go and held by `CLC_GAIN` |
-| Must be declared | the outputs, the power output's value at full power and its delay (the servo period), the rest as for a torch | the outputs, `CTOL`, `OTOL` and MD20480, the orientation machine data, `clearance`'s direction axes |
+| Must be declared | `beam_off_when_stopped`, the outputs, the power output's value at full power and its delay (the servo period), the rest as for a torch | `beam_off_when_stopped`, the outputs, `CTOL`, `OTOL` and MD20480, the orientation machine data, `clearance`'s direction axes |
 
+- **A stop inside a cut is the machine's to make safe.** The program fires the beam only with the head standing over
+  the pierce, stops it before every rapid and every turn over one place, and says at its start that it is off, the gas
+  shut and the height follower let go. No word of it acts once the operator, an alarm or an emergency stop holds it
+  inside a cut. LinuxCNC stops the spindle, and so the beam, at an abort, and leaves it on in a pause and with the feed
+  held; a SINUMERIK output keeps its value even at a RESET. So the machine's HAL or PLC has to stop the beam then:
+  `beam_off_when_stopped=True` says that it does, and without it both posts refuse.
 - Which tilt a height sensor reads the sheet at is the head's to say:
   `height_sensor_max_tilt_deg`. A plan whose `height_control` is on over a
   steeper cut is refused, and so is one on a machine that declares no sensor.

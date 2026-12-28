@@ -1085,6 +1085,14 @@ for both [SPGA, 350]: a misprint.)
   clearance control can be blocked and then re-enabled via the programmed gain
   factor" [SSF, 740]. Post `CLC(3)` with `CLC_GAIN=0` before the beam is fired,
   the gain over the cuts it is wanted on, and `CLC(-1)` after the beam.
+- `CLC(3)`: "The evaluation of the sensor collision signal is deactivated"
+  [SSF, 739]. The machine has to stop for it by other means.
+- An output keeps its value when the program is stopped: "At the end of the
+  program or on RESET, a specific default value can be assigned by the PLC user
+  program to every digital output" [SFB2, 36]. A modal synchronized action does
+  not help, a RESET aborts it [SSYN, 130]. The PLC has to take the beam's output
+  back in an NC stop, at a RESET and at an alarm (DB10 DBB4, "disable digital NCK
+  outputs" [SFB2, 35]); a fault of the NCU sets it to 0 V [SFB2, 32]. Declare it.
 - `CC_FASTON` "will only run correctly with deactivated transformation. There
   is no monitoring function." [SSF, 902] Do not post it under `TRAORI`.
 - Which outputs the beam, its power and its gas are on is the builder's; so are
@@ -1444,9 +1452,13 @@ is the machine's HAL.
 the way: the task waits for the motion before it (`src/emc/task/emctaskmain.cc`,
 `emcTaskCheckPreconditions`). A height follower is let go with `M62`, held with
 `M63`, and stopped for certain with `M65` once the beam is off, since after the
-last cut no motion command follows the `M63` but the way up. The documentation
-has no word for a height sensor, its tilt, or a focus: the first two are
-declared, the focus stays where the head holds it.
+last cut no motion command follows the `M63` but the way up. An abort stops the
+spindle, and so the beam (`emcSpindleAbort`, `src/emc/task/emctask.cc` and
+`emctaskmain.cc`), and leaves the digital outputs: `M65` for the gas and the
+follower stand at the program's start. A pause and a held feed stop neither: the HAL
+has to stop the beam then. The documentation has no word for a height sensor,
+its tilt, or a focus: the first two are declared, the focus stays where the head
+holds it.
 
 ### 4.6 No tilted plane, cylinder, polar or C-axis words
 
@@ -1691,11 +1703,13 @@ No defaults: a missing value refuses the words that need it.
   M154/M155, Setting 102, Settings 34 and 79 where G94 is used.
 - **LinuxCNC:** words of the switch and the mode at start, `WRAPPED_ROTARY`
   per axis, path mode, the wiring of the tool length pin; for a laser the
-  outputs of its power, its gas and its height follower, and the tilt its
-  height sensor reads at.
+  outputs of its power, its gas and its height follower, the tilt its
+  height sensor reads at, and that the HAL stops the beam in a pause and a
+  feed hold.
 - **Siemens, a laser:** the NC outputs of the beam, its power and its gas,
-  MD20480, `CTOL` and `OTOL`, the direction axes of the clearance control
-  and the tilt the height sensor reads at.
+  MD20480, `CTOL` and `OTOL`, the direction axes of the clearance control,
+  the tilt the height sensor reads at, and that the PLC stops the beam where
+  the program is stopped or reset.
 - **Centroid:** 166, 220, 86, 56 bit 3, `TWCS=No` of the offset used.
 - **Hypertherm:** head type, transformation mode, side of positive A,
   follower state at start ("Follower Initially" is a machine setting

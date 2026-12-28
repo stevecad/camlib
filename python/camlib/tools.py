@@ -529,10 +529,11 @@ def LaserHead(
     (``{30: 0.32, 45: 0.41}``), from the head's cutting data for the plate
     the beam then goes through (``Bevel.beam_through_mm``). Each pass is
     offset by its own, and the simulated sheet cut by it; with any given, the
-    kerf at the angle of every tilted pass is needed. In a move that changes
-    the tilt the beam has the kerf of the last angle it has reached, the
-    widest of them counting for clearance. None given: ``kerf_width`` at every
-    angle.
+    kerf at the angle of every tilted pass is needed, and one at or beyond the
+    angle the beam leans to in an inside corner between two bevels. Where the
+    tilt changes, the kerf goes evenly from one given angle to the next, and
+    the widest of a move counts for clearance. None given: ``kerf_width`` at
+    every angle.
 
     ``power_range_percent`` and ``feed_range_mm_min`` are what this head is
     run at, (least, most), as its owner declares them (the least power its

@@ -1777,19 +1777,94 @@ fn a_kerf_is_declared_for_the_angle_it_is_used_at() {
         assert!(head(0.4, &wrong).prepare().is_err(), "{wrong:?}");
     }
     let laser = head(0.4, &[(30., 0.6), (45., 0.5)]);
-    // Upright, on the way to 30 degrees, at it as a machine reads it back,
-    // past it, and from the one to the other over the widest.
+    // Upright, half way to 30 degrees, at it as a machine reads it back, from
+    // there half way on, and from the one to the other over the widest.
     for (lean, kerf) in [
         ([0., 0.], 0.4),
-        ([0., 29.], 0.4),
-        ([29.96, 30.04], 0.6),
-        ([39., 40.], 0.6),
+        ([0., 15.], 0.5),
+        ([29.995, 30.], 0.6),
+        ([29.9, 30.1], 0.6),
+        ([37.5, 45.], 0.55),
         ([45., 45.], 0.5),
         ([0., 45.], 0.6),
-        ([29.96, 45.], 0.6),
+        ([45.004, 45.02], 0.5),
     ] {
-        assert_eq!(laser.cutter.kerf_mm(lean), kerf, "{lean:?}");
+        let found = laser.cutter.kerf_mm(lean);
+        assert!((found - kerf).abs() < 1e-12, "{lean:?}: {found}");
     }
+}
+
+#[test]
+fn a_beam_saved_without_leaning_kerfs_is_the_same_beam() {
+    let saved = r#"{"kind":"beam"}"#;
+    let shape: CutterShape = serde_json::from_str(saved).unwrap();
+    assert_eq!(shape, CutterShape::BEAM);
+    assert_eq!(serde_json::to_string(&shape).unwrap(), saved);
+    let leaning = head(0.4, &[(30., 0.6)]).cutter.shape;
+    let saved = serde_json::to_string(&leaning).unwrap();
+    assert!(saved.contains("leaning"), "{saved}");
+    assert_eq!(serde_json::from_str::<CutterShape>(&saved).unwrap(), leaning);
+}
+
+/// An L whose one inside corner is at (50, 50).
+fn ell() -> Boundary {
+    polygon(&[[30., 30.], [90., 30.], [90., 50.], [50., 50.], [50., 90.], [30., 90.]])
+}
+
+#[test]
+fn an_inside_corner_between_a_bevel_and_a_straight_edge_keeps_both_kerfs_off_both_faces() {
+    // The V along y = 50 ends against the straight edge along x = 50. Leaning
+    // on the way into the corner the beam's kerf grows from 0.4 to 0.6 mm.
+    let laser = head(0.4, &[(30., 0.6)]);
+    let bevels = serde_json::json!([{
+        "on": {"kind": "edges", "points_mm": [[70., 50.]]},
+        "bevel": {"shape": {"kind": "v", "angle_deg": 30.}, "drawn": "top", "feed_mm_min": 900.}
+    }]);
+    let op = operation(part(ell()), bevels, serde_json::json!({}));
+    let (events, plan) = run_with(&laser, op, &sheet(130., 130.), [0., 0., 40.]).unwrap();
+    let motions = moves(&events);
+    joined(&motions);
+    let leant = plan.report().corners.iter().filter(|c| c.kind == CornerKind::Leant).count();
+    assert_eq!(leant, 1);
+    let (mut bevel, mut straight) = (f64::INFINITY, f64::INFINITY);
+    for m in motions.iter().filter(|m| !m.kind.is_rapid()) {
+        for k in 0..=8 {
+            let s = f64::from(k) / 8.;
+            let axis = pose(m).pose(s).unwrap().axis;
+            let half = 0.2 + 0.1 * (lean(m, s) / 30.).min(1.);
+            for z in DEPTHS {
+                let [x, y] = foot(m, s, z);
+                let face = 50. + (10. - z) * TAN30;
+                if !(x > 49. && x < 85. && y > face - 1. && y < 85.) {
+                    continue;
+                }
+                // From the axis to each face square to it, less what of half
+                // a kerf lies that way.
+                let across = axis[1] * COS30 + axis[2] * 0.5;
+                let off = (y - face) * COS30 - half * (1. - across * across).sqrt();
+                let wall = x - 50. - half * (1. - axis[0] * axis[0]).sqrt();
+                assert!(off > 0. && wall > 0., "move {} at {s}, {z} mm up: {off} {wall}", m.id);
+                (bevel, straight) = (bevel.min(off), straight.min(wall));
+            }
+        }
+    }
+    assert!(bevel < 2. * KEPT && straight < 2. * KEPT, "{bevel} {straight}");
+}
+
+#[test]
+fn a_corner_leant_into_past_the_steepest_declared_kerf_is_refused_with_its_angle() {
+    let try_with = |leaning: &[(f64, f64)]| {
+        let op = operation(part(ell()), v30("top"), serde_json::json!({}));
+        run_with(&head(0.4, leaning), op, &sheet(130., 130.), [0., 0., 40.])
+    };
+    // Two V faces of 30 degrees meet in a line at atan(sqrt(2) tan 30).
+    let refused = try_with(&[(30., 0.6)]).err().unwrap();
+    assert!(
+        refused.contains("leans 39.232 degrees") && refused.contains("up to which"),
+        "{refused}"
+    );
+    let (_, plan) = try_with(&[(30., 0.6), (40., 0.7)]).unwrap();
+    assert!(plan.report().corners.iter().any(|c| c.kind == CornerKind::Leant));
 }
 
 #[test]

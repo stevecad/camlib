@@ -5491,9 +5491,12 @@ cut = BevelCut("bevel", torch, parts,
   `Torch`) declares the kerf by the beam's angle from the vertical, square to
   the beam: each pass is offset by its own, every move is proven clear with the
   widest it has on the way, and the simulated sheet is cut by the same. With any
-  declared, a pass at an angle without one is refused by name; between two
-  angles the beam has the kerf of the last one it has reached. None declared:
-  `kerf_width` at every angle, and the cut is as it was.
+  declared, a pass at an angle without one is refused by name. Where the head
+  turns from one angle to another, at corners, the kerf is taken to go evenly
+  between the declared ones. In an inside corner the beam leans further than
+  its two faces (39.2 degrees between two of 30), and that angle needs a kerf at
+  it or beyond it too. None declared: `kerf_width` at every angle, and the cut
+  is as it was.
 - **Power, for a laser.** `power_percent` is the straight cuts'. A `Bevel`
   states its own (`power_percent`), and an X or K bevel another feed and power
   for its bottom face (`bottom_feed_mm_min`, `bottom_power_percent`).

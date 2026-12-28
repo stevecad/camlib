@@ -25,7 +25,8 @@
 //! through more plate, and a laser's kerf there is not the upright one's:
 //! where the head declares a kerf for a leaning beam (`Cutter::kerf_mm`),
 //! each pass is offset by its own, every move is proven clear with the widest
-//! it has on the way, and the stock is cut by the same. Power likewise is each
+//! it has on the way (between two declared angles: evenly from the one to the
+//! other), and the stock is cut by the same. Power likewise is each
 //! pass's own (`Bevel::power_percent`, `features`), changed on the move with
 //! `Event::BeamPower` where one firing goes from one to another.
 //!
@@ -63,7 +64,7 @@ use crate::{
     planar::{Component, ConstructionOptions, PlanarRegion, PreparedRegion},
     pocket::{ResidualStatus, Stroke},
     stock::{CancelSignal, Stock, StockSpec},
-    tool::{Cutter, CutterShape, ToolAssembly, valid_id},
+    tool::{Cutter, CutterShape, KERF_ANGLE_DEG, ToolAssembly, valid_id},
 };
 pub(crate) use proof::apart_along;
 use proof::{Kerfs, Near, Parts};
@@ -874,6 +875,15 @@ impl<C: CancelSignal> Planner<'_, C> {
         }
         half + (self.needed - self.half)
     }
+    /// A pass laid out for a beam with this much of a kerf on either side.
+    fn kept_off(&self, pass: &Pass, half: f64) -> Pass {
+        Pass {
+            shift: (half + self.spare) / pass.plane.cos(),
+            half: half / pass.plane.cos(),
+            square: half,
+            ..*pass
+        }
+    }
     /// Half the kerf of a beam that stands along `axis`.
     fn half_at(&self, axis: Vec3) -> f64 {
         if self.cutter.shape.leaning_kerfs().is_empty() {
@@ -1189,14 +1199,38 @@ impl<C: CancelSignal> Planner<'_, C> {
             ));
         }
         // An inside corner: the beam's axis comes to stand on the line both
-        // faces' paths meet in.
-        let mut met = vec![];
-        for &z in &heights {
-            met.push(shape::corner(a, b, [pa.axis(z), pb.axis(z)]).ok_or_else(apart)?);
+        // faces' paths meet in. Its kerf there is its own where the head
+        // declares one by the angle, so the paths that meet there are laid out
+        // for that kerf, and the cut along either edge ends before its own
+        // kerf, or that one, comes to the other edge's face.
+        let meet = |a_half: f64, b_half: f64, z: f64| {
+            let offsets = [
+                self.kept_off(&pa, a_half).axis(z),
+                self.kept_off(&pb, b_half).axis(z),
+            ];
+            shape::corner(a, b, offsets).ok_or_else(apart)
+        };
+        let stance = Stand {
+            top: a.at(meet(pa.square, pb.square, high)?.0, pa.axis(high)),
+            bottom: a.at(meet(pa.square, pb.square, low)?.0, pa.axis(low)),
+        };
+        let square = self.half_at(self.axis(&stance));
+        let leans = metallic::acos(self.axis(&stance)[2].clamp(-1., 1.)).to_degrees();
+        if let Some(steepest) = self.cutter.shape.leaning_kerfs().last()
+            && leans > steepest.angle_deg + KERF_ANGLE_DEG
+        {
+            return Err(format!(
+                "in the inside corner near ({:.3}, {:.3}) the beam leans {leans:.3} degrees to stand against both faces, more than the {} degrees up to which the head declares its kerf: give leaning_kerfs one at that angle or a steeper one too, or round the corner in the drawing",
+                at[0], at[1], steepest.angle_deg
+            ));
         }
-        let (bottom, top) = (met[0], met[met.len() - 1]);
-        let end = met.iter().map(|m| m.0).fold(f64::INFINITY, f64::min);
-        let start = met.iter().map(|m| m.1).fold(f64::NEG_INFINITY, f64::max);
+        let (bottom, top) = (meet(square, square, low)?, meet(square, square, high)?);
+        let (mut end, mut start) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &z in &heights {
+            end = end.min(meet(pa.square, pa.square.max(square), z)?.0);
+            start = start.max(meet(pb.square.max(square), pb.square, z)?.1);
+        }
+        let (wa, wb) = (self.kept_off(&pa, square), self.kept_off(&pb, square));
         let (na, nb) = (a.normal(extent), b.normal(0.));
         let leave = unit([na[0] + nb[0], na[1] + nb[1]]).unwrap_or(na);
         // Over an arc the two paths meet in a curve, not a line: the beam
@@ -1204,16 +1238,20 @@ impl<C: CancelSignal> Planner<'_, C> {
         let mut off = 0.;
         loop {
             let corner = Stand {
-                top: add(a.at(top.0, pa.axis(high)), leave, off),
-                bottom: add(a.at(bottom.0, pa.axis(low)), leave, off),
+                top: add(a.at(top.0, wa.axis(high)), leave, off),
+                bottom: add(a.at(bottom.0, wa.axis(low)), leave, off),
             };
-            let lean = |edge: &Edge, pass: &Pass, from: f64, to: [f64; 2]| {
+            // From a pass to the same one laid out for the corner's kerf.
+            let lean = |edge: &Edge, [pass, wide]: [&Pass; 2], from: f64, to: [f64; 2]| {
                 let begin = self.stand(edge, pass, from);
                 let turn = crate::kinematics::angle_between(self.axis(&begin), self.axis(&corner));
                 // The nozzle runs straight and the beam turns evenly, so in
                 // between a point of it strays by l turn^2 / 8 a step.
                 let length = self.thickness / self.axis(&corner)[2] + self.op.cut_height_mm;
+                // A move is proven with the widest kerf it has, from where it
+                // begins: the kerf changes by little in each.
                 let count = (turn * (length / self.margin).sqrt())
+                    .max(8. * (wide.square - pass.square).abs() / self.margin)
                     .ceil()
                     .clamp(1., 400.) as usize;
                 let count = if edge.is_line() { count } else { count.max(12) };
@@ -1222,14 +1260,15 @@ impl<C: CancelSignal> Planner<'_, C> {
                 let mut stands: Vec<Stand> = (0..count)
                     .map(|k| {
                         let f = k as f64 / count as f64;
+                        let across = |z: f64| pass.axis(z) + f * (wide.axis(z) - pass.axis(z));
                         Stand {
                             top: add(
-                                edge.at(from + f * (to[1] - from), pass.axis(high)),
+                                edge.at(from + f * (to[1] - from), across(high)),
                                 leave,
                                 f * off,
                             ),
                             bottom: add(
-                                edge.at(from + f * (to[0] - from), pass.axis(low)),
+                                edge.at(from + f * (to[0] - from), across(low)),
                                 leave,
                                 f * off,
                             ),
@@ -1239,8 +1278,8 @@ impl<C: CancelSignal> Planner<'_, C> {
                 stands.push(corner);
                 stands
             };
-            let into = lean(a, &pa, end, [bottom.0, top.0]);
-            let mut away = lean(b, &pb, start, [bottom.1, top.1]);
+            let into = lean(a, [&pa, &wa], end, [bottom.0, top.0]);
+            let mut away = lean(b, [&pb, &wb], start, [bottom.1, top.1]);
             away.reverse();
             let legs = (
                 self.path(&into, pa.feed, Part::Edge),
@@ -1274,7 +1313,7 @@ impl<C: CancelSignal> Planner<'_, C> {
                 }
             }
             off = if off == 0. { self.margin } else { off * 1.5 };
-            if off > 2. * self.half {
+            if off > 2. * self.half.max(square) {
                 return Err(format!(
                     "at the inside corner near ({:.3}, {:.3}) no way to lean the beam into the corner is proven clear of the part; round the corner in the drawing by more than half the kerf, tilt less, or use a narrower kerf",
                     at[0], at[1]
@@ -3540,8 +3579,8 @@ fn settings(op: &BevelCutOperation, parts: &PlanarRegion) -> Result<Settings, St
 
 /// The kerf a face is cut with, square to the beam: the upright one, or the
 /// one the head declares at the beam's angle there. A head that declares any
-/// declares every one it is used at: between two angles nothing says what a
-/// beam cuts.
+/// declares every one a face is cut at: what the beam cuts between two of them
+/// is good enough to keep clear by (`Cutter::kerf_mm`), not to size an edge by.
 fn pass_kerf(cutter: &Cutter, plane: &Plane) -> Result<f64, String> {
     let kerfs = cutter.shape.leaning_kerfs();
     if plane.slope == 0. || kerfs.is_empty() {
@@ -3550,7 +3589,7 @@ fn pass_kerf(cutter: &Cutter, plane: &Plane) -> Result<f64, String> {
     let angle = metallic::atan(plane.slope.abs()).to_degrees();
     kerfs
         .iter()
-        .find(|k| (k.angle_deg - angle).abs() <= 0.01)
+        .find(|k| (k.angle_deg - angle).abs() <= KERF_ANGLE_DEG)
         .map(|k| k.kerf_width_mm)
         .ok_or_else(|| {
             format!(

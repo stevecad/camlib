@@ -26,10 +26,12 @@ pub struct LeaningKerf {
     pub angle_deg: f64,
     pub kerf_width_mm: f64,
 }
-/// A kerf holds from this far (degrees) under its angle: a machine's own
-/// angles are read back a little off the plan's, and none of them by so much.
-/// Declared angles stand twice this apart, so none lies in another's reach.
-const KERF_REACH_DEG: f64 = 0.5;
+/// Declared angles stand at least this far (degrees) apart, the first one from
+/// the vertical, so an angle means one of them and no other.
+const KERF_STEP_DEG: f64 = 1.;
+/// This near (degrees) to a declared angle a beam stands at it: rounding of an
+/// axis is no other angle.
+pub(crate) const KERF_ANGLE_DEG: f64 = 0.01;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -201,24 +203,37 @@ impl Cutter {
             _ => self.shape.undercuts(),
         }
     }
-    /// The width a beam cuts, square to itself, over a move on which it leans
-    /// between these two angles from the sheet's normal (degrees). At one
-    /// angle that is the kerf of the steepest declared angle it reaches, or
-    /// the upright one (`diameter_mm`); over a move, the widest of those it
-    /// comes by. The planner's proof and the stock both ask here.
+    /// The widest a beam cuts, square to itself, over a move on which it leans
+    /// between these two angles from the sheet's normal (degrees). At a
+    /// declared angle that is its kerf (upright: `diameter_mm`), and between
+    /// two of them the kerf goes evenly from the one to the other: the plate
+    /// the beam goes through, `s / cos`, bends upward over the angle, so a kerf
+    /// that grows with it lies under that straight line. The planner's proof
+    /// and the stock both ask here.
     pub fn kerf_mm(&self, [least, most]: [f64; 2]) -> f64 {
-        let kerfs = self.shape.leaning_kerfs();
-        let reached = |k: &&LeaningKerf, lean: f64| k.angle_deg - KERF_REACH_DEG <= lean;
-        let first = kerfs
+        self.shape
+            .leaning_kerfs()
             .iter()
-            .rev()
-            .find(|k| reached(k, least))
-            .map_or(self.diameter_mm, |k| k.kerf_width_mm);
-        kerfs
-            .iter()
-            .filter(|k| !reached(k, least) && reached(k, most))
+            .filter(|k| least < k.angle_deg && k.angle_deg < most)
             .map(|k| k.kerf_width_mm)
-            .fold(first, f64::max)
+            .fold(self.kerf_at(least).max(self.kerf_at(most)), f64::max)
+    }
+    /// The kerf of a beam at one angle; past the steepest declared one, that
+    /// one's, which only a program read back a little off its plan asks for:
+    /// the planner refuses to lean further.
+    fn kerf_at(&self, lean_deg: f64) -> f64 {
+        let mut under = (0., self.diameter_mm);
+        for k in self.shape.leaning_kerfs() {
+            if lean_deg <= under.0 + KERF_ANGLE_DEG {
+                break;
+            }
+            if lean_deg < k.angle_deg - KERF_ANGLE_DEG {
+                let share = (lean_deg - under.0) / (k.angle_deg - under.0);
+                return under.1 + share * (k.kerf_width_mm - under.1);
+            }
+            under = (k.angle_deg, k.kerf_width_mm);
+        }
+        under.1
     }
     pub fn prepare(&self) -> Result<PreparedCutter, String> {
         if !valid_id(&self.id) {
@@ -246,12 +261,12 @@ impl Cutter {
         let mut under = 0.;
         for k in self.shape.leaning_kerfs() {
             if !positive(k.kerf_width_mm)
-                || !(k.angle_deg >= under + 2. * KERF_REACH_DEG && k.angle_deg < 90.)
+                || !(k.angle_deg >= under + KERF_STEP_DEG && k.angle_deg < 90.)
             {
                 return Err(format!(
                     "cutter.{}: the kerfs of a leaning beam are given by its angle from the vertical, in rising order, each at least {} degree above the one before it (the upright beam's is 0) and under 90, with a positive width: not {} mm at {} degrees",
                     self.id,
-                    2. * KERF_REACH_DEG,
+                    KERF_STEP_DEG,
                     k.kerf_width_mm,
                     k.angle_deg
                 ));
