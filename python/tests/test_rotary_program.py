@@ -175,7 +175,9 @@ class FourFaces(unittest.TestCase):
             done = self.job().post_program(machine=machine, path=path, executable=engine())
             lines = path.read_text(encoding='ascii').splitlines()
         cut = ['G0 X-5 Y0 Z15', 'G1 X45 Y0 Z15 F600', 'G0 X45 Y0 Z30']
-        want = ['M64 P0', *cut]
+        # The tool comes down for the first time right below the start: X and Y are named first, at its height, since the
+        # model's travel (200 each way) and offset (no error) let them be. The block moves nothing, and is no move below.
+        want = ['M64 P0', 'G0 X-5 Y0', *cut]
         for angle in (90, 180, 270):
             # Up and over, the brake off for the turn alone; then level over
             # the next face at the tip's Z80, where G53 put it: no Z word. And
@@ -534,7 +536,6 @@ class OneSetupAlone(unittest.TestCase):
             report = run.check_machine()
         self.assertNotEqual(report['status'], 'clear')
         self.assertEqual({frozenset(f['bodies']) for f in report['findings']}, {frozenset(('jaw', '@tool'))})
-
 
     def test_run_again_it_is_followed_from_where_it_ends(self):
         # The program ends with the tip at X45 Y0 Z30, the spindle at Z100 and the table at A90. Run again it goes up to

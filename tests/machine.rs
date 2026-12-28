@@ -1290,6 +1290,16 @@ fn rapids(blocks: &[(&str, Vec3)]) -> (Vec<camlib::post::Line>, Vec<camlib::post
 }
 /// Every finding on the program's second run, once its first is clear.
 fn second_run(m: Model, blocks: &[(&str, Vec3)]) -> Vec<Finding> {
+    second_run_between(m, blocks, None, None)
+}
+/// The same with a block before the first tool change and one after the last
+/// move.
+fn second_run_between(
+    m: Model,
+    blocks: &[(&str, Vec3)],
+    before: Option<&str>,
+    after: Option<&str>,
+) -> Vec<Finding> {
     let mut definition = definition(&m);
     definition["machine"]["dialect"] = json!({
         "axes": ["X", "Y", "Z"], "parentheses_comments": true, "x_diameter": false,
@@ -1297,7 +1307,19 @@ fn second_run(m: Model, blocks: &[(&str, Vec3)]) -> Vec<Finding> {
         "commands": [{"effect": "rapid", "code": "G0"}, {"effect": "linear", "code": "G1"}],
     });
     let mut s = Session::new(m, manifest(), &definition, &NEVER).unwrap();
-    let (lines, checked) = rapids(blocks);
+    let (mut lines, checked) = rapids(blocks);
+    let last = lines.len() + 1;
+    for (number, text) in [(0, before), (last, after)] {
+        lines.extend(text.map(|text| camlib::post::Line {
+            number,
+            event_index: None,
+            operation: None,
+            motion_id: None,
+            text: text.into(),
+            holds_axes: false,
+        }));
+    }
+    lines.sort_by_key(|line| line.number);
     s.chunk(&lines, &checked, &NEVER).unwrap();
     let report = s.finish(blocks.len() as u64, &NEVER).unwrap();
     assert!(report.complete);
@@ -1359,4 +1381,91 @@ fn a_tool_change_that_lifts_z_may_be_left_out() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].status, Status::Uncertain);
     assert!(found[0].detail.contains("a control that skips the change"));
+}
+#[test]
+fn a_retract_the_program_writes_itself_is_run_whatever_the_change_does() {
+    let round = [
+        ("G0 X120 Y105", [120., 105., 35.]),
+        ("G0 X120 Y105 Z2", [120., 105., 2.]),
+        ("G0 X120 Y90 Z2", [120., 90., 2.]),
+        ("G0 X90 Y90 Z2", [90., 90., 2.]),
+        ("G0 X90 Y105 Z2", [90., 105., 2.]),
+    ];
+    let lifts = || {
+        let mut m = model();
+        let route = m.tool_change_routes.get_mut("t1").unwrap();
+        route.before_index_mm = vec![[None, None, Some(60.)]];
+        m
+    };
+    let own = Some("G53 G0 Z60.");
+    // Without it a skipped change leaves the tool beside the blank.
+    assert_eq!(second_run_between(lifts(), &round, None, None).len(), 1);
+    assert!(second_run_between(lifts(), &round, own, None).is_empty());
+    assert!(second_run_between(lifts(), &round, None, own).is_empty());
+    // A machine whose changer moves nothing is taken up by it as well.
+    assert!(second_run_between(model(), &round, None, own).is_empty());
+}
+#[test]
+fn a_clamp_the_first_run_passes_beside_is_passed_beside_again() {
+    // Level at Z 12 in front of the blank from X 120 to X 90, 0.3 mm beside a clamp
+    // with the holder. The work offset is known to 0.5 mm, and moves the tool
+    // and the clamp together.
+    let level = [
+        ("G0 X120 Y90", [120., 90., 35.]),
+        ("G0 X120 Y90 Z12", [120., 90., 12.]),
+        ("G0 X90 Y90 Z12", [90., 90., 12.]),
+    ];
+    let clamped = || {
+        let mut m = model();
+        m.work_error_min_mm = [-0.5; 3];
+        m.work_error_max_mm = [0.5; 3];
+        m.bodies.push(Body {
+            id: "clamp".into(),
+            component: "fixture".into(),
+            mount: Mount::Workpiece,
+            solids: vec![box_([104., 93.3, 15.], [106., 95., 34.])],
+            indexed_solids: Default::default(),
+        });
+        m
+    };
+    assert!(second_run(clamped(), &level).is_empty());
+    // An end code that takes Y to a machine position puts it there without
+    // the offset: the clamp may then be nearer.
+    let mut parks = clamped();
+    parks.program_end_route_mm = vec![[None, Some(90.), None]];
+    let found = second_run(parks, &level);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].status, Status::Uncertain);
+    assert!(found[0].bodies.contains(&"clamp".into()));
+}
+#[test]
+fn an_end_above_everything_is_asked_for_only_where_the_spindle_reaches_it() {
+    let round = [
+        ("G0 X120 Y105", [120., 105., 35.]),
+        ("G0 X120 Y105 Z2", [120., 105., 2.]),
+        ("G0 X120 Y90 Z2", [120., 90., 2.]),
+        ("G0 X90 Y90 Z2", [90., 90., 2.]),
+        ("G0 X90 Y105 Z2", [90., 105., 2.]),
+    ];
+    // A post 40 mm high beside the way, and a tool 25 mm long: Z 65.
+    let post = |top: f64| {
+        let mut m = model();
+        m.axes[2].max_mm = top;
+        m.bodies.push(Body {
+            id: "post".into(),
+            component: "fixture".into(),
+            mount: Mount::Workpiece,
+            solids: vec![box_([150., 150., 0.], [152., 152., 40.])],
+            indexed_solids: Default::default(),
+        });
+        second_run(m, &round)
+    };
+    let found = post(200.);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].detail.contains("a gauge_z_mm above 65 is"));
+    let found = post(62.);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let text = &found[0].detail;
+    assert!(text.contains("travel ends below"), "{text}");
+    assert!(text.contains("xy_mm=(120, 105)"), "{text}");
 }

@@ -58,6 +58,10 @@ pub(super) struct Carried {
     seconds: Option<f64>,
     /// The stock's enclosing boxes and how many moves were made before them.
     tree: Option<(u64, StockTree)>,
+    /// A route is blocks of the program run again (`Session::run_again`): the
+    /// axes that stand at a machine position as it ends, and how far the
+    /// length of another tool may have the spindle from its place.
+    words: Option<([Option<f64>; 3], f64)>,
 }
 /// A finding before it is attributed.
 struct Draft {
@@ -215,6 +219,7 @@ impl Carried {
             named: [None; 3],
             stands: Follows::Unknown,
             tree: None,
+            words: None,
         }))
     }
     pub fn tool(&self) -> &Rigid {
@@ -231,6 +236,11 @@ impl Carried {
     /// The joints stand at `rotary`.
     pub fn stand_at(&mut self, rotary: [f64; 2]) {
         self.rotary = rotary;
+    }
+    /// The routes to come are blocks of the program (`Carried::words`), or
+    /// again between machine positions.
+    pub fn follow_words(&mut self, words: Option<([Option<f64>; 3], f64)>) {
+        self.words = words;
     }
     /// The program begins again in its first setup, at `frame` in the part,
     /// on a new blank. The joints stay where they are.
@@ -552,15 +562,24 @@ impl Session {
             track = track.spinning(rig);
             rotary = [[0.; 2], [TAU; 2]];
         }
+        // Blocks of the program go through its work offset, and an axis they
+        // do not name stands where the last run's put it.
+        let (command, apart) = match c.words {
+            None => (Command::MACHINE, 0.),
+            Some((rest, apart)) => (
+                Command::between(Follows::Unknown, &[self.exact, rest]),
+                apart,
+            ),
+        };
         let loose = Loose::new(
             rig,
             &c.tool,
             &rotary,
             [m.work_error_min_mm, m.work_error_max_mm],
             gauge,
-            [0.; 3],
-            Command::MACHINE,
-            false,
+            [apart; 3],
+            command,
+            independent && c.words.is_some(),
         );
         let moving = to != self.axes || turned != c.rotary;
         let bodies = match bodies {

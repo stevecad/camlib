@@ -26,7 +26,7 @@
 //! height that is its controller's, and finds the sheet anew at every pierce.
 use crate::{
     limits::AvoidArea,
-    motion::{AxisLaw, Curve, Event, Motion, MoveKind, Plane, Vec3},
+    motion::{AxisLaw, Curve, Event, Motion, MoveKind, Plane, Vec3, WorkFrame},
     planar::{ConstructionOptions, PreparedRegion},
     post::{AxisMove, Checked, Line},
     stock::{CancelSignal, HeightBounds, Stock},
@@ -46,6 +46,9 @@ const DEEP_MM: f64 = 1e-4;
 const FINE_MM: f64 = 0.005;
 /// Work limit of one obstacle on one way.
 const MAX_PIECES: usize = 20_000;
+/// A machine position written in the program is where the plan has the tool,
+/// up to the last digit of its word (two decimals at least, `Machine`).
+const WORD_MM: f64 = 0.01;
 
 /// The kind and the route of what is found on a second run.
 pub(crate) const KIND: &str = "second_run";
@@ -86,6 +89,9 @@ pub(crate) struct Way {
     /// where it turned one.
     pub joints: [bool; 2],
     pub turned: Option<[f64; 2]>,
+    /// The machine positions it names (G53), which no work offset has a part
+    /// in.
+    pub placed: [Option<f64>; 3],
 }
 
 /// A program's opening blocks and where it ends, read from its checked
@@ -96,6 +102,8 @@ pub struct Opening {
     /// The rotary joints' letters, in their declared order.
     joints: Vec<u8>,
     comments: bool,
+    /// What a unit of the program's words is in mm.
+    unit: f64,
     /// The codes of a feed, of any straight move, and of the canned cycles'
     /// return to the height they began at.
     feeds: Vec<String>,
@@ -116,6 +124,11 @@ pub struct Opening {
     cycle: Option<[bool; 3]>,
     returns: bool,
     end: Option<(Vec3, String)>,
+    /// The machine Z a block of the program itself (G53) sends the spindle to
+    /// before its first tool change, and after its last move. Its decoder
+    /// reads it as no move of the plan. (With rotary joints a G53 is one.)
+    pub(crate) raised: Option<f64>,
+    pub(crate) parked: Option<f64>,
 }
 
 impl Opening {
@@ -154,6 +167,10 @@ impl Opening {
             letters: [letter(0)?, letter(1)?, letter(2)?],
             joints,
             comments: dialect.get("parentheses_comments") == Some(&Value::Bool(true)),
+            unit: match machine.get("output_units").and_then(Value::as_str) {
+                Some("inch") => 25.4,
+                _ => 1.,
+            },
             feeds: codes(&["linear"]),
             straight: codes(&["rapid", "linear"]),
             initial: codes(&["cycle_return_initial"]),
@@ -168,6 +185,8 @@ impl Opening {
             cycle: None,
             returns: false,
             end: None,
+            raised: None,
+            parked: None,
         })
     }
     /// The program's first tool, and where its change leaves the tip on the
@@ -192,6 +211,16 @@ impl Opening {
             named = [named[0] || way.named[0], named[1] || way.named[1]];
         }
         named == [true; 2]
+    }
+    /// Where the first run's tip was once X and Y were both named: a run that
+    /// ends over it has no way over the work to go.
+    pub(crate) fn goes_to(&self) -> Option<Vec3> {
+        let mut named = [false; 2];
+        let there = |way: &&Way| {
+            named = [named[0] || way.named[0], named[1] || way.named[1]];
+            named == [true; 2]
+        };
+        self.ways.iter().find(there).map(|way| way.to)
     }
     /// Whether the opening is known: only where the program ends is still
     /// to come.
@@ -245,6 +274,30 @@ impl Opening {
     fn turns(&self, line: &Line) -> [bool; 2] {
         std::array::from_fn(|k| (self.joints.get(k)).is_some_and(|l| self.sends(line, *l)))
     }
+    /// The machine Z a G53 block sends the spindle to, on a machine without
+    /// rotary joints.
+    fn machine_z(&self, line: &Line) -> Option<f64> {
+        if line.holds_axes || !self.joints.is_empty() {
+            return None;
+        }
+        let words = self.words(&line.text);
+        if !words.split_whitespace().any(|w| w == "G53") {
+            return None;
+        }
+        let z = char::from(self.letters[2]);
+        let value = words.split_whitespace().find_map(|w| w.strip_prefix(z))?;
+        value.parse::<f64>().ok().map(|v| v * self.unit)
+    }
+    /// Blocks outside the plan's moves that send the spindle to a machine Z.
+    fn stand(&mut self, lines: &[Line]) {
+        for z in lines.iter().filter_map(|line| self.machine_z(line)) {
+            if self.first.is_none() {
+                self.raised = Some(z);
+            } else {
+                self.parked = Some(z);
+            }
+        }
+    }
     fn has(&self, line: &Line, codes: &[String]) -> bool {
         let words = self.words(&line.text);
         words.split_whitespace().any(|w| codes.iter().any(|c| c == w))
@@ -265,6 +318,9 @@ impl Opening {
             return;
         }
         for line in lines {
+            if self.machine_z(line).is_some() {
+                continue;
+            }
             let way = Way {
                 named: self.names(line),
                 to: self.at,
@@ -272,6 +328,7 @@ impl Opening {
                 keeps_level: false,
                 joints: self.turns(line),
                 turned: None,
+                placed: [None; 3],
             };
             self.push(way);
         }
@@ -289,12 +346,14 @@ impl Opening {
                 let rest = &lines[next..];
                 let from = next + rest.iter().take_while(|l| l.number < start).count();
                 let to = next + rest.iter().take_while(|l| l.number <= end).count();
+                self.stand(&lines[next..from]);
                 self.name(&lines[next..from]);
                 own = &lines[from..to];
                 next = to;
             }
             self.record(check, own);
         }
+        self.stand(&lines[next..]);
         self.name(&lines[next..]);
     }
     fn record(&mut self, check: &Checked, own: &[Line]) {
@@ -310,6 +369,10 @@ impl Opening {
         if let Some((tool, tip)) = change {
             self.at = tip;
             self.end = Some((tip, tool.clone()));
+            if self.first.is_none() {
+                self.stand(own);
+            }
+            self.parked = None;
             if self.first.is_some() {
                 self.settled = true;
             } else {
@@ -338,7 +401,11 @@ impl Opening {
             self.motion(check, motion, own);
             self.at = motion.curve.end();
             self.end = Some((self.at, motion.tool.clone()));
-        } else if self.settled {
+            self.parked = None;
+            return;
+        }
+        self.stand(own);
+        if self.settled {
             // Nothing more to follow but where the program ends.
         } else if check.opens_cycle {
             // Its Z is the hole's: only X and Y are where its first move goes.
@@ -379,6 +446,7 @@ impl Opening {
                 keeps_level: false,
                 joints: [false; 2],
                 turned: None,
+                placed: [None; 3],
             });
         }
         let stood = self.stood.map_or(start[2], |z| z.max(start[2]));
@@ -414,6 +482,7 @@ impl Opening {
                 std::array::from_fn(|k| joints[k] || (to[k] - from[k]).abs() > 1e-12)
             }),
             turned: turns.map(|[_, to]| to),
+            placed,
         });
     }
 }
@@ -460,8 +529,9 @@ struct Body {
     low: f64,
     high: f64,
     sure: Option<[f64; 2]>,
-    /// An avoid area: it keeps the cutter out for certain, whose whole disk
-    /// counts, and any other part of the tool perhaps.
+    /// An avoid area: it keeps the cutter out, whose whole disk counts, and no
+    /// other part of the tool, as over the moves of the plan (`limits`). What
+    /// the holder has to miss is a fixture.
     avoid: bool,
 }
 impl Body {
@@ -680,21 +750,21 @@ fn look_at_body(
     let room = piece.half + slack[0] + q.uncertainty_mm + TOUCH_MM;
     let mut near = None;
     for part in parts {
-        let cutter = part.kind == ToolPart::Cutter;
+        if body.avoid && part.kind != ToolPart::Cutter {
+            continue;
+        }
         let whole = Part {
             radius: crate::verification::Radius::Constant(cutter_radius),
             profile: None,
             ..part.clone()
         };
-        let part = if body.avoid && cutter { &whole } else { part };
+        let part = if body.avoid { &whole } else { part };
         if reach(part, piece, body.low, body.high, slack[1]).is_none_or(|r| away > r + room) {
             continue;
         }
-        if (cutter || !body.avoid)
-            && body.sure.is_some_and(|[low, high]| {
-                within(part, piece, low, high, away + q.uncertainty_mm, slack)
-            })
-        {
+        if body.sure.is_some_and(|[low, high]| {
+            within(part, piece, low, high, away + q.uncertainty_mm, slack)
+        }) {
             return Ok(Look::Hit(part.kind));
         }
         near.get_or_insert(part.kind);
@@ -771,10 +841,15 @@ pub(crate) fn spot(p: Vec3) -> String {
     format!("X{} Y{} Z{}", number(p[0]), number(p[1]), number(p[2]))
 }
 
+/// Why a program has to end over its start.
+pub(crate) const GOES_DOWN: &str = "The program goes down before it names X and Y";
+pub(crate) const NO_ROOM: &str =
+    "The spindle's travel ends below the height that is clear of everything declared";
+
 /// What keeps a second run clear. `gauge_mm`: a spindle gauge height above
-/// everything declared, where one is known. `over`: the program's start, when
-/// it goes down before it names X and Y.
-pub(crate) fn remedy(gauge_mm: Option<f64>, over: Option<Vec3>) -> String {
+/// everything declared, where one is known and can be reached. `over`: the
+/// program's start, and why it has to end over it, where it has to.
+pub(crate) fn remedy(gauge_mm: Option<f64>, over: Option<(Vec3, &str)>) -> String {
     let height = gauge_mm.map_or(String::new(), |z| {
         format!(
             "; a gauge_z_mm above {} is above everything declared",
@@ -786,8 +861,8 @@ pub(crate) fn remedy(gauge_mm: Option<f64>, over: Option<Vec3>) -> String {
         None => format!(
             "End the program clear of the next blank and of what holds it: {end}...)){height}"
         ),
-        Some(p) => format!(
-            "The program goes down before it names X and Y, so end it over its start, clear of the next blank: {end}({}, {}))){height}",
+        Some((p, why)) => format!(
+            "{why}, so end it over its start, clear of the next blank: {end}({}, {}))){height}",
             number(p[0]),
             number(p[1])
         ),
@@ -910,6 +985,8 @@ pub struct Unmodelled {
     opening: Option<Opening>,
     manifest: StreamManifest,
     avoid: Vec<AvoidArea>,
+    /// Machine Z of the work's zero, where the work's Z is the machine's.
+    zero_z_mm: Option<f64>,
 }
 impl Unmodelled {
     /// `manifest`: the run that replays the posted program. `avoid`: the
@@ -920,10 +997,16 @@ impl Unmodelled {
         let rotary = (definition.get("machine"))
             .and_then(|m| m.get("kinematics"))
             .is_some_and(|k| !k.is_null());
+        let zero_z_mm = (definition.get("machine"))
+            .and_then(|m| m.get("work_to_machine"))
+            .and_then(|f| serde_json::from_value::<WorkFrame>(f.clone()).ok())
+            .filter(|f| f.z == [0., 0., 1.])
+            .map(|f| f.origin_mm[2]);
         Self {
             opening: Opening::new(definition, &manifest).filter(|_| !rotary),
             manifest,
             avoid,
+            zero_z_mm,
         }
     }
     /// Whether there is anything to follow.
@@ -973,6 +1056,16 @@ impl Unmodelled {
         };
         let (new, old) = (prepared(&first)?, prepared(&last)?);
         let old_gauge = old.definition().gauge_length_mm;
+        // A program that ends with a machine position of its own stands
+        // there, and not where its last move left the tool. Where that is
+        // beside the work only the machine's model says for sure.
+        let zero_z_mm = self.zero_z_mm;
+        let tip_z = |machine_z: f64| zero_z_mm.map(|zero| machine_z - zero - old_gauge);
+        if let Some(z) = opening.parked
+            && tip_z(z).is_none_or(|z| (z - end[2]).abs() > WORD_MM)
+        {
+            return Ok(vec![]);
+        }
         let longest = old_gauge.max(new.definition().gauge_length_mm);
         let mut story = Story {
             first: &first,
@@ -982,7 +1075,7 @@ impl Unmodelled {
             skipped: false,
             remedy: remedy(
                 around.top(stock).map(|top| top + longest),
-                (!opening.goes_over_first()).then_some(start),
+                (!opening.goes_over_first()).then_some((start, GOES_DOWN)),
             ),
         };
         let mut found = vec![];
@@ -999,10 +1092,12 @@ impl Unmodelled {
         for met in Around::default().met(stock, &old, &stands, cancel)? {
             found.push((met.id.clone(), story.standing(&met)));
         }
-        // A control that has the tool in the spindle may skip its change.
+        // A control that has the tool in the spindle may skip its change, and
+        // not a way up the program itself writes before it.
         let mut begins = vec![(changed, false)];
         if first == last && !near(changed, end) {
-            begins.push((end, true));
+            let up = opening.raised.and_then(tip_z).unwrap_or(end[2]);
+            begins.push(([end[0], end[1], up.max(end[2])], true));
         }
         let meets = |story: &Story<'_>, from: Vec3, to: Vec3| {
             let way = Passage {
@@ -1380,6 +1475,35 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_ends_at_a_machine_position_stands_there() {
+        let count = |last: &str, zero_z: f64| {
+            let mut definition = definition();
+            definition["machine"]["work_to_machine"] = json!({
+                "origin_mm": [0., 0., zero_z],
+                "x": [1., 0., 0.], "y": [0., 1., 0.], "z": [0., 0., 1.],
+            });
+            let mut run = Unmodelled::new(&definition, manifest(30., None), vec![]);
+            let (mut lines, checked) = program("t1", "t1", [5., 8., 12.], true);
+            lines.push(Line {
+                number: lines.len() + 1,
+                event_index: None,
+                operation: None,
+                motion_id: None,
+                text: last.into(),
+                holds_axes: false,
+            });
+            run.take(&lines, &checked);
+            run.findings(&NEVER).len()
+        };
+        // The tip at Z 12 and the tool 40 long: the spindle is at work Z 52.
+        // A block that names that place is where the last move ended, and one
+        // that names the top of the machine is above the rib.
+        assert_eq!(count("G53 G0 Z0.", -52.), 1);
+        assert_eq!(count("G53 G0 Z0.", -200.), 0);
+        assert_eq!(count("M30", -200.), 1);
+    }
+
+    #[test]
     fn avoid_areas_and_fixtures_are_kept_clear_of() {
         let region = rectangle([20., 0.], [30., 20.]);
         let area = |top_z_mm| {
@@ -1395,6 +1519,13 @@ mod tests {
         assert!(detail(&hit).contains("runs into avoid area 1 (below Z 25)"));
         // At its top the tool is above it.
         assert!(found(manifest(10., None), area(12.), low()).is_empty());
+        // Beside it the cutter is out, and the holder, 8 mm in radius, may
+        // reach over it as it may in the plan.
+        let beside = vec![AvoidArea {
+            region: rectangle([20., 14.], [30., 20.]),
+            top_z_mm: 25.,
+        }];
+        assert!(found(manifest(10., None), beside, low()).is_empty());
         let scene = Scene {
             version: 1,
             units: "mm".into(),
@@ -1450,8 +1581,8 @@ mod tests {
         assert!(!met[0].certain);
         // Slack counts against a way that passes close by.
         way.own = None;
-        way.to = [45., 21., 12.];
-        way.from = [5., 21., 12.];
+        way.to = [45., 27.5, 12.];
+        way.from = [5., 27.5, 12.];
         assert!(around.met(None, &tool, &way, &NEVER).unwrap().is_empty());
         way.slack = [2., 0.];
         assert!(!around.met(None, &tool, &way, &NEVER).unwrap()[0].certain);

@@ -305,9 +305,11 @@ with that run's last tool, and the stock is the one the program began with:
   operation's avoid areas, which no crash model has.
 
 `program_end_route_mm` is what M30 moves: a control that sends Z home at the end
-of the program is clear by that. The calibration intervals count wherever a
-machine position or another tool's length puts the tool; one tool that ends where
-its own words sent it stands beside the blank as exactly as it cut the last one.
+of the program is clear by that. The work offset's error counts on an axis that
+stands at a machine position, until a block names it, and a tool's length where
+another one's put the spindle. An axis the program's own words sent somewhere is
+beside the work as exactly as on the first run, so a clamp that run passed closely
+is passed as closely again.
 Findings are in the report with the route `second_run` and no motion ID. They are
 gated like the others: a violation where the machine certainly passes there, else
 `uncertain`.

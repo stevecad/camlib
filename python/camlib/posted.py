@@ -1375,16 +1375,18 @@ class PostedRun(RecordedRun):
                 read += 1
                 if run.push(self._chunk_text(read - 1, files)):
                     break
-            # Its end: the last chunk that moves an axis or changes the tool.
+            # Its end: the last chunk that moves an axis or changes the tool, and the blocks after it.
+            end = []
             for index in range(self._post_chunks - 1, read - 1, -1):
-                text = self._chunk_text(index, files)
+                end.append(self._chunk_text(index, files))
                 if any(
                     check["motion"] is not None
                     or any(e["kind"] == "tool_change" for e in check.get("control_effects") or ())
-                    for check in json.loads(text)["checked"]
+                    for check in json.loads(end[-1])["checked"]
                 ):
-                    run.push(text)
                     break
+            for text in reversed(end):
+                run.push(text)
         return tuple(json.loads(run.finish(getattr(self, "_post_cancel", None))))
 
     def check_release(self, *, accept=(), timeout=300):

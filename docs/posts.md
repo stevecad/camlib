@@ -794,20 +794,22 @@ way is made of what is known already:
 
 - **Where the run ends**: the program's last move, or the setup's
   [`end_position`](#program-end-position), and what the end code moves where the
-  machine declares it (`MachineModel.program_end_route_mm`).
+  machine declares it (`MachineModel.program_end_route_mm`). A post that sends
+  the spindle to a machine Z itself after the last move (`G53 G0 Z0`) ends there.
 - **Which tool is in the spindle**: the program's last one. The first change of
   the second run puts the first tool there, where the machine's tool change
   leaves it: over the declared route, at Z home, at its table position, or in
   place, higher or lower by the difference of the two gauge lengths. Where both
   are the same tool some controls skip the change and its moves, so the way is
-  followed without them too.
+  followed without them too. A retract the post writes itself before the change
+  (`G53 G0 Z0`) is run either way.
 - **What the first blocks name**, up to the first cut or until X, Y and Z are all
   named: an axis goes where its word sends it, and stays where it is without one.
 - **The next blank**: the stock the program began with, not the one it left.
 
-The first tool, its neck, shank and holder, must be clear of the blank, of the
-fixtures and the part of the setup's scene, and of the avoid areas of the
-program's first operation, all along that way. So must the last tool where it
+The first tool, its neck, shank and holder, must be clear of the blank and of the
+fixtures and the part of the setup's scene, and its cutter of the avoid areas of
+the program's first operation, all along that way. So must the last tool where it
 stands when the new blank is put in. A finding has the kind and the route
 `second_run`, the two things that meet, where, and what to change:
 
@@ -838,6 +840,9 @@ The program itself is the same whatever is found. Not followed are:
   ([Operations](operations.md#the-first-tool-on-the-next-part));
 - plasma and laser tables: the head runs above the sheet between cuts, at a
   height that is its controller's, and finds the sheet anew at every pierce;
+- a program that ends at a machine position of its own (`G53`) which is not where
+  its last move ended, without a crash model: only that says where it is beside
+  the work;
 - a machine with rotary axes without a crash model, since only that says what
   turns with them.
 
