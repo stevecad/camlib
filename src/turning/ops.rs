@@ -16410,7 +16410,8 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             long.initial_position_mm = [30., 41.];
             let error = plan(&long).err().unwrap();
             assert!(
-                error.contains("face: run again") && error.contains("touch the stock"),
+                error.contains("face: run again")
+                    && error.contains("the holder would hit the stock"),
                 "{error}"
             );
 
