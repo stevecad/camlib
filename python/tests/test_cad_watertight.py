@@ -366,6 +366,31 @@ class WatertightCadMeshTest(unittest.TestCase):
         self.assertEqual(source["sphere_poles_turned_off"], 1)
         self.assertEqual(source["sphere_poles_kept"], ())
 
+    def test_a_sphere_face_whose_boundary_runs_through_its_pole_is_turned(self):
+        # A slot that ends square at the top of a dome: its end edge runs
+        # through the pole, and the seam from there to the rim makes one loop
+        # of the rim and the slot's. Taken for a loop that does not close, the
+        # face kept its pole: a fan of thousands of slivers, some facing down.
+        cap = (
+            cq.Workplane("XY")
+            .sphere(40)
+            .translate((40, 40, -15))
+            .intersect(cq.Workplane("XY").box(80, 80, 20, centered=False).translate((0, 0, 10)))
+        )
+        dome = cq.Workplane("XY").box(80, 80, 10, centered=False).union(cap)
+        slot = cq.Workplane("XY").box(20, 6, 26, centered=False).translate((40, 37, 14))
+        surface = export_surface_mesh(dome.cut(slot).val(), max_error_mm=0.01)
+        self.assertEqual(surface.source["sphere_poles_turned_off"], 1)
+        self.assertEqual(surface.source["sphere_poles_kept"], ())
+        self.assertEqual(unmatched_edges(surface.triangles), [])
+        centre, array = np.array((40.0, 40.0, -15.0)), np.array(surface.triangles)
+        on_sphere = array[(np.abs(np.linalg.norm(array - centre, axis=2) - 40) < 1e-6).all(1)]
+        self.assertGreater(len(on_sphere), 100)
+        at_pole = [t for t in on_sphere if (np.linalg.norm(t - (40, 40, 25), axis=1) < 0.05).any()]
+        self.assertLessEqual(len(at_pole), 12)
+        normals = np.cross(on_sphere[:, 1] - on_sphere[:, 0], on_sphere[:, 2] - on_sphere[:, 0])
+        self.assertGreater(((on_sphere.mean(1) - centre) * normals).sum(1).min(), 0)
+
     def test_band_bounds_of_a_sphere_and_a_cone_cover_the_actual_interpolation_error(self):
         from OCP.BRepAdaptor import BRepAdaptor_Surface
         from camlib._cad_surface import _interpolation_error, _local_bounds, _surface_bounds
