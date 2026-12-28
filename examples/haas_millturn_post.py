@@ -6,7 +6,7 @@ docs/multi-axis-controllers.md, sections 3.5 and 3.6.
 
 Program shape:
 
-    % / O01001 / G21 G18 G40 G80 G97 G98     one code a block
+    % / O01001 / G21 G18 G40 G80 G97 G98 G61 one code a block
     T0101                                    tool 1 with offset 1
     G97 S1200 M3 / G99 F0.2                  turning, X a diameter
     M154                                     C axis engaged (2018 software; later software engages it by itself)
@@ -21,6 +21,13 @@ Program shape:
                                              G76 is a threading cycle), so it is written as its moves
     M15 / M135 / M155                        brake off, live tool off, C axis off
     M30 / %
+
+G61: "Rapid and interpolated moves will decelerate to an exact stop before another block is processed" (p. 328).
+Without it the control may round a corner by up to Setting 85, 0.05 in as delivered (p. 452), on a path checked as it is
+written (docs/haas-lathe-post.md, Exact stop). It is said once: "A modal G-code stays in effect until the end of the
+program or until you command another G-code from the same group" (Haas, What are G-codes), and its group, 15, holds only
+G64, which this post does not write. G112 and G113 are group 4, G107 group 0, G32 and the cycles others again, and no M
+code of the live tools or the C axis is said to touch it. The decoder reads no move before it and refuses G64.
 
 What the manual rules out, and the post or the planner refuses:
 - a path across the spindle's centre line in G112: "Tool paths should never cross the spindle centerline ... Cuts that
@@ -84,6 +91,7 @@ class HaasMillTurnPost(MillTurnPost):
             "G80",
             "G97",
             "G98",
+            "G61",
         ]
 
     def finish(self):
@@ -232,6 +240,7 @@ class HaasMillTurnDecoder(MillTurnDecoder):
     thread_code, thread_word = "G32", "F"
     thread_lead_along_path = False
     rapid_one_axis = True
+    exact_path = "G61"
 
     def __init__(self, machine, start):
         super().__init__(machine, start)

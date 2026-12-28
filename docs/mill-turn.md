@@ -266,8 +266,15 @@ The program itself comes from `job.plan()`, which plans the same moves.
 | `haas_millturn_post.py` | `M154`/`M155`, or none where the control does it by itself; brake `M14`/`M15` | `polar` (`G112`), `indexed`; holes with `joints` | `cylindrical` (`G107`) | `G195`/`G196`, `G95`/`G186` | `M219` and its moves |
 
 Their sources, by page, and what each manual leaves open are in the files and
-in [Multi-axis controllers](multi-axis-controllers.md). Four things to know:
+in [Multi-axis controllers](multi-axis-controllers.md). Five things to know:
 
+- Both posts write `G61`, so that every move is run to its programmed end: a
+  Haas may otherwise round a corner by up to Setting 85, 0.05 in as delivered
+  ([Exact stop](haas-lathe-post.md#exact-stop)), and LinuxCNC blends corners in
+  `G64`. On a Haas it stays in force through `G112`, `G107`, `G32` and the live
+  tools' cycles: only `G64` is in its modal group. On LinuxCNC it is said again
+  after the configuration's own `to_c_axis` and `to_turning` blocks. The
+  decoders refuse a program that moves without it.
 - In `G112` a Haas lathe reads X as a radius, elsewhere as a diameter.
 - The Haas manual does not say which way a positive Y turns C under `G107`:
   `cylinder_y_positive` has no default, and the machine must show it.

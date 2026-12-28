@@ -997,6 +997,9 @@ class MillTurnDecoder:
     planes = {"G17": "xy", "G18": "xz", "G19": "yz"}
     # Codes that only restate what the decoder holds anyway.
     ignored = frozenset()
+    # The word that has the control run its moves to their programmed ends, without rounding a corner between two: no
+    # move is read before it. None: the control has none to say.
+    exact_path = None
     rapid_one_axis = False
 
     def __init__(self, machine, start):
@@ -1016,6 +1019,8 @@ class MillTurnDecoder:
         self.compensation = "off"
         self.ended = False
         self.x_radius = False
+        # Whether the exact path mode is on.
+        self.exact = self.exact_path is None
         # The axes whose place a tool change has made unknown, until a word says it.
         self.unplaced = set()
 
@@ -1067,6 +1072,8 @@ class MillTurnDecoder:
         actions = []
         for code in [c for c in codes if c in self.ignored]:
             codes.remove(code)
+        if self.exact_path is not None and self.take(codes, self.exact_path):
+            self.exact = True
         units = self.take(codes, "G20", "G21")
         if units:
             self.unit = 25.4 if units == "G20" else 1.0
@@ -1149,6 +1156,11 @@ class MillTurnDecoder:
         return end, c
 
     def move(self, motion, values, line):
+        if not self.exact:
+            raise ValueError(
+                f"the program moves without {self.exact_path}: the control may round the corner between two moves, and "
+                f"the path that was checked runs through it: {line!r}"
+            )
         start, c0 = tuple(self.at), self.c
         # A new tool's first move may start anywhere its offsets put it; the change position is safe all round.
         placing = bool(self.unplaced)
