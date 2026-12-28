@@ -493,6 +493,60 @@ class MachineLatheAndPersistenceTest(unittest.TestCase):
         self.assertTrue(any(set(f['bodies']) == {'other', 'tailstock'} for f in report['findings']))
 
 
+    def test_a_lathe_run_again_takes_its_slide_to_the_start(self):
+        # The second tool is 3 further in and 12 further toward the chuck than the first. Parked at the start (radius
+        # 30, z 20) it leaves the reference point at X52 Z72, and the first tool's is at X55 Z60 there. The first
+        # block after T0101 takes the turret from the one to the other, along with what the slide carries 100 behind:
+        # at X54 it is over Z164 to Z168, where the first run never has it that far out.
+        import camlib
+        from test_turning import SHAFT, cnmg
+        from test_turning_tool_change import BLADE, TURNING_TOOL, machine, posts, two_tools
+        from camlib.turning import TurnToolChange
+
+        plan = two_tools(
+            TurnToolChange.carriage_kept(),
+            profile=SHAFT,
+            tools=(
+                camlib.TurnToolSetting(cnmg(), 1, 1, carriage_to_tip_mm=TURNING_TOOL),
+                camlib.TurnToolSetting(replace(cnmg(), id='second'), 2, 2, carriage_to_tip_mm=BLADE),
+            ),
+            operations=(
+                camlib.TurnFace('face', 'cnmg', 0, feed_mm_rev=0.15, rpm=1000),
+                camlib.TurnRough('rough', 'second', feed_mm_rev=0.25, rpm=1000),
+            ),
+        ).plan()
+        base = self.lathe_model()
+        route = replace(base.tool_change_routes['cnmg'], index_envelopes=(Box((-28, -25, -56), (120, 25, 20)),))
+        gauges = {'cnmg': (1, (25, 0, 40)), 'second': (2, (22, 0, 52))}
+        declared = replace(
+            base,
+            initial_axes_mm=(55, 0, 60),
+            tools=tuple(ToolCalibration(t, n, (), g, g) for t, (n, g) in gauges.items()),
+            bodies=(
+                base.bodies[0],
+                MachineBody('turret', 'turret', 'head', (Box((10, -15, -2), (20, 15, 2)),), {}),
+                MachineBody('slide', 'auxiliary', 'head', (Box((-0.5, -1, 100), (0.5, 1, 104)),), {}),
+            ),
+            tool_change_routes=dict.fromkeys(gauges, route),
+        )
+        post = MachineBody('post', 'fixture', 'fixed', (Box((54, -1, 168), (56, 1, 170)),), {})
+        for module, writer, decoder in posts():
+            m = machine(module, plan, mode='preserve_carriage', offsets={'cnmg': TURNING_TOOL, 'second': BLADE})
+
+            def check(model):
+                with plan.job.post('lathe', machine=replace(m, crash_model=model), post=writer, decoder=decoder) as run:
+                    return run.check_machine()
+
+            with self.subTest(module.__name__):
+                report = check(declared)
+                self.assertEqual(report['status'], 'clear', report)
+                report = check(replace(declared, bodies=(*declared.bodies, post)))
+                self.assertEqual(report['status'], 'violation', report)
+                found = {(f['kind'], f['route'], *sorted(f['bodies'])) for f in report['findings']}
+                self.assertEqual(found, {('second_run', 'second_run', 'post', 'slide')}, report)
+                self.assertIn('initial_position_mm', report['findings'][0]['detail'])
+
+
 class MachineJobExportTest(unittest.TestCase):
     def test_job_post_nc_uses_machine_gate_and_configured_geometry(self):
         from test_post_nc import example

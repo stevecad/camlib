@@ -12,7 +12,7 @@ use super::*;
 use crate::machine::{
     geometry::cross,
     rotary::{
-        Command, Follows, Loose, Meeting, Query, Rigid, Role, STILL_MM, STILL_RAD, StockTree,
+        Command, Follows, Loose, Meeting, Put, Query, Rigid, Role, STILL_MM, STILL_RAD, StockTree,
         Target, Track, between, corners, mapped, norm, place_of,
     },
 };
@@ -49,8 +49,6 @@ pub(super) struct Carried {
     /// positions its blocks name.
     follows: Follows,
     named: [Option<f64>; 3],
-    /// The same of where the axes stand now.
-    stands: Follows,
     /// How far a decoded feed may be from the planned one.
     feed_tolerance: f64,
     /// The time the posted blocks give the move being checked, when they
@@ -58,10 +56,60 @@ pub(super) struct Carried {
     seconds: Option<f64>,
     /// The stock's enclosing boxes and how many moves were made before them.
     tree: Option<(u64, StockTree)>,
-    /// A route is blocks of the program run again (`Session::run_again`): the
-    /// axes that stand at a machine position as it ends, and how far the
-    /// length of another tool may have the spindle from its place.
-    words: Option<([Option<f64>; 3], f64)>,
+}
+/// How the linear axes were put where they stand: the move that did it is
+/// not the one being examined.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Stands {
+    pub put: [Put; 3],
+    /// Those the length of another tool than the one now at work put there,
+    /// and how far that one may be from its nominal one along each.
+    pub lent: [Option<f64>; 3],
+}
+impl Stands {
+    /// At machine positions.
+    pub const MACHINE: Self = Self {
+        put: [Put::Machine; 3],
+        lent: [None; 3],
+    };
+    /// What the axes carry of the errors between two such places.
+    pub fn over(ends: &[Self; 2]) -> (Command, Vec3) {
+        let lent = ends.map(|s| s.lent.map(|l| l.is_some()));
+        (
+            Command::stands(&ends.map(|s| s.put), &lent),
+            std::array::from_fn(|k| ends.iter().filter_map(|s| s.lent[k]).fold(0., f64::max)),
+        )
+    }
+    /// Whether an axis carries an error the first run has not at the same
+    /// place: another tool's, or that of a table since turned.
+    pub fn stray(&self) -> bool {
+        self.put.iter().any(|p| matches!(p, Put::Turned { .. }))
+            || self.lent.iter().flatten().any(|e| *e > 0.)
+    }
+    /// After a block that sent the axes `named` to work positions, or to
+    /// machine ones where `placed` has them.
+    pub fn sent(mut self, named: [bool; 3], placed: &[Option<f64>; 3], follows: Follows) -> Self {
+        for k in (0..3).filter(|k| named[*k]) {
+            self.put[k] = if placed[k].is_some() {
+                Put::Machine
+            } else {
+                Put::Offset(follows)
+            };
+            self.lent[k] = None;
+        }
+        self
+    }
+    /// After the work turned on from `rotary` while the axes stood.
+    pub fn turned(mut self, rotary: [f64; 2]) -> Self {
+        for put in &mut self.put {
+            if let Put::Offset(follows) = *put
+                && follows != Follows::Machine
+            {
+                *put = Put::Turned { rotary, follows };
+            }
+        }
+        self
+    }
 }
 /// A finding before it is attributed.
 struct Draft {
@@ -76,7 +124,7 @@ struct Reached {
     axes: Vec3,
     exact: [Option<f64>; 3],
     rotary: [f64; 2],
-    stands: Follows,
+    how: Stands,
 }
 /// One way the machine may run a move, and how loosely it is known.
 struct Run<'a> {
@@ -93,8 +141,8 @@ struct Decoded<'a> {
     joints: [Joints; 2],
     law: Law,
     exact: [[Option<f64>; 3]; 2],
-    /// What its ends are measured from.
-    follows: Follows,
+    /// What put the axes at its ends.
+    ends: [Stands; 2],
     gauge: Vec3,
     /// The axes move independently (a rapid that is so declared).
     free: bool,
@@ -111,6 +159,14 @@ impl Decoded<'_> {
     }
     fn ends(&self) -> [Vec3; 2] {
         [self.motion.curve.start(), self.motion.curve.end()]
+    }
+    /// What its ends are measured from.
+    fn follows(&self) -> Follows {
+        let turned = |s: &Stands| s.put.iter().any(|p| matches!(p, Put::Turned { .. }));
+        if self.ends.iter().any(turned) {
+            return Follows::Unknown;
+        }
+        Stands::over(&self.ends).0.follows
     }
 }
 
@@ -217,9 +273,7 @@ impl Carried {
                 Follows::Unknown
             },
             named: [None; 3],
-            stands: Follows::Unknown,
             tree: None,
-            words: None,
         }))
     }
     pub fn tool(&self) -> &Rigid {
@@ -237,10 +291,58 @@ impl Carried {
     pub fn stand_at(&mut self, rotary: [f64; 2]) {
         self.rotary = rotary;
     }
-    /// The routes to come are blocks of the program (`Carried::words`), or
-    /// again between machine positions.
-    pub fn follow_words(&mut self, words: Option<([Option<f64>; 3], f64)>) {
-        self.words = words;
+    /// What the present record's blocks measure their positions from.
+    pub fn follows(&self) -> Follows {
+        self.follows
+    }
+    /// What a block's positions are measured from, by whether the control
+    /// turns the offset (`Checked::offset_turns`).
+    pub fn rule(&self, turns: Option<bool>) -> Follows {
+        match turns {
+            // A turned part's error runs along the spindle's axis alone.
+            _ if self.spinning => Follows::Workpiece,
+            Some(true) => Follows::Workpiece,
+            Some(false) => Follows::Machine,
+            None => Follows::Unknown,
+        }
+    }
+    /// How far a tool's gauge offset, `error` from nominal, may have each
+    /// linear axis from its place.
+    pub fn lent(&self, prepared: &Prepared, error: [Vec3; 2]) -> Vec3 {
+        let rig = &prepared.rig;
+        if rig.work < rig.turns.len() {
+            // A head that swings may have pointed it anywhere.
+            return [norm(largest(&error)); 3];
+        }
+        largest(&mapped(&rig.held(&self.tool, &self.rotary)[1], &error))
+    }
+    /// How far a tool with the gauge error `gauge` may be from its place
+    /// beside the work, along each machine axis, while the axes go from the
+    /// one of `ends` to the other with the rotary joints still.
+    pub fn beside_work(&self, prepared: &Prepared, gauge: [Vec3; 2], ends: &[Stands; 2]) -> Vec3 {
+        let (rig, m) = (&prepared.rig, &prepared.model);
+        let (command, apart) = Stands::over(ends);
+        let loose = Loose::new(
+            rig,
+            &self.tool,
+            &[self.rotary; 2],
+            [m.work_error_min_mm, m.work_error_max_mm],
+            gauge,
+            apart,
+            command,
+            false,
+        );
+        let part = Role {
+            slide: rig.slide(rig.mount(Mount::Workpiece)),
+            workpiece: true,
+            tip: false,
+        };
+        let tool = Role {
+            slide: rig.slide(rig.spindle()),
+            workpiece: false,
+            tip: true,
+        };
+        largest(&loose.between(part, tool))
     }
     /// The program begins again in its first setup, at `frame` in the part,
     /// on a new blank. The joints stay where they are.
@@ -249,9 +351,8 @@ impl Carried {
         self.bored = Bored::default();
         self.tree = None;
         self.seconds = None;
-        self.follows = Follows::Unknown;
+        self.follows = self.rule(None);
         self.named = [None; 3];
-        self.stands = Follows::Unknown;
     }
     /// The time the next move's blocks state.
     pub fn state_time(&mut self, seconds: Option<f64>) -> Result<(), String> {
@@ -263,13 +364,7 @@ impl Carried {
     }
     /// What the next record's blocks measure their positions from.
     pub fn state_offset(&mut self, turns: Option<bool>, named: Option<[Option<f64>; 3]>) {
-        self.follows = match turns {
-            // A turned part's error runs along the spindle's axis alone.
-            _ if self.spinning => Follows::Workpiece,
-            Some(true) => Follows::Workpiece,
-            Some(false) => Follows::Machine,
-            None => Follows::Unknown,
-        };
+        self.follows = self.rule(turns);
         self.named = named.unwrap_or_default();
     }
     /// The linear joints as a rigid image of the program's coordinates with
@@ -420,36 +515,40 @@ impl Session {
         }
         self.axes = reached.axes;
         self.exact = reached.exact;
+        self.how = reached.how;
         if let Some(c) = &mut self.carried {
             c.rotary = reached.rotary;
             c.seconds = None;
             c.named = [None; 3];
-            c.stands = reached.stands;
         }
         self.report.decoded_motions += 1;
         Ok(())
     }
 
-    /// A route between declared machine positions, or (`bodies` given) those
-    /// bodies as the machine stands. The rotary joints are held.
+    /// A route that leaves the axes as `goal` says (`Session::check_route`),
+    /// or (`bodies` given) those bodies as the machine stands. The rotary
+    /// joints are held.
     pub(super) fn carried_route(
         &mut self,
         to: Vec3,
         independent: bool,
         bodies: Option<Vec<Placed>>,
+        goal: Stands,
         at: &Attribution,
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
         let held = self.carried()?.rotary;
-        self.carried_joints(to, held, independent, bodies, at, cancel)
+        self.carried_joints(to, held, independent, bodies, goal, at, cancel)
     }
     /// The same with the rotary joints turning to `rotary`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn carried_joints(
         &mut self,
         to: Vec3,
         rotary: [f64; 2],
         independent: bool,
         bodies: Option<Vec<Placed>>,
+        goal: Stands,
         at: &Attribution,
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
@@ -459,6 +558,7 @@ impl Session {
             (to, rotary),
             independent,
             bodies,
+            goal,
             &mut tree,
             &mut drafts,
             cancel,
@@ -500,7 +600,18 @@ impl Session {
             );
         }
         let independent = to.independent || m.rapid_mode == RapidMode::AxisIndependent;
-        self.carried_joints(linear, rotary, independent, None, at, cancel)?;
+        let held = if rotary != held {
+            self.how.turned(held)
+        } else {
+            self.how
+        };
+        let goal = held.sent(
+            to.linear_mm.map(|v| v.is_some()),
+            &to.linear_mm,
+            Follows::Unknown,
+        );
+        self.carried_joints(linear, rotary, independent, None, goal, at, cancel)?;
+        self.how = goal;
         for (exact, declared) in self.exact.iter_mut().zip(to.linear_mm) {
             if declared.is_some() {
                 *exact = declared;
@@ -513,11 +624,13 @@ impl Session {
         self.failed = false;
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     fn examine_route(
         &self,
         (to, turned): (Vec3, [f64; 2]),
         independent: bool,
         bodies: Option<Vec<Placed>>,
+        goal: Stands,
         tree: &mut Option<(u64, StockTree)>,
         out: &mut Vec<Draft>,
         cancel: &impl CancelSignal,
@@ -557,25 +670,23 @@ impl Session {
             track = track.spinning(rig);
             rotary = [[0.; 2], [TAU; 2]];
         }
-        // Blocks of the program go through its work offset, and an axis they
-        // do not name stands where the last run's put it.
-        let (command, apart) = match c.words {
-            None => (Command::MACHINE, 0.),
-            Some((rest, apart)) => (
-                Command::between(Follows::Unknown, &[self.exact, rest]),
-                apart,
-            ),
-        };
-        let loose = Loose::new(
+        // The axes may stand where words put them, and a second run's blocks
+        // send them on through the work offset.
+        let (command, apart) = Stands::over(&[self.how, goal]);
+        let mut loose = Loose::new(
             rig,
             &c.tool,
             &rotary,
             [m.work_error_min_mm, m.work_error_max_mm],
             gauge,
-            [apart; 3],
+            apart,
             command,
-            independent && c.words.is_some(),
+            independent,
         );
+        if c.spinning {
+            // The spindle turns, and the slides wait for no angle of it.
+            loose.lag = 0.;
+        }
         let moving = to != self.axes || turned != c.rotary;
         let bodies = match bodies {
             Some(b) => b,
@@ -720,14 +831,16 @@ impl Session {
         } else {
             c.follows
         };
-        // It starts where the last block left the axes, by that one's rule.
-        let settled = self.exact.iter().all(Option::is_some) || c.stands == own;
-        let follows = if settled { own } else { Follows::Unknown };
-        let stands = if settled || moved == [true; 3] {
-            own
+        // It starts where the last block left the axes, by that one's rule,
+        // and an axis it leaves there stands as it did, the work turned on
+        // under it or not.
+        let held = if rotary[0] != rotary[1] {
+            self.how.turned(rotary[0])
         } else {
-            Follows::Unknown
+            self.how
         };
+        let sent = std::array::from_fn(|k| moved[k] || c.named[k].is_some());
+        let how = held.sent(sent, &c.named, own);
         let rest = std::array::from_fn(|k| c.named[k].or(self.exact[k].filter(|_| !moved[k])));
         let curve = (law == Law::Fixed)
             .then(|| motion.curve.prepare(m.options.tolerance_mm))
@@ -738,7 +851,7 @@ impl Session {
             joints,
             law,
             exact: [self.exact, rest],
-            follows,
+            ends: [self.how, how],
             gauge: gauge_mm,
             free,
         };
@@ -761,7 +874,7 @@ impl Session {
             axes: joints[1].linear_mm,
             exact: rest,
             rotary: rotary[1],
-            stands,
+            how,
         })
     }
 
@@ -775,6 +888,7 @@ impl Session {
         let gauge_range = gauge_error(self.calibration(&d.motion.tool)?);
         let straight = d.law == Law::Joints
             || d.law == Law::Fixed && matches!(d.motion.curve, Curve::Line { .. });
+        let (command, apart) = Stands::over(&d.ends);
         let mut out = vec![];
         let mut run = |track: Track<'a>, path: Vec3, lags: bool| {
             let (track, rotary) = if c.spinning {
@@ -788,8 +902,8 @@ impl Session {
                 &rotary,
                 [m.work_error_min_mm, m.work_error_max_mm],
                 gauge_range,
-                path,
-                Command::between(d.follows, &d.exact),
+                add(path, apart),
+                command,
                 !track.certain(),
             );
             if !lags || c.spinning {
@@ -988,7 +1102,7 @@ impl Session {
             Law::Fixed => {
                 let curve = d.curve.ok_or("a held tool needs a tip curve")?;
                 let (frame, offset) = c.placed(&self.prepared, &rotary[0], d.gauge);
-                let e = c.error(&self.prepared, &rotary[0], range, d.follows);
+                let e = c.error(&self.prepared, &rotary[0], range, d.follows());
                 crate::travel::curve_calibrated_exact(
                     &frame,
                     &travel,
@@ -1003,7 +1117,7 @@ impl Session {
             Law::Joints => {
                 let mut found: Option<Outside> = None;
                 for (e, fraction) in [0., 1.].into_iter().enumerate() {
-                    let error = c.error(&self.prepared, &rotary[e], range, d.follows);
+                    let error = c.error(&self.prepared, &rotary[e], range, d.follows());
                     let at = crate::travel::point_calibrated_exact(
                         &WorkFrame::identity(),
                         &travel,
@@ -1315,6 +1429,10 @@ impl Session {
     }
 }
 
+/// The most either end of an interval is from zero, along each axis.
+fn largest(range: &[Vec3; 2]) -> Vec3 {
+    std::array::from_fn(|k| range[0][k].abs().max(range[1][k].abs()))
+}
 /// The gauge offset's error as the tool carries it, in machine directions.
 pub(super) fn tool_error(tool: &Rigid, error: [Vec3; 2]) -> [Vec3; 2] {
     mapped(&tool.turn, &error)

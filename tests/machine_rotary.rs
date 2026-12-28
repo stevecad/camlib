@@ -1443,3 +1443,165 @@ fn an_offset_along_another_axis_is_not_turned_onto_this_one() {
     assert_eq!(run(Some(true)), Status::Uncertain);
     assert_eq!(run(None), Status::Uncertain);
 }
+
+/// What a second run finds of an avoid area `gap` beside the cutter (radius
+/// 1) at Y0, on its way level from the end over to the start, which the first
+/// run goes round above. The offset is known to 0.1 in Y.
+fn level_again(m: &Model, frame: &WorkFrame, blocks: Vec<(Line, Checked)>, gap: f64) -> Status {
+    let mut m = m.clone();
+    m.work_error_min_mm = [0., -0.1, 0.];
+    m.work_error_max_mm = [0., 0.1, 0.];
+    m.initial_axes_mm = [-20., 0., 60.];
+    let letters = json!({"axes": ["X", "Y", "Z"], "parentheses_comments": true,
+        "commands": [{"effect": "rapid", "code": "G0"}]});
+    let start = [-20., 0., 35.];
+    let mut s = session_of(&m, frame, start, letters).unwrap();
+    let area: camlib::limits::AvoidArea = serde_json::from_value(json!({
+        "top_z_mm": 40.,
+        "region": {"version": 1, "units": "mm", "name": "area", "boundary_error_mm": 0.,
+            "components": [{"outer": {"vertices": [
+                [-2., 1. + gap, 0.], [2., 1. + gap, 0.], [2., 8., 0.], [-2., 8., 0.]]}}]},
+    }))
+    .unwrap();
+    s.keep_off(vec![area]);
+    let moves = blocks.iter().filter(|(_, c)| c.motion.is_some()).count();
+    read(&mut s, blocks).unwrap();
+    let r = s.finish(moves as u64, &NEVER).unwrap();
+    assert!(r.complete);
+    assert!(
+        r.findings
+            .iter()
+            .all(|f| f.kind == "second_run" && f.bodies.contains(&"avoid_area_1".into())),
+        "{r:?}"
+    );
+    r.status
+}
+fn first_change(n: usize) -> (Line, Checked) {
+    let change = Event::ToolChange {
+        tool: "t1".into(),
+        number: 1,
+        length_register: 1,
+        position_after_mm: [-20., 0., 35.],
+    };
+    posted(n, "T1 M6", None, vec![change], None, None)
+}
+
+/// On a turned table the part is off by the offset's error turned with it.
+/// The axes are off by the error as it was measured where the offset stands
+/// still, and by the turned one where the control turns the offset: the tool
+/// is off the part by twice the error or by nothing (6.4).
+#[test]
+fn a_second_run_on_a_turned_table_is_off_by_what_the_offset_does() {
+    let status = |angle: f64, turns: Option<bool>, gap: f64| {
+        let flip = if angle == 0. { 1. } else { -1. };
+        let frame = WorkFrame {
+            origin_mm: [0.; 3],
+            x: [1., 0., 0.],
+            y: [0., flip, 0.],
+            z: [0., 0., flip],
+        };
+        let places = [
+            [-20., 0., 35.],
+            [-19., 0., 35.],
+            [-19., 0., 45.],
+            [20., 0., 45.],
+            [20., 0., 35.],
+        ];
+        let words = ["G0 X-19 Y0 Z35", "G0 Z45", "G0 X20", "G0 Z35"];
+        let moves = words.iter().zip(places.windows(2)).enumerate();
+        let blocks = std::iter::once(first_change(1))
+            .chain(moves.map(|(k, (text, p))| told(k + 2, text, p[0], p[1], turns, None)))
+            .collect();
+        level_again(&trunnion(angle, vec![]), &frame, blocks, gap)
+    };
+    for turns in [Some(false), Some(true), None] {
+        // The table at zero: the errors are one and the same.
+        assert_eq!(status(0., turns, 0.02), Status::Clear, "{turns:?}");
+        // Twice the error is all there can be.
+        assert_eq!(status(PI, turns, 0.21), Status::Clear, "{turns:?}");
+    }
+    assert_eq!(status(PI, Some(true), 0.02), Status::Clear);
+    assert_eq!(status(PI, Some(false), 0.19), Status::Uncertain);
+    assert_eq!(status(PI, None, 0.19), Status::Uncertain);
+}
+
+/// The first run's own change on a table at 90 degrees, with the offset known
+/// to 0.05 in Y. The words put the axes at X-19 before it, and the route goes
+/// over to X20 and back level. The part's error is turned onto Z. The axes'
+/// is still along Y where the control leaves the offset standing: a clamp on
+/// the part beside the holder (radius 3) is as near as that. Where the
+/// control turns it the axes are off along Z with the part, and a post of the
+/// machine under the tool is as near as that.
+#[test]
+fn a_change_s_route_on_a_turned_table_starts_where_the_words_put_the_axes() {
+    let found = |turns: Option<bool>, id: &str, gap: f64| {
+        let clamp = if id == "clamp" {
+            // Machine Y 3 + gap to 8, Z 48 to 52.
+            let solid = cube([-2., -52., 3. + gap], [2., -48., 8.]);
+            body("clamp", "fixture", Mount::Workpiece, solid)
+        } else {
+            let solid = cube([-2., -2., 20.], [2., 2., 35. - gap]);
+            body("post", "fixture", Mount::Fixed, solid)
+        };
+        let mut m = trunnion(FRAC_PI_2, vec![clamp]);
+        m.options.spatial_resolution_mm = 0.002;
+        (m.work_error_min_mm, m.work_error_max_mm) = ([0., -0.05, 0.], [0., 0.05, 0.]);
+        let start = [-20., 0., 35.];
+        m.initial_axes_mm = [-20., 0., 60.];
+        let route = m.tool_change_routes.get_mut("t1").unwrap();
+        route.before_index_mm = vec![[Some(20.), None, None]];
+        route.after_index_mm = vec![[Some(-19.), None, None]];
+        let there = [-19., 0., 35.];
+        let change = Event::ToolChange {
+            tool: "t1".into(),
+            number: 1,
+            length_register: 1,
+            position_after_mm: there,
+        };
+        // The setup's frame is upright on the machine.
+        let frame = on_its_side();
+        let mut s = session(&m, &frame, start).unwrap();
+        let blocks = vec![
+            told(1, "G0 X-19 Y0 Z35", start, there, turns, None),
+            posted(2, "T1 M6", None, vec![change], None, None),
+        ];
+        // Without its letters every block is one that names every axis: the
+        // change's own is read before it goes.
+        read(&mut s, blocks).unwrap();
+        let r = s.finish(1, &NEVER).unwrap();
+        let on_route = |f: &&Finding| {
+            f.route.as_ref().is_some_and(|r| r.starts_with("tool_change"))
+        };
+        let found: Vec<_> = r.findings.iter().filter(on_route).cloned().collect();
+        assert!(found.iter().all(|f| f.bodies.contains(&id.to_string())), "{found:?}");
+        !found.is_empty()
+    };
+    let (stands, turned) = (Some(false), Some(true));
+    assert!(found(stands, "clamp", 0.04));
+    assert!(!found(stands, "clamp", 0.06));
+    assert!(!found(turned, "clamp", 0.01));
+    assert!(found(turned, "post", 0.04));
+    assert!(!found(turned, "post", 0.06));
+    assert!(!found(stands, "post", 0.01));
+    // Not known: either.
+    assert!(found(None, "clamp", 0.04) && found(None, "post", 0.04));
+    assert!(!found(None, "clamp", 0.06) && !found(None, "post", 0.06));
+}
+
+/// A move between two turned places of the job ends at work positions: with
+/// the table at 180 degrees and the offset known to 0.1, the tool may be 0.2
+/// from its place beside a clamp.
+#[test]
+fn a_joint_move_on_a_turned_table_carries_the_offset_s_error_twice() {
+    let beside = |gap: f64| {
+        // The holder (radius 3) goes by it at machine Z 48 to 52.
+        let clamp = cube([-2., -8., -52.], [2., -3. - gap, -48.]);
+        let mut m = trunnion(PI, vec![body("clamp", "fixture", Mount::Workpiece, clamp)]);
+        m.work_error_min_mm = [0., -0.1, 0.];
+        m.work_error_max_mm = [0., 0.1, 0.];
+        let level = |x: f64| at([x, 0., 60.], [PI, 0.]);
+        clear(&turn(&m, level(-20.), level(20.), None))
+    };
+    assert!(!beside(0.15));
+    assert!(beside(0.21));
+}
