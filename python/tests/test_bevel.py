@@ -713,10 +713,8 @@ class EdgeConnectBevel(unittest.TestCase):
         done = heads.post_edge_connect(large_programs(), edge_connect(rotator()))
         lines = done.lines
         self.assertEqual(
-            lines[:12],
+            lines[:10],
             [
-                "M00",
-                "(THE TORCH MUST START OVER X0 Y0 OF THE SHEET. IF IT DOES NOT, CANCEL.)",
                 *("G21", "G91", "G40", "M50", "M28", "M75", "M76", "M36 T1", "M37 T1", "G59 V509 F11956"),
             ],
         )
@@ -759,10 +757,6 @@ class EdgeConnectBevel(unittest.TestCase):
             ("^G03", "G02", "circle|meets the plate|at once"),
             ("^F", "F1", "mm/min"),
             ("^G91$", "G90", "absolute program"),
-            # Where the operator is told to put the torch: elsewhere, never, and where the control does not show it.
-            ("OVER X0 Y0", "OVER X5 Y0", "tells the operator to start over"),
-            ("^\\(THE TORCH", None, "without telling the operator"),
-            ("^M00$", None, "only after a program stop"),
         ):
             edit = once(pattern, new)
             with self.subTest(pattern), self.assertRaisesRegex(ValueError, says):

@@ -901,10 +901,6 @@ def tilt_rotator(
 
 
 _PROCESS = re.compile(r'(?:M36 T[12]|M37 T(?:1[0-9]|20|[1-9])|G59 V5[0-9]{2} F[0-9]+(?:\.[0-9]+)?)')
-# What the program tells the operator before anything moves: it has no offsets, so where the torch stands is where the
-# sheet is cut.
-_STARTS = '(THE TORCH MUST START OVER X{} Y{} OF THE SHEET. IF IT DOES NOT, CANCEL.)'
-_START = re.compile(re.escape(_STARTS).replace(r'\{\}', r'(-?[0-9]+(?:\.[0-9]+)?)'))
 
 
 def edge_connect_words(
@@ -1065,21 +1061,14 @@ class EdgeConnectPost(RotaryPost, GCodePost):
     def premises(self):
         rw = self.rw
         return (
-            'the torch stands at the program\'s start when it begins, as the program tells the operator on a stop (M00), '
-            'and its head has been homed: A and C are 0 there',
+            'the torch stands at the program\'s start when it begins (the program has no offsets), and its head has been '
+            'homed: A and C are 0 there',
             f'the control holds the nozzle at the program\'s cut height and lifts it '
             f'{rw.option("retract_height_mm"):g} mm after M08',
             'CHT, PHT, V602 and V603 are the height of the nozzle\'s centre straight above the sheet',
         )
 
     def on_begin(self, program):
-        # "Comments may be placed into the part program to be displayed on
-        # screen and viewed by the operator. The comment line must first be
-        # preceded by a program stop command" [HYP, 19].
-        unit = 25.4 if self.machine.output_units == 'inch' else 1
-        self.emit('M00')
-        at = (self.fixed(v / unit, self.machine.decimals)[0] for v in program.initial_position_mm[:2])
-        self.emit(_STARTS.format(*at))
         self.emit('G20' if self.machine.output_units == 'inch' else 'G21')
         self.emit('G91')
         self.emit('G40')
@@ -1200,10 +1189,6 @@ class EdgeConnectDecoder(RotaryDecoder, GCodeDecoder):
     def __init__(self, machine, program):
         super().__init__(machine, program)
         self.rule = _Follower(machine)
-        # Whether the program has stopped, and told the operator on that stop
-        # where the torch must stand.
-        self.stopped = False
-        self.told = False
         self.incremental = False
         self.kerf_off = False
         self.height_control = None
@@ -1226,8 +1211,6 @@ class EdgeConnectDecoder(RotaryDecoder, GCodeDecoder):
     def validate_initialized(self):
         if self.units is None or not self.incremental or not self.kerf_off or self.height_control is None:
             raise ValueError('NC begins without its units, G91, G40 and M50 or M51')
-        if not self.told:
-            raise ValueError('NC begins without telling the operator where the torch must stand (M00 and a comment)')
         if self.homed != {'A', 'C'}:
             raise ValueError('NC begins without the head sent home (M75, M76)')
 
@@ -1281,8 +1264,6 @@ class EdgeConnectDecoder(RotaryDecoder, GCodeDecoder):
         if self.ended:
             raise ValueError('NC after program end')
         text = line.strip()
-        if text == 'M00' or text.startswith('('):
-            return self._to_operator(text)
         code, *rest = text.split() or ['']
         if code in _REFUSED:
             raise ValueError(f'NC {code} is {_REFUSED[code]}')
@@ -1329,27 +1310,6 @@ class EdgeConnectDecoder(RotaryDecoder, GCodeDecoder):
                 raise ValueError('NC speed must be positive, after the units')
             return []
         raise ValueError(f'undeclared controller command {text!r}')
-
-    def _to_operator(self, text):
-        """The stop at the program's start and what it shows: "(Comment) - Text to be displayed" [HYP, 19]."""
-        if self.selected_lines:
-            raise ValueError('the operator is told where the torch must stand before the process is selected')
-        if text == 'M00':
-            self.stopped = True
-            return []
-        if not self.stopped:
-            raise ValueError('a comment is shown to the operator only after a program stop (M00)')
-        found = _START.fullmatch(text)
-        if found is None:
-            raise ValueError(f'unsupported NC comment {text!r}')
-        said = [float(v) * self.rule.unit for v in found.groups()]
-        word = 0.5 * 10.0**-self.machine.decimals * self.rule.unit
-        if any(abs(a - b) > word + 1e-9 for a, b in zip(said, self.start_tip)):
-            raise ValueError(
-                f'the program tells the operator to start over {tuple(said)}, and is planned from {self.start_tip[:2]}'
-            )
-        self.told = True
-        return []
 
     def _units(self, code, context):
         self.units = 25.4 if code == 'G20' else 1.0

@@ -679,8 +679,8 @@ G0 X60 Z20
 A table with a beam has its own rule (above): the head is sent to X and Y before
 the beam fires. So have the bevel heads: under LinuxCNC and SINUMERIK 840D sl the
 head goes to its index position in machine coordinates, or is told X, Y and Z in
-full as the tool centre point mode starts; an EDGE Connect program is incremental
-and stops to tell the operator where the torch must stand.
+full as the tool centre point mode starts; an EDGE Connect program is incremental:
+where the torch stands is where it cuts, and the report's premises say so.
 
 The default post (`GCodePost.on_motion`, and every controller post in
 `examples/` built on it), the native default formatter and the Rust posts
@@ -1003,9 +1003,8 @@ on the spot.
 | Must be declared | the kinematics words, the pivot length and its pin, W at 0, the `G64` blend | which way a positive A leans, the travel C is 0 for, the pivot's place on the beam, the process blocks, the lift after `M08`, how far the nozzle may move along its beam |
 
 An EDGE Connect program has no offsets: it cuts the sheet from where the torch
-stands when it starts. It says so to the operator before anything moves, on the
-stop that control shows a comment on (`M00`, then the comment): the X and Y of
-the sheet the torch must stand over, which are the setup's `initial_position_mm`.
+stands when it starts, which must be over the setup's `initial_position_mm`. The
+report's premises say so, for the operator's setup sheet.
 
 EDGE Connect moves the head straight down from the pierce height to the cut
 height, so a tilted beam pierced higher than it cuts comes in from the side:
