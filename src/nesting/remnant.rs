@@ -17,6 +17,7 @@
 //! and the remnant's own corners must lie on the sheet.
 use super::{Lead, cut_reach};
 use crate::Verdict;
+use crate::contour::Compensation;
 use crate::planar::{Boolean, Boundary, Component, ConstructionOptions, PlanarRegion};
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +60,16 @@ pub struct RemnantRequest {
     /// piece of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop: Option<crate::thermal::CropCut>,
+    /// Who applies the kerf (the thermal cut's `compensation`). With
+    /// `control` the controller offsets the crop cut too: it is pierced, and
+    /// ends, half a kerf beside its line on the side away from the offset
+    /// (`thermal.rs`, `offset_line`), and that much more is removed there.
+    #[serde(default)]
+    pub compensation: Compensation,
+    /// The thermal cut's `reverse`: the controller then offsets to the right
+    /// of travel, so the pierce is on the left.
+    #[serde(default)]
+    pub reverse: bool,
     /// The skeleton cut-up made after the parts (the thermal cut's
     /// `skeleton`): the area it cuts into pieces is no remnant, and is
     /// removed with the run-off of its cuts and the margin.
@@ -66,24 +77,25 @@ pub struct RemnantRequest {
     pub skeleton: Option<crate::thermal::SkeletonCutUp>,
 }
 
-/// A box round the segment a-b, `r` to each side and past each end.
-fn band(a: [f64; 2], b: [f64; 2], r: f64) -> Boundary {
+/// A box round the segment a-b, `r` past each end, `left` to the left of the
+/// way from a to b and `right` to the right of it.
+fn band(a: [f64; 2], b: [f64; 2], r: f64, left: f64, right: f64) -> Boundary {
     let length = (b[0] - a[0]).hypot(b[1] - a[1]);
     let t = [(b[0] - a[0]) / length, (b[1] - a[1]) / length];
     let n = [-t[1], t[0]];
     let corner = |p: [f64; 2], along: f64, across: f64| {
         [
-            p[0] + along * r * t[0] + across * r * n[0],
-            p[1] + along * r * t[1] + across * r * n[1],
+            p[0] + along * t[0] + across * n[0],
+            p[1] + along * t[1] + across * n[1],
             0.,
         ]
     };
     Boundary {
         vertices: vec![
-            corner(a, -1., -1.),
-            corner(b, 1., -1.),
-            corner(b, 1., 1.),
-            corner(a, -1., 1.),
+            corner(a, -r, -right),
+            corner(b, r, -right),
+            corner(b, r, left),
+            corner(a, -r, left),
         ],
     }
 }
@@ -97,9 +109,10 @@ pub struct RemnantCheck {
     pub min_part_distance_mm: f64,
     /// The distance required: cut reach plus margin.
     pub required_distance_mm: f64,
-    /// Points of the crop cut tested, the least distance found from one to
-    /// the remnant, and the distance required of them (half the kerf, the
-    /// pierce clearance and the margin).
+    /// Points of the crop cut tested (along its line and, where the
+    /// controller offsets it, its pierce and its end beside it), the least
+    /// distance found from one to the remnant, and the distance required of
+    /// them (half the kerf, the pierce clearance and the margin).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crop: Option<(usize, f64, f64)>,
 }
@@ -316,6 +329,20 @@ pub fn remnant(request: &RemnantRequest) -> Result<Remnant, String> {
     let crop_required = request.kerf_mm / 2.
         + request.pierce_clearance_mm.unwrap_or(request.kerf_mm)
         + request.remnant_margin_mm;
+    // Offset by the controller, it is pierced and ends half a kerf to one
+    // side of its line (to the right of travel, reversed to the left): what
+    // that takes there is removed along all of the line, so the edge left is
+    // straight. The other side, the offcut's, gives up nothing for it.
+    let beside = if request.compensation == Compensation::Control {
+        request.kerf_mm / 2.
+    } else {
+        0.
+    };
+    let (beside_left, beside_right) = if request.reverse {
+        (beside, 0.)
+    } else {
+        (0., beside)
+    };
     if let Some(crop) = &request.crop {
         let points = &crop.points_mm;
         if !(2..=3).contains(&points.len())
@@ -336,7 +363,13 @@ pub fn remnant(request: &RemnantRequest) -> Result<Remnant, String> {
                 name: format!("crop {i}"),
                 boundary_error_mm: 0.,
                 components: vec![Component {
-                    outer: band(w[0], w[1], crop_required + slack),
+                    outer: band(
+                        w[0],
+                        w[1],
+                        crop_required + slack,
+                        crop_required + slack + beside_left,
+                        crop_required + slack + beside_right,
+                    ),
                     holes: vec![],
                 }],
                 source: serde_json::Value::Null,
@@ -419,7 +452,9 @@ pub fn remnant(request: &RemnantRequest) -> Result<Remnant, String> {
             }
         }
         if let Some(crop) = &request.crop {
-            let (mut points, mut nearest) = (0, f64::INFINITY);
+            // Where the beam is: along the line, and its pierce and end half
+            // a kerf beside it where the controller offsets it.
+            let mut tested: Vec<[f64; 2]> = vec![];
             for w in crop.points_mm.windows(2) {
                 let length = (w[0][0] - w[1][0]).hypot(w[0][1] - w[1][1]);
                 let steps = (length / crop_required.max(tolerance))
@@ -427,23 +462,39 @@ pub fn remnant(request: &RemnantRequest) -> Result<Remnant, String> {
                     .clamp(1., 1e5) as usize;
                 for k in 0..=steps {
                     let f = k as f64 / steps as f64;
-                    let p = [
+                    tested.push([
                         w[0][0] + f * (w[1][0] - w[0][0]),
                         w[0][1] + f * (w[1][1] - w[0][1]),
-                    ];
-                    let q = prepared.query(p)?;
-                    let distance = -q.signed_clearance_mm.unwrap_or(f64::NEG_INFINITY);
-                    points += 1;
-                    nearest = nearest.min(distance);
-                    if matches!(q.verdict, Verdict::Allowed) || distance < crop_required {
-                        return Err(format!(
-                            "remnant: the construction failed its check and is not returned: the crop cut at ({:.4}, {:.4}) is {distance:.4} mm from the remnant, less than the {crop_required:.4} mm it removes with the margin; this is a defect: report it",
-                            p[0], p[1]
-                        ));
-                    }
+                    ]);
                 }
             }
-            crop_check = Some((points, nearest, crop_required));
+            if request.compensation == Compensation::Control {
+                let points = &crop.points_mm;
+                let last = points.len() - 1;
+                // To the right of travel, reversed to the left.
+                let right = beside_right - beside_left;
+                for (at, from, to) in [
+                    (points[0], points[0], points[1]),
+                    (points[last], points[last - 1], points[last]),
+                ] {
+                    let along = [to[0] - from[0], to[1] - from[1]];
+                    let k = right / along[0].hypot(along[1]);
+                    tested.push([at[0] + k * along[1], at[1] - k * along[0]]);
+                }
+            }
+            let mut nearest = f64::INFINITY;
+            for &p in &tested {
+                let q = prepared.query(p)?;
+                let distance = -q.signed_clearance_mm.unwrap_or(f64::NEG_INFINITY);
+                nearest = nearest.min(distance);
+                if matches!(q.verdict, Verdict::Allowed) || distance < crop_required {
+                    return Err(format!(
+                        "remnant: the construction failed its check and is not returned: the crop cut at ({:.4}, {:.4}) is {distance:.4} mm from the remnant, less than the {crop_required:.4} mm it removes with the margin; this is a defect: report it",
+                        p[0], p[1]
+                    ));
+                }
+            }
+            crop_check = Some((tested.len(), nearest, crop_required));
         }
         // Nothing of the area a skeleton cut-up divides is in the remnant:
         // a grid of points over it, each outside.
