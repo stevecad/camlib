@@ -34,6 +34,23 @@
 //!    whole inside the cutter at one place of the cut, deeper than the mesh's
 //!    error: its corners do, and the cutter is convex. So all of it is gone.
 //!    The cells too reach out by that error for the true surface.
+//! 4. *No edge is left standing.* A side of the part may lean under the surface
+//!    farther than the cutter leans out: the point then comes out through it
+//!    before the edge over it is cut. Such a side may be cut where the groove
+//!    runs out over that edge, by all of its section:
+//!    - the way straight up the side stays between the groove's flanks, seen
+//!      along the cut, so from any place of the groove's section on that side
+//!      it leads to the edge inside the section;
+//!    - all of the side within the section, less the width's error, is gone:
+//!      the cells of claim 3, laid on the side instead of the surface.
+//!
+//!    So the opening in the side is the groove's own section, open up to the
+//!    surface. The tool stands no farther over than the cone leans out, so all
+//!    straight above a point of it is in it too, and nothing under the side is
+//!    cut (`surface::oblique::opening`): what is gone of the part lies between
+//!    the opening in the surface and that in the side. A cut that ends short of
+//!    the edge, or runs along it or too far askew, leaves cells of the side
+//!    uncut, or a way up that leaves the section: it is refused.
 //!
 //! Where the surface bends across the groove its edges come out nearer or
 //! farther than in a flat face, by about `x^2 tan(h) / 2R`; what that makes is
@@ -58,7 +75,7 @@ use crate::{
         SurfaceMesh,
         oblique::{
             ObliqueSurface, PoseClearance,
-            opening::{Opening, Place, facing, parted},
+            opening::{Opening, Passage, Place, facing, parted},
         },
     },
     tool::{CutterShape, PreparedAssembly},
@@ -603,6 +620,8 @@ impl Groove {
             let half = metallic::atan2(self.sin, self.cos);
             metallic::sin((half - lean).max(NO_FLANK))
         };
+        // Claim 4 is asked of the whole cut, `edges_gone`.
+        let open = |from: &Contact, to: &Contact| !(from.closed || to.closed);
         if let Some(run) = run {
             let [f, _, n] = run.place.axes;
             let [low, high] = [
@@ -612,12 +631,14 @@ impl Groove {
             let behind = self.reach(a.1, f.map(|v| -v), n, high)? + error;
             let ahead = self.reach(b.1, f, n, high)? + error;
             let [left, right] = [0, 1].map(|k| run.edges[0][k].min(run.edges[1][k]) + error);
+            let run_out = steepest(n) > metallic::sin(NO_FLANK);
             return Ok(Opening {
                 place: run.place,
                 low: [run.span[0].min(0.) - behind, -right],
                 high: [run.span[1].max(run.length) + ahead, left],
                 surface: [low, high],
                 under: steepest(n),
+                through: run_out && open(from, to),
             });
         }
         // In one place: as far each way as either pose reaches.
@@ -656,6 +677,12 @@ impl Groove {
             high: [ways[0][0] + error, ways[1][0] + error],
             surface: [-spread, spread],
             under: steepest(n),
+            // The tool standing, coming or going is in the groove it is at an
+            // end of, or part of the way of. One that turns there is not.
+            through: stands
+                && a.1 == b.1
+                && steepest(n) > metallic::sin(NO_FLANK)
+                && open(from, to),
         })
     }
 
@@ -682,17 +709,21 @@ impl Groove {
             Ok(opening) => opening,
             Err(why) => return Ok(Err(why)),
         };
-        let found = placer.part.check_opening(
-            &self.own,
-            self.rest.as_ref(),
-            &opening,
-            &placer.tool,
-            &super::field::straight(from.1, to.1)?,
-            self.clearance,
-            MAX_TESTS,
-            cancel,
-        )?;
-        Ok(match found {
+        let found = self.passes(placer, &opening, from.1, to.1, cancel)?;
+        if (from.0.closed || to.0.closed) && found.clearance != PoseClearance::Clear {
+            // Whether it is only that no side may be come out through here.
+            let ends = [from, to].map(|(c, pose)| (Contact { closed: false, ..*c }, pose));
+            let [a, b] = [&ends[0], &ends[1]].map(|(c, pose)| (c, *pose));
+            let opening = match self.opening(a, b, run.as_ref()) {
+                Ok(opening) => opening,
+                Err(why) => return Ok(Err(why)),
+            };
+            let open = self.passes(placer, &opening, from.1, to.1, cancel)?;
+            if let (PoseClearance::Clear, Some(t)) = (&open.clearance, open.through.first()) {
+                return Ok(Err(Self::stands(t)));
+            }
+        }
+        Ok(match found.clearance {
             PoseClearance::Clear => Ok(()),
             PoseClearance::Gouge {
                 depth_mm, point, ..
@@ -702,6 +733,26 @@ impl Groove {
             ))),
             PoseClearance::Unproven { reason, .. } => Err(Blocked::Unproven(reason)),
         })
+    }
+
+    fn passes(
+        &self,
+        placer: &Placer,
+        opening: &Opening,
+        from: Pose,
+        to: Pose,
+        cancel: &impl CancelSignal,
+    ) -> Result<Passage, String> {
+        placer.part.check_opening(
+            &self.own,
+            self.rest.as_ref(),
+            opening,
+            &placer.tool,
+            &super::field::straight(from, to)?,
+            self.clearance,
+            MAX_TESTS,
+            cancel,
+        )
     }
 
     /// The most the depth is off along a stretch, or why it is no groove as
@@ -833,11 +884,37 @@ impl Groove {
         rest
     }
 
-    /// Claims 2 and 3 for a whole cut, its contacts with the tool on each:
+    /// Whether there is a side of the part in an opening that leans under the
+    /// surface too far to be cut without claim 4.
+    fn may_come_through(&self, opening: &Opening) -> bool {
+        let deep = 2. * self.spec.depth_mm;
+        let [low, high] = [opening.low, opening.high];
+        opening.through
+            && std::iter::once(&self.own).chain(&self.rest).any(|surface| {
+                surface
+                    .facets_in(
+                        &opening.place,
+                        [low[0], low[1], opening.surface[0] - deep],
+                        [high[0], high[1], opening.surface[0]],
+                    )
+                    .iter()
+                    .any(|t| opening.leans(t))
+            })
+    }
+    /// The refusal of claim 4 at a facet of the side.
+    fn stands(t: &[Vec3; 3]) -> Blocked {
+        let p: Vec3 = std::array::from_fn(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.);
+        Blocked::Edge(format!(
+            "the tool would come out through a side of the part that leans under the surface, at ({:.3}, {:.3}, {:.3}), and go into the part beside the groove, with the edge over that place left standing; lead the curve out to that edge and square to it, end it farther from it, cut less deep, or use a blunter point",
+            p[0], p[1], p[2]
+        ))
+    }
+
+    /// Claims 2 to 4 for a whole cut, its contacts with the tool on each:
     /// what was found of it, or why the groove is not all there.
     pub(crate) fn whole(
         &self,
-        tool: &PreparedAssembly,
+        placer: &Placer,
         cut: &[(Contact, Pose)],
         cancel: &impl CancelSignal,
     ) -> Result<Result<GrooveReport, Blocked>, String> {
@@ -845,6 +922,8 @@ impl Groove {
         // The stretches, where each begins along the cut, and the poses at
         // its ends. The tool turning in one place is none.
         let mut runs: Vec<(Stretch, f64, [Pose; 2])> = vec![];
+        // What each comes out through of sides that lean too far under.
+        let mut through: Vec<Vec<[Vec3; 3]>> = vec![];
         let mut sum = 0.;
         for w in cut.windows(2) {
             if cancel.is_cancelled() {
@@ -859,6 +938,16 @@ impl Groove {
                 Ok(off) => report.depth_off_mm = report.depth_off_mm.max(off),
                 Err(why) => return Ok(Err(why)),
             }
+            let (from, to) = ((&w[0].0, w[0].1), (&w[1].0, w[1].1));
+            let opening = match self.opening(from, to, Some(&run)) {
+                Ok(opening) => opening,
+                Err(why) => return Ok(Err(why)),
+            };
+            through.push(if self.may_come_through(&opening) {
+                self.passes(placer, &opening, from.1, to.1, cancel)?.through
+            } else {
+                vec![]
+            });
             let length = run.length;
             runs.push((run, sum, [w[0].1, w[1].1]));
             sum += length;
@@ -895,7 +984,8 @@ impl Groove {
             let share = ((u - start) / run.length).clamp(0., 1.);
             (lerp(a.0, b.0, share), turned(a.1, b.1, share))
         };
-        let solid = tool
+        let solid = placer
+            .tool
             .cutter()
             .solid()
             .ok_or("a groove needs a cutter with a solid point")?;
@@ -966,6 +1056,117 @@ impl Groove {
                         after.extend(two);
                     }
                     cells.extend([([middle, to], after), ([from, middle], before)]);
+                }
+            }
+        }
+
+        // Claim 4.
+        for (i, side) in through.iter().enumerate() {
+            if side.is_empty() {
+                continue;
+            }
+            let (run, start, [a, b]) = &runs[i];
+            let [first, last] = smooth[i];
+            let place = &run.place;
+            let [f, left, n] = place.axes;
+            for t in side {
+                let Some(out) = facing(t) else {
+                    continue;
+                };
+                // Straight up the side, for each mm out of the surface.
+                let slope = dot(out, n);
+                let up = along(n, out, -slope).map(|v| v / (1. - slope * slope));
+                let across = dot(up, left);
+                let mut within = true;
+                for axis in [a.1, b.1] {
+                    for (way, sign) in [(left, 1.), (left.map(|v| -v), -1.)] {
+                        let Some(flank) = self.flank(axis, way, n) else {
+                            return Ok(Err(Blocked::Cutter));
+                        };
+                        within &= sign * across <= dot(flank.way, way);
+                    }
+                }
+                if !within {
+                    return Ok(Err(Self::stands(t)));
+                }
+            }
+            // What lies beyond an end of the stretch is another's where the
+            // cut goes on: as much farther as that turns from this one.
+            let wide = run.edges.iter().flatten().copied().fold(0., f64::max);
+            let bend = |j: Option<usize>| {
+                let to = j.and_then(|j| runs.get(j)).map(|r| r.0.place.axes[0]);
+                to.map_or(0., |to| {
+                    let turn = angle_between(f, to).min(1.);
+                    wide * metallic::tan(turn)
+                })
+            };
+            let span = [
+                if *start <= first {
+                    f64::NEG_INFINITY
+                } else {
+                    run.span[0] - bend(i.checked_sub(1))
+                },
+                if start + run.length >= last {
+                    f64::INFINITY
+                } else {
+                    run.span[1] + bend(Some(i + 1))
+                },
+            ];
+            for (sign, way) in [(1., left), (-1., left.map(|v| -v))] {
+                let mut polygons: Vec<Vec<Vec3>> = side.iter().map(|t| t.to_vec()).collect();
+                let mut ahead = 0.;
+                for axis in [a.1, b.1] {
+                    let Some(flank) = self.flank(axis, way, n) else {
+                        return Ok(Err(Blocked::Cutter));
+                    };
+                    ahead += dot(flank.way, f) / 2.;
+                    // Inside the section, less the width's error.
+                    for polygon in &mut polygons {
+                        [*polygon, _] = parted(polygon, |p| {
+                            let p = place.local(p);
+                            sign * p[1] - dot(flank.point(p[2]), way) + self.margin()
+                        });
+                    }
+                }
+                for polygon in &mut polygons {
+                    [*polygon, _] = parted(polygon, |p| -sign * place.local(p)[1]);
+                    for (at, out) in [(span[0], -1.), (span[1], 1.)] {
+                        if at.is_finite() {
+                            [*polygon, _] = parted(polygon, |p| out * (place.local(p)[0] - at));
+                        }
+                    }
+                }
+                polygons.retain(|p| p.len() > 2);
+                while let Some(polygon) = polygons.pop() {
+                    if cancel.is_cancelled() {
+                        return Err("multi-axis planning cancelled".into());
+                    }
+                    let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                    for p in &polygon {
+                        let p = place.local(*p);
+                        for k in 0..3 {
+                            low[k] = low[k].min(p[k]);
+                            high[k] = high[k].max(p[k]);
+                        }
+                    }
+                    let [x, y, z]: Vec3 = std::array::from_fn(|k| (low[k] + high[k]) / 2.);
+                    // The cutter is widest there this far ahead of its tip.
+                    let at = [start + x - ahead * z, start + x]
+                        .map(|u| u.clamp(first.min(last), last.max(first)));
+                    if at.into_iter().any(|u| inside(&polygon, pose_at(u))) {
+                        continue;
+                    }
+                    // Halved where it is longest: along the cut, across it, or
+                    // up the side.
+                    let size: Vec3 = std::array::from_fn(|k| high[k] - low[k]);
+                    let k = (0..3).max_by(|&i, &j| size[i].total_cmp(&size[j]));
+                    let k = k.unwrap_or(0);
+                    if size[k] <= shortest {
+                        let [p, q, r] = [polygon[0], polygon[1], polygon[2]];
+                        return Ok(Err(Self::stands(&[p, q, r])));
+                    }
+                    let halves = parted(&polygon, |p| place.local(p)[k] - [x, y, z][k]);
+                    polygons.extend(halves.into_iter().filter(|p| p.len() > 2));
                 }
             }
         }

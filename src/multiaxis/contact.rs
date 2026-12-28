@@ -37,6 +37,10 @@ pub struct Contact {
     pub normal: Vec3,
     /// Unit feed direction, square to the normal.
     pub feed: Vec3,
+    /// A groove may not come out here through a side that leans under the
+    /// surface farther than its cutter leans out (`groove`, claim 4).
+    #[serde(skip)]
+    pub closed: bool,
 }
 impl Contact {
     /// The contact at `point` going along `direction`, whose part along the
@@ -46,6 +50,7 @@ impl Contact {
             point,
             normal,
             feed: tangent(direction, normal)?,
+            closed: false,
         })
     }
     /// The tool axis at this lead and tilt (radians, 8.1): lead leans the

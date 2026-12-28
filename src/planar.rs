@@ -932,11 +932,14 @@ impl PreparedRegion {
             );
         }
         let envelope = (delta_mm > 0.).then(|| self.erosion_envelope()).flatten();
-        let (shape, envelope_error, envelope_vertices) = match &envelope {
-            Some((prepared, error, removed)) => (&prepared.shape, *error, *removed),
-            None => (&self.shape, 0., 0),
+        // The envelope is laid out about its own middle, which is not this
+        // region's where it took a vertex off the outside.
+        let (from, envelope_error, envelope_vertices) = match &envelope {
+            Some((prepared, error, removed)) => (prepared, *error, *removed),
+            None => (self, 0., 0),
         };
-        let components = offset::offset_components(shape, delta_mm, self.epsilon, self.origin)?;
+        let components =
+            offset::offset_components(&from.shape, delta_mm, self.epsilon, from.origin)?;
         let mut result = self.finish(
             components,
             "cavalier_contours_0.9.0",
@@ -945,12 +948,44 @@ impl PreparedRegion {
             0.,
             0.,
         )?;
+        self.check_offset(&from.definition, &result, delta_mm)?;
         if envelope_vertices > 0 {
             result.report.normalization_error_mm += envelope_error;
             result.report.normalized_vertices += envelope_vertices;
             result.report.diagnostics.push(format!("conservatively simplified boundaries before erosion (machining space only shrinks); removed {envelope_vertices} intermediate vertices or shallow convex arcs (taken as their chords) with boundary displacement at most {envelope_error} mm; original clearance source retained"));
         }
         Ok(result)
+    }
+    /// The kernel's word is not taken for an offset: it is measured against
+    /// `from`, what it was made from, and against this region where that is
+    /// its envelope (`offset::check`). One that is off is no offset.
+    fn check_offset(
+        &self,
+        from: &PlanarRegion,
+        made: &PreparedConstruction,
+        delta_mm: f64,
+    ) -> Result<(), String> {
+        #[cfg(feature = "profile-planning")]
+        let _profile = crate::planning_profile::span("planar.check_offset");
+        let tolerance = self.options.tolerance_mm + made.report.normalization_error_mm;
+        let result = &made.region.definition.components;
+        let asked = offset::check::Asked {
+            offset: delta_mm,
+            tolerance,
+        };
+        offset::check::offset(&from.components, result, asked)
+            .and_then(|()| {
+                if std::ptr::eq(from, &self.definition) {
+                    return Ok(());
+                }
+                let least = delta_mm - tolerance;
+                offset::check::keeps_off(&self.definition.components, result, least)
+            })
+            .map_err(|miss| {
+                format!(
+                    "the outline offset by {delta_mm} mm is not where it belongs, and was not used: {miss}"
+                )
+            })
     }
     /// Extra erosion accounts for source/operation error in the engineering model.
     pub fn cutter_region(&self, radius_mm: f64, allowance_mm: f64) -> Result<Construction, String> {

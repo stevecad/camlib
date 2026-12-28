@@ -188,6 +188,9 @@ pub enum Blocked {
     Assembly,
     /// No groove as declared comes of it there; the whole reason.
     Groove(String),
+    /// A groove would come out through a side of the part and leave the edge
+    /// over it standing; the whole reason.
+    Edge(String),
     /// The proof did not decide; its reason.
     Unproven(String),
 }
@@ -199,7 +202,7 @@ impl std::fmt::Display for Blocked {
                 f,
                 "the cutter has no point that touches the surface at this tool axis; change the lead and tilt, or use a cutter whose profile faces that way"
             ),
-            Self::Machine(why) | Self::Groove(why) => write!(f, "{why}"),
+            Self::Machine(why) | Self::Groove(why) | Self::Edge(why) => write!(f, "{why}"),
             Self::Gouge(depth) => write!(
                 f,
                 "the cutter would cut {depth:.4} mm into the part beside the contact; use a smaller cutter, or allow the tool to tilt away (avoid_tilt_deg)"

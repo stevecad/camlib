@@ -594,6 +594,11 @@ none (its columns reach its box's faces).
   tolerance into the part); posted output against
   the plan (decoded); finishing chords between samples (certified, not just
   sampled endpoints).
+- **Outline offsets** (cutter centres, kerf paths, grown shadows, clearances) are
+  built by a library and measured by camlib before anyone gets one
+  (`src/planar/offset/check.rs`): all of the outline is at the offset from the region
+  it was made from, within the tolerance, and nothing is missing that lies more than 5
+  tolerances inside it. One that is off is refused, whatever it was for.
 - **Not proven:** posts have not been run on real machines (issue #20); camlib
   cannot know the real work offsets, tool lengths or clamps. A probing cycle
   (`src/probe.rs`) records what it stores on the controller (a work offset, a
