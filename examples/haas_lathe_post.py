@@ -356,7 +356,7 @@ class HaasLatheDecoder(NativeGCodeDecoder):
 
     def _check_words(self, text):
         """What the manual says of a block's numbers, before they are read."""
-        words = re.findall(r"([A-Z])\s*([+-]?[0-9.]+)", re.sub(r"\([^()]*\)", " ", text.upper()))
+        words = re.findall(r"([A-Z])\s*([+-]?[0-9.]+)", text.upper())
         if sum(address == "M" for address, _ in words) > 1:
             raise ValueError("only one M code in a block")
         dwell = any(address == "G" and float(number) == 4 for address, number in words)
@@ -375,9 +375,11 @@ class HaasLatheDecoder(NativeGCodeDecoder):
 
     def read_line(self, line, context=None):
         d = self.machine.dialect
-        text = line.strip()
+        text = re.sub(r"\([^()]*\)", " ", line.partition(";")[0]).strip()
         if self.closed:
             raise ValueError("NC after the closing %")
+        if not text:
+            return super().read_line(line, context)  # a comment alone
         if text == "%":
             if self.opened and self.ended:
                 self.closed = True
