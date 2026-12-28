@@ -456,7 +456,7 @@ def _leaning(kerfs, nozzle_diameter):
     pairs = sorted(kerfs.items() if hasattr(kerfs, "items") else (tuple(k) for k in kerfs))
     under = 0
     for angle, width in pairs:
-        # A machine's angles are read back a little off the plan's: none lies in another's reach.
+        # The engine's own rule (src/tool.rs, KERF_STEP_DEG): an angle means one of them and no other.
         if not under + 1 <= angle < 90 or not 0 < width < nozzle_diameter:
             raise ValueError(
                 "leaning_kerfs maps an angle from the vertical (1 to under 90 degrees, each a degree or more from the "
