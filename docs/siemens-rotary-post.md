@@ -56,8 +56,9 @@ done = post_setups(setups, machine, post=Siemens840DRotaryPost, decoder=Siemens8
   `face=dict(sense=, zero_deg=)` (MD24910, MD24900).
 - `coolant_codes`: the builder's M codes.
 - `compressor`, on an 828D: whether it has NC block compression, an option there
-  (SPG, p. 458). The program ends it with `COMPOF` where it does; where it
-  doesn't, the control has no such word.
+  in 2013 (SPG, p. 458) and standard on its mills in software 5.25 (S828,
+  p. 1146). The program ends it with `COMPOF` where it does; where it doesn't,
+  the control has no such word.
 
 ## Not written
 

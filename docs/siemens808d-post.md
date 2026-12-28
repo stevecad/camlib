@@ -57,7 +57,9 @@ D-only edge reselection and bundled M6+Dn. Explicit-H dialects retain their glob
 register/unique-T rules. Source/tool/edge identity and native state still validate.
 This is useful to any Python dialect with per-tool edge semantics, not a Siemens
 branch. Example post emits `Tn Dd` for direct activation or `Tn` then `M6 Dd`
-for preselection/M6. Same-T changes emit only `Dd`. Explicit coactivation avoids
+for preselection/M6. `d` is the tool's own edge, not its T: a tool has "1 to 9 data
+fields" of its own and D1 is the one the control takes when no D is written (p. 115), so a
+tool with one length is `length_register=1` whatever its T number. Same-T changes emit only `Dd`. Explicit coactivation avoids
 assuming a valid D1 entry when selecting another edge. The decoder tracks implicit
 D1 on activation but requires an explicit edge before machining in this subset.
 

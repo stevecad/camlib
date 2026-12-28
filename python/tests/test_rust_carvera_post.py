@@ -159,7 +159,8 @@ class RustCarveraPostTest(unittest.TestCase):
 
     def test_two_tools_changed_where_the_spindle_stands(self):
         """M6 at machine Z -3 comes back to the X, Y and Z it was called at (ATCHandler.cpp, on_main_loop): the old
-        tool is lifted there as a planned move, and the longer tool's tip is lower by the difference of their lengths."""
+        tool is lifted there as a planned move, and the longer tool's tip is lower by the difference of their
+        lengths."""
         from camlib import ToolChangeInPlace
         from camlib.simulation import EndPosition
         from test_tool_change_pose import gauge_tools, in_place_job

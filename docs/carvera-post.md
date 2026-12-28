@@ -32,7 +32,10 @@ and Makera's [Carvera.cps](https://github.com/MakeraInc/CarveraProfiles/blob/mai
   enabled and that measured lengths agree with the supplied assemblies.
   Where M6 leaves the spindle is declared: `tool_change_position_mode="table"`
   with each tool's tip pose, or `"preserve_spindle"`. The stock firmware's M6
-  ends by lifting Z to its clearance height, machine -3, and going back to the X
+  ends by lifting Z to its clearance height, machine -3 (`coordinate.clearance_z`
+  in Makera's `config.default`, and in `config2.default` for the Carvera Air, whose
+  tools are changed by hand; plan with the table poses where a machine's own config
+  gives another height), and going back to the X
   and Y it was called at (`ATCHandler.cpp`, `on_main_loop`), and this post
   calls it at -3, so the spindle ends where it stood: plan with
   `Setup(tool_change=ToolChangeInPlace(retract_gauge_z_mm=<the work Z of machine

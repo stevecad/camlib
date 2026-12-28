@@ -10,11 +10,13 @@ their own manuals say differently. A machine with rotary axes is posted by
 | --- | --- |
 | PG | SINUMERIK 840D sl / 828D Fundamentals, Programming Manual, 03/2013, 6FC5398-1BP40-3BA1 ([Siemens](https://cache.industry.siemens.com/dl/files/554/74475554/att_56792/v1/PGsl_0313_en_en-US.pdf)) |
 | PGA | SINUMERIK 840D sl / 828D Job Planning, Programming Manual, 03/2013, 6FC5398-2BP40-3BA1 ([Siemens](https://cache.industry.siemens.com/dl/files/038/70265038/att_80019/v1/PGAsl_0313_en_en-US.pdf)) |
+| NC828 | SINUMERIK 828D NC programming, Programming Manual, 04/2026, A5E48764001B AL, software 5.25 |
 | PGZ | SINUMERIK 840D sl/840D/840Di sl/810D Cycles, Programming Manual, 11/2006, 6FC5398-3BP20-0BA0 ([Siemens](https://cache.industry.siemens.com/dl/files/633/109443633/att_829767/v1/PGZ_1106_en.pdf)) |
 
 Pages are the printed ones. PG, section 16.2, lists every word an 828D has, by
 control version: all the words below are "Standard" on every milling version
-there except `COMPOF`.
+there except `COMPOF`, which is an option there and "Standard" on the milling
+versions of NC828 (p. 1146). The other words read the same in NC828.
 
 ```python
 from camlib.motion import WorkFrame
@@ -40,7 +42,7 @@ for chunk in post_828d(program, machine):
 | --- | --- | --- |
 | Rapids | `RTLION` at the start: "path axes are interpolated together", so `G0` runs along a line. `RTLIOF` would run each axis on its own, and which of them a control starts in is machine data | PG 186-189 |
 | 5th and 6th work offset | `G58`, `G59` on 828D, "the commands G505 and G506 are therefore not available for SINUMERIK 828D"; `G505`, `G506` on 840D sl and ONE, where `G58` and `G59` replace parts of the programmable offset | PG 150-151, 330-331 |
-| Block compression | `COMPOF` ends it. It is an option on 828D, so the machine says whether the control has it (`compressor`): where it doesn't, the word isn't written and is refused when read | PG 458; PGA 241-243 |
+| Block compression | `COMPOF` ends it. An 828D may not have it (an option in older software), so the machine says whether the control does (`compressor`): where it doesn't, the word isn't written and is refused when read | PG 458; NC828 1146; PGA 241-243 |
 | Cutting edges | `D1` to `D8`: "Cutting edges 1 to 8 (with active TOOLMAN 12)" | PG 73-74 |
 | Tool numbers | `T1` to `T32000`; with tool management the number is the magazine location that holds the tool | PG 55, 57-59 |
 | End | `M30` | PG 360 |
@@ -59,7 +61,9 @@ reverses the sign of the pitch inside the cycle (PGZ 62): leave it at 0.
 
 As for the 808D: `tool_change`, `coolant_codes`, the poses after a tool change,
 the stored offsets and, for tapping, `position_controlled_spindle` and
-`tap_spindle_position_deg`. On an 828D also `compressor`.
+`tap_spindle_position_deg`. On an 828D also `compressor`. A `D` is read as a
+cutting edge of its own tool, the usual setting: a control set for absolute `D`
+numbers that don't belong to a `T` (machine data, PG 74) is not modelled.
 
 ## Not written
 

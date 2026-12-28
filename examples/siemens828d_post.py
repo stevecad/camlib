@@ -1,7 +1,8 @@
 """Ordinary Python reference post for SINUMERIK 828D, 840D sl and ONE native milling on three axes.
 
 Sources, the maker's own: SINUMERIK 840D sl / 828D Fundamentals (PG) and Job Planning (PGA), Programming Manuals,
-03/2013, 6FC5398-1BP40-3BA1 and 6FC5398-2BP40-3BA1; Cycles (PGZ), Programming Manual, 11/2006, 6FC5398-3BP20-0BA0.
+03/2013, 6FC5398-1BP40-3BA1 and 6FC5398-2BP40-3BA1; Cycles (PGZ), Programming Manual, 11/2006, 6FC5398-3BP20-0BA0;
+SINUMERIK 828D NC programming (NC828), Programming Manual, 04/2026, A5E48764001B AL, software 5.25.
 See docs/siemens828d-post.md. These controls read the native language siemens808d_post.py writes, so this module holds
 only what their manuals say differently. Tool change and coolant bindings are required inputs. A machine with rotary
 axes is posted by siemens840d_rotary_post.py. This example never connects to a machine.
@@ -28,8 +29,9 @@ STORED_OFFSETS = {
 @dataclass(frozen=True, kw_only=True)
 class ReferenceMachine(siemens808d_post.ReferenceMachine):
     control: str
-    # Whether the control has NC block compression. On 828D it is an option,
-    # and COMPOF, the word that ends it, comes with it (PG 458, "Option").
+    # Whether the control has NC block compression. COMPOF, the word that ends
+    # it, comes with it: an option on every 828D in the 03/2013 edition (PG
+    # 458), standard on its mills in software 5.25 (NC828 1146).
     compressor: bool
     reference: str = '840D sl/828D Fundamentals 6FC5398-1BP40-3BA1, Job Planning 6FC5398-2BP40-3BA1, 03/2013'
 
@@ -53,9 +55,9 @@ class ReferenceMachine(siemens808d_post.ReferenceMachine):
             raise ValueError("control must be '828D', '840D' or 'ONE'")
         if type(self.compressor) is not bool:
             raise ValueError(
-                'declare compressor: True where the control has NC block compression (COMPON, COMPCURV, COMPCAD: an '
-                'option on 828D), so the program ends it with COMPOF; False where it has none, and COMPOF is no word '
-                'of it'
+                'declare compressor: True where the control has NC block compression (COMPON, COMPCURV, COMPCAD: '
+                'standard on an 828D mill in software 5.25, an option in older software), so the program ends it with '
+                'COMPOF; False where it has none, and COMPOF is no word of it'
             )
         if self.control != '828D' and not self.compressor:
             raise ValueError('COMPOF is written on 840D sl and ONE: compressor=False belongs to an 828D without it')
@@ -80,7 +82,7 @@ def define_machine(
     """Define the machine in Python; the arguments shared with siemens808d_post.define_machine mean the same.
 
     ``control``: ``'828D'``, ``'840D'`` (840D sl) or ``'ONE'``. ``compressor``: whether the control has NC block
-    compression, an option on 828D, where it must be declared; 840D sl and ONE are written with COMPOF.
+    compression, which an 828D may not have, so it must be declared there; 840D sl and ONE are written with COMPOF.
     T names a tool number, or with tool management the magazine location that holds the tool (PG 55, 57-59).
     """
     if compressor is None and control != '828D':

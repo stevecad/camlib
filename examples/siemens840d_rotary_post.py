@@ -116,14 +116,16 @@ def rotary_words(
 def define_machine(name, tools, kinematics, words, *, coolant_codes, tool_change='m6', compressor=None, **settings):
     """A SINUMERIK mill with rotary axes. ``coolant_codes`` are the builder's, ``{'off': 'M9', 'flood': 'M8'}``.
 
-    ``compressor``: whether the control has NC block compression, which the program then ends with ``COMPOF``. On 828D
-    it is an option and the word comes with it (SPG, p. 458), so it is declared there; 840D sl and ONE take the word.
+    ``compressor``: whether the control has NC block compression, which the program then ends with ``COMPOF``. An 828D
+    may not have it (an option in SPG, p. 458; standard on its mills in software 5.25, S828, p. 1146) and the word comes
+    with it, so it is declared there; 840D sl and ONE take the word.
     """
     on_828d = words.option('control') == '828D'
     if on_828d and type(compressor) is not bool:
         raise ValueError(
-            'declare compressor for an 828D: True where it has NC block compression (COMPON, COMPCURV, COMPCAD), an '
-            'option there, so the program ends it with COMPOF; False where it has none, and COMPOF is no word of it'
+            'declare compressor for an 828D: True where it has NC block compression (COMPON, COMPCURV, COMPCAD: '
+            'standard on a mill in software 5.25, an option in older software), so the program ends it with COMPOF; '
+            'False where it has none, and COMPOF is no word of it'
         )
     if not on_828d and compressor is False:
         raise ValueError('COMPOF is written on 840D sl and ONE: compressor=False belongs to an 828D without it')
