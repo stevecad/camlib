@@ -1170,8 +1170,10 @@ class TurningTest(unittest.TestCase):
             self.assertNotIn(code, " ".join(nc).split(" "))
         self.assertEqual(nc.count("G18"), 1)
         self.assertFalse(any(w.startswith("Y") for line in nc for w in line.split(" ")))
+        # The first tool goes to the start by its words: run again, the change
+        # finds the carriage as the last tool left it.
         i = nc.index("T0101")
-        self.assertEqual(nc[i + 1 : i + 5], ["G50 S3000", "G96 S200 M3", "G99 F0.15", "M8"])
+        self.assertEqual(nc[i + 1 : i + 6], ["G0 X60 Z20", "G50 S3000", "G96 S200 M3", "G99 F0.15", "M8"])
         # Coolant and spindle off before the next tool, on again after it.
         i = nc.index("T0202")
         self.assertIn("M9", nc[i - 4 : i])
@@ -1339,7 +1341,7 @@ class TurningTest(unittest.TestCase):
         for code in ("G90", "G91", "G43", "G49", "M6", "G52"):
             self.assertNotIn(code, " ".join(nc).split(" "))
         i = nc.index("T0101")
-        self.assertEqual(nc[i + 1 : i + 5], ["G50 S3000", "G96 S200 M3", "G99 F0.15", "M8"])
+        self.assertEqual(nc[i + 1 : i + 6], ["G0 X60. Z20.", "G50 S3000", "G96 S200 M3", "G99 F0.15", "M8"])
         # Every dimensional word has its decimal point.
         for line in nc:
             for w in line.split(" "):

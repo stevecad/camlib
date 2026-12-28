@@ -81,6 +81,9 @@ pub struct Report {
     pub unchecked: Vec<String>,
     /// The machine model check (#116), or its unchecked_machine report.
     pub machine: Value,
+    /// What the program rests on besides the machine's declaration, one
+    /// sentence each (`PostedProgram.premises`).
+    pub premises: Vec<String>,
     pub posting: Value,
 }
 #[derive(Serialize)]
@@ -442,6 +445,7 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
             accepted: vec![],
             unchecked,
             machine: machine_report,
+            premises: engine.premises(),
             posting,
         });
     }
@@ -474,6 +478,7 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
         accepted,
         unchecked,
         machine: machine_report,
+        premises: engine.premises(),
         posting,
     })
 }

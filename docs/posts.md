@@ -141,8 +141,8 @@ Key settings:
   offsets are only in the control, `tool_change_tip_within_mm=(x radius, z)`
   on the same mode states one bound instead (how far any tool's controlled
   point on the tool post can be from any other's): no `carriage_to_tip_mm`
-  is read, each `T` word after the first is followed by a rapid of X and Z
-  to the start position, and the decoder refuses any other block there.
+  is read, each `T` word is followed by a rapid of X and Z to the start
+  position, and the decoder refuses any other block there.
   When `tip_travel_mm` is also declared, the whole regroup region (the box
   about where the previous tool stopped and the rectangle to the start
   position) is checked against `tip_travel_mm` under the travel rule.
@@ -611,6 +611,77 @@ inches is `X2.2441`, 57.00014 mm): the block names the place and moves nothing
 
 These blocks stand outside the planned moves, and the decoders read them only
 where they name the position the machine is at: one that moves is refused.
+
+### Before the tool first comes down
+
+A program is run again for the next part, and finds the axes where the last
+run left them. An X or Y that no block has named by the time the tool first
+comes down is then wherever that part ended, over a clamp perhaps, and a rapid
+straight down from the declared start would go in there. So before the first
+move that goes below the height the tool has stood at, a post names X and Y in
+a traverse block at that height (a rapid, or the traverse feed where the
+machine's rapids run no straight line):
+
+```
+G0 X5 Y0
+G0 X5 Y0 Z3
+G1 X5 Y0 Z-4 F300
+```
+
+On the first run the block moves nothing. On the next it goes level from where
+the last run ended to there, at the height the last run ended at (a tool change
+that lifts Z first aside), and on a control whose rapids run each axis at its own
+rate anywhere in the rectangle between the two. No check of the program covers
+that way: it is no move of the plan, and where the last run ended may be below
+the next blank. End the setup clear of it and of the clamps
+(`Setup.end_position`).
+
+A program that goes over the work
+first (`G0 X40 Y30`, then `Z3`) names both on the way and is written as it
+always was, and so is one that begins with machine positions (`G53`). It holds
+after a tool change to a table position too: some controls skip the change, and
+its move, when the tool is already in the spindle (a Carvera does, see
+[its notes](carvera-post.md)).
+
+The word commands the axis through the actual work offset, for the reason
+above, so whether it may be written is decided from what the machine declares.
+`Machine.crash_model` states the travel of each axis and the error of the work
+offset (`work_error_min_mm`, `work_error_max_mm`). Where the axis stays inside
+its travel wherever that error puts it, the word is written. Where it might
+not, as on a mill that starts at home, or where no crash model is declared, it
+is left out, axis by axis. The program then rests on the machine standing at
+that X and Y each time it is run, and says so in
+`PostedProgram.premises` (`PostEngine.premises`, `premises` in the Rust post's
+report, and `report["premises"]` of a program with rotary axes). Declare the
+crash model, or start the setup somewhere that is not straight above its first
+cut, and the premise is gone.
+
+The decoded program is held to the same rule: where a word would have been
+safe, a program whose tool first comes down over an X or Y no earlier block has
+named is refused. A start that no word says (10 mm in inches is `X0.3937`,
+9.99998 mm) is read where its words put it, within half a step of the output
+(`GCodeDecoder.stand_where_named`).
+
+A lathe has no such choice to make: after its first tool is in place X and Z go
+to the start by their words, always. Run again, the change finds the turret
+where the last tool was put away, with that tool's tip at the start position,
+and the first tool's is off it by the difference of the two offsets. Both axes
+go in one rapid, and whatever their rates the tip stays in the rectangle between
+where the change left it and the start: the first tool is checked over it, against
+the new bar, before any program is written
+([Lathe tool changes](operations.md#the-first-tool-on-the-next-part)). The
+decoder refuses any other block there.
+
+```
+T0101
+G0 X60 Z20
+```
+
+A table with a beam has its own rule (above): the head is sent to X and Y before
+the beam fires. So have the bevel heads: under LinuxCNC and SINUMERIK 840D sl the
+head goes to its index position in machine coordinates, or is told X, Y and Z in
+full as the tool centre point mode starts; an EDGE Connect program is incremental
+and stops to tell the operator where the torch must stand.
 
 The default post (`GCodePost.on_motion`, and every controller post in
 `examples/` built on it), the native default formatter and the Rust posts

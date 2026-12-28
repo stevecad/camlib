@@ -175,6 +175,11 @@ impl Decoder {
         }) {
             return Err("invalid NC physical block".into());
         }
+        // The program's start, named before the probe comes down.
+        let lines = match lines.split_first() {
+            Some((first, rest)) if self.stands_there(first) => rest,
+            _ => lines,
+        };
         let body: Vec<String> = lines
             .iter()
             .map(|l| l.trim().to_ascii_uppercase())
@@ -198,6 +203,35 @@ impl Decoder {
             cycle: decoded,
             covers,
         }])
+    }
+
+    /// `GCodeDecoder._stands_there`: whether a block is a straight move that
+    /// names X or Y where the machine is, and no other axis.
+    fn stands_there(&self, line: &str) -> bool {
+        let d = &self.machine.dialect;
+        let Some(units) = self.units else {
+            return false;
+        };
+        let mut words = line.split(' ');
+        let straight = [d.code("rapid"), d.code("linear")];
+        let code = words.next().unwrap_or_default();
+        if !straight
+            .iter()
+            .any(|c| c.as_ref().is_ok_and(|c| *c == code))
+        {
+            return false;
+        }
+        let places: Vec<&str> = words
+            .filter(|w| !w.starts_with(d.feed_word.as_str()))
+            .collect();
+        !places.is_empty()
+            && places.iter().all(|w| {
+                (0..2).any(|i| {
+                    w.strip_prefix(d.axes[i].as_str())
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .is_some_and(|v| v * units == self.position[i])
+                })
+            })
     }
 
     fn unit(&self) -> Result<f64, String> {

@@ -743,6 +743,63 @@ pub struct TurningJob {
     pub tool_change: TurnToolChange,
 }
 
+/// Where the program's first tool is when the program is run again for the
+/// next part (`TurningJob::run_again`).
+pub(crate) struct RunAgain<'a> {
+    /// The program's last tool, put away with its point at the start position.
+    last: &'a str,
+    /// Where the first tool's point then is, [radius, z]: exactly, or
+    /// anywhere `within` this bound of it.
+    from: [f64; 2],
+    within: Option<[f64; 2]>,
+}
+
+impl RunAgain<'_> {
+    /// The corners ([radius, z]) of everywhere the first tool's point can be
+    /// from its T word to the end of its rapid to `to` (`regroup_region`).
+    pub(crate) fn region(&self, to: [f64; 2]) -> [[f64; 2]; 4] {
+        regroup_region(self.from, self.within.unwrap_or_default(), to)
+    }
+}
+
+impl TurningJob {
+    /// Run again, the program finds the carriage where the last run put its
+    /// last tool away, and its first T word moves no axis (`CarriageKept`,
+    /// `CarriageKeptWithin`): `first`, its first tool, is then off the start
+    /// position by the difference of the two tools' offsets, and every lathe
+    /// post's next block is the rapid of X and Z to the start
+    /// (`GCodePost._first_lathe_tool`). None where that rapid moves nothing:
+    /// one tool does it all, or the change itself brings each tool's point to
+    /// a stated place (`TipKept`, `MachinePosition`).
+    pub(crate) fn run_again(&self, first: &str) -> Result<Option<RunAgain<'_>>, String> {
+        let Some(last) = self
+            .operations
+            .last()
+            .map(TurnOperation::tool)
+            .filter(|last| *last != first)
+        else {
+            return Ok(None);
+        };
+        let start = self.initial_position_mm;
+        let parked = self.tool_change.park(&self.tools, start, last)?;
+        Ok(match self.tool_change {
+            TurnToolChange::TipKept | TurnToolChange::MachinePosition { .. } => None,
+            TurnToolChange::CarriageKept => Some(RunAgain {
+                last,
+                from: self
+                    .tool_change
+                    .tip_after(&self.tools, start, first, parked, Some(last))?,
+                within: None,
+            }),
+            TurnToolChange::CarriageKeptWithin { tip_within_mm } => Some(RunAgain {
+                last,
+                from: parked,
+                within: Some(tip_within_mm),
+            }),
+        })
+    }
+}
+
 /// An annular groove in the part's front face: between `inner_radius_mm`
 /// and `outer_radius_mm`, from the face down to `bottom_z_mm`, with square
 /// corners (the insert's nose radii stay in its bottom corners).
@@ -1664,6 +1721,28 @@ fn greatest_feed(op: &TurnOperation) -> f64 {
         .fold(0., f64::max)
 }
 
+/// What the move kernel met over a region (`Planner::stand_over`), for a
+/// refusal that says where the tool was. Its own words name the position
+/// moved to, which is not where the contact is, and for the part a hint about
+/// the insert's angles that belongs to a cut: both are left out; anything
+/// said after them is kept.
+fn met(op: &str, error: &str) -> String {
+    let rest = error
+        .strip_prefix(op)
+        .and_then(|e| e.strip_prefix(": "))
+        .unwrap_or(error);
+    match rest.split_once(" moving to r ") {
+        Some((head, tail)) => {
+            let after = tail.split_once(", z ").map_or("", |(_, z)| {
+                z.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-')
+            });
+            format!("{head}{after}")
+        }
+        None => rest.to_string(),
+    }
+    .replace("; check the insert's angles against the profile", "")
+}
+
 /// Where the planner stood (`Planner::mark`), to go back to: everything a
 /// move changes.
 struct Mark {
@@ -1785,27 +1864,47 @@ impl Planner<'_> {
         let corners =
             regroup_region(old, bound, to).map(|c| [c[1] - tool.tip[0], c[0] - tool.tip[1]]);
         self.stand_over(tool, op, &corners, report).map_err(|error| {
-            let rest = error
-                .strip_prefix(op)
-                .and_then(|e| e.strip_prefix(": "))
-                .unwrap_or(&error);
-            // The kernel's own words name the position moved to, which is
-            // not where the contact is (the box is what matters here), and
-            // for the part a hint about the insert's angles that belongs to
-            // a cut: both are left out; anything said after them is kept.
-            let what = match rest.split_once(" moving to r ") {
-                Some((head, tail)) => {
-                    let after = tail.split_once(", z ").map_or("", |(_, z)| {
-                        z.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-')
-                    });
-                    format!("{head}{after}")
-                }
-                None => rest.to_string(),
-            }
-            .replace("; check the insert's angles against the profile", "");
+            let what = met(op, &error);
             format!(
                 "{op}: the tool change from {previous:?} to {:?} is not clear: {what}. The change keeps the carriage where it is and the new tool's tip is only known to be within radius ±{} mm, z ±{} mm (tip_within_mm) of where the tool before it stopped (radius {}, z {}), so the new tool, insert and holder, is checked everywhere in that box and on its rapid from there to the start position (radius {}, z {}), against the stock, the part and the chuck. Start further from the work (the setup's initial_position_mm), or state a smaller tip_within_mm if every tool on the tool post is within it",
                 tool.id, bound[0], bound[1], old[0], old[1], to[0], to[1]
+            )
+        })
+    }
+
+    /// The check of the program's first tool where a second run finds it
+    /// (`TurningJob::run_again`): everywhere from its T word to the end of its
+    /// rapid to the start position `to`, on the stock as it is before
+    /// anything is cut, which is the next part's. `report` is the program's
+    /// own run's and is not changed.
+    fn first_again(
+        &mut self,
+        tool: &ToolGeom,
+        op: &str,
+        again: &RunAgain<'_>,
+        to: [f64; 2],
+        report: &TurnReport,
+    ) -> Result<(), String> {
+        let corners = again
+            .region(to)
+            .map(|c| [c[1] - tool.tip[0], c[0] - tool.tip[1]]);
+        let mut unchanged = report.clone();
+        self.stand_over(tool, op, &corners, &mut unchanged).map_err(|error| {
+            let what = met(op, &error);
+            let [r, z] = again.from;
+            let (place, fix) = match again.within {
+                Some([dr, dz]) => (
+                    format!("within radius ±{dr} mm, z ±{dz} mm (tip_within_mm) of there"),
+                    "state a smaller tip_within_mm if every tool on the tool post is within it",
+                ),
+                None => (
+                    format!("at radius {r}, z {z}, by the difference of the two tools' carriage_to_tip_mm"),
+                    "check the tools' carriage_to_tip_mm",
+                ),
+            };
+            format!(
+                "{op}: run again for the next part, the program's first tool {:?} is not clear on its way to the start position: {what}. The run before put {:?} away at the start position (radius {}, z {}), and the first T word keeps the carriage there, so the tip of {:?} is then {place}. The tool, insert and holder, is checked everywhere from there to the start position, against the new bar, the part and the chuck. Start further from the work (the setup's initial_position_mm), or {fix}",
+                tool.id, again.last, to[0], to[1], tool.id
             )
         })
     }
@@ -5302,6 +5401,11 @@ impl<'a> TurnSession<'a> {
                     )
                 })?;
             }
+            if previous.is_none()
+                && let Some(again) = job.run_again(&tool_id)?
+            {
+                planner.first_again(&geom, &id, &again, tip, &report)?;
+            }
             self.mounted = Some((tool_id.clone(), planner.next_id));
             active = Some(tool_id.clone());
         }
@@ -7826,6 +7930,9 @@ pub struct TurnReplay {
     /// ([radius, z]) where that move ended: what a `CarriageKeptWithin` tool
     /// change (#421) is measured from.
     last: Option<(String, [f64; 2])>,
+    /// Whether the replay began with the program: the first move it is given
+    /// is then the first tool's (`TurningJob::run_again`).
+    whole: bool,
 }
 
 /// Where a replay stood before a move (`TurnReplay::mark`), but for its
@@ -7850,6 +7957,7 @@ impl TurnReplay {
             last_cut: None,
             last_thread: None,
             last: None,
+            whole: true,
         })
     }
 
@@ -7859,6 +7967,7 @@ impl TurnReplay {
             return Err("replay stock differs from the setup's".into());
         }
         self.stock = Some(stock);
+        self.whole = false;
         Ok(self)
     }
 
@@ -7958,6 +8067,11 @@ impl TurnReplay {
         let plain = (planner.part.clone(), planner.bore.clone());
         let slot = &mut self.geometry[index];
         let last = self.last.clone();
+        let again = if self.whole && last.is_none() {
+            self.job.run_again(&motion.tool)
+        } else {
+            Ok(None)
+        };
         let result = (|| {
             let geom: &ToolGeom = match slot {
                 Some(geom) => geom,
@@ -8008,6 +8122,33 @@ impl TurnReplay {
                         format!(
                             "{error} ({REGROUP_READ_BACK}: the tool before it stopped at radius {}, z {} and the regroup rapid goes to radius {}, z {}, as written)",
                             old[0], old[1], start[0], start[2]
+                        )
+                    })?;
+            }
+            if let Some(again) = again? {
+                // The program's first tool, as the planner checks it.
+                let start = [start[0], start[2]];
+                let report = TurnReport {
+                    id: motion.operation.clone(),
+                    passes: 0,
+                    moves: 0,
+                    cut_length_mm: 0.,
+                    min_part_clearance_mm: f64::INFINITY,
+                    min_holder_clearance_mm: f64::INFINITY,
+                    max_model_hull_error_mm: None,
+                    left_for_another_setup_z_mm: vec![],
+                    left_for_another_tool_z_mm: vec![],
+                    solid_reliefs_crossed_z_mm: vec![],
+                    thread_uncut_z_mm: vec![],
+                    exit_back_off: None,
+                };
+                planner.position = [start[1] - geom.tip[0], start[0] - geom.tip[1]];
+                planner
+                    .first_again(geom, &motion.operation, &again, start, &report)
+                    .map_err(|error| {
+                        format!(
+                            "{error} ({REGROUP_READ_BACK}: the start position is radius {}, z {}, as written)",
+                            start[0], start[1]
                         )
                     })?;
             }
@@ -16219,6 +16360,123 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             j
         }
 
+        /// The same work with the first tool's facing said again at its end:
+        /// the last tool put away is the first one, so a second run finds it
+        /// at the start position and only the change to the blade is left to
+        /// ask about.
+        fn first_tool_last(j: &TurningJob) -> TurningJob {
+            let mut j = j.clone();
+            let mut again = j.operations[0].clone();
+            let TurnOperation::Face { id, .. } = &mut again else {
+                panic!("the job begins with its facing")
+            };
+            *id = "face_again".into();
+            j.operations.push(again);
+            j
+        }
+
+        #[test]
+        fn the_first_tool_is_checked_where_a_second_run_finds_it() {
+            // From the usual start (radius 30, z 20) a bound of 30 x 40 mm
+            // holds the new bar: the turning tool, first in the program, is
+            // refused before it moves. (Its own run starts it there exactly.)
+            let mut close = within([30., 40.]);
+            close.initial_position_mm = [30., 20.];
+            let error = plan(&close).err().unwrap();
+            for part in [
+                "face: run again for the next part, the program's first tool \"cnmg\" is not clear on its way to the start position",
+                "The run before put \"groove3\" away at the start position (radius 30, z 20)",
+                "within radius ±30 mm, z ±40 mm (tip_within_mm) of there",
+                "against the new bar",
+                "or state a smaller tip_within_mm",
+            ] {
+                assert!(error.contains(part), "{part}: {error}");
+            }
+            // The machine's own first run is as it was, and one tool alone is
+            // at the start again: nothing else is asked of either.
+            let mut alone = close.clone();
+            alone.operations.truncate(2); // face, rough
+            plan(&alone).expect("the turning tool is put away where it starts");
+            let error = plan(&first_tool_last(&close)).err().unwrap();
+            assert!(
+                error.contains("groove: the tool change from \"cnmg\" to \"groove3\""),
+                "{error}"
+            );
+
+            // The bar the second run meets is the whole one: a box that the
+            // faced and roughed bar clears (z 1.. is in front of its face)
+            // and the new bar, 2 mm longer, does not.
+            let mut long = within([30., 40.]);
+            long.initial_position_mm = [30., 41.];
+            let error = plan(&long).err().unwrap();
+            assert!(
+                error.contains("face: run again") && error.contains("touch the stock"),
+                "{error}"
+            );
+
+            // With the offsets known the place is one point: a blade 50 mm
+            // shorter toward the chuck leaves the turning tool's tip at
+            // (30, 20) - (-25, 10) + (-25, -40) = (30, -30), beside the bar;
+            // 12 mm shorter toward the axis too, at (18, -30), in it.
+            let beside = two_tools(TurnToolChange::CarriageKept, [-25., 10.]);
+            plan(&beside).expect("clear of the bar all the way to the start");
+            let inside = two_tools(TurnToolChange::CarriageKept, [-13., 10.]);
+            let error = plan(&inside).err().unwrap();
+            for part in [
+                "face: run again for the next part",
+                "at radius 18, z -30, by the difference of the two tools' carriage_to_tip_mm",
+                "or check the tools' carriage_to_tip_mm",
+            ] {
+                assert!(error.contains(part), "{part}: {error}");
+            }
+            // A change that brings each tool to a stated place does so again.
+            for mode in [
+                TurnToolChange::TipKept,
+                TurnToolChange::MachinePosition {
+                    position_mm: CARRIAGE,
+                },
+            ] {
+                let j = two_tools(mode, BLADE);
+                assert!(j.run_again("cnmg").unwrap().is_none(), "{mode:?}");
+            }
+
+            // The rapid runs each axis at its own rate: the way is the whole
+            // rectangle, not its diagonal.
+            let j = two_tools(TurnToolChange::CarriageKept, BLADE);
+            assert_eq!(
+                j.run_again("cnmg").unwrap().unwrap().region([30., 20.]),
+                [[27., 20.], [30., 20.], [30., 32.], [27., 32.]]
+            );
+            assert!(j.run_again("groove3").unwrap().is_none());
+
+            // Read back, the program is held to it without a planner; from
+            // the middle of a program there is no first tool to ask about.
+            let far = plan(&within([30., 40.])).unwrap();
+            let mut at = motions(&far)[0].clone();
+            at.curve = Curve::Line {
+                start: [30., 0., 20.],
+                end: [30., 0., 21.],
+            };
+            let error = TurnReplay::new(close.clone())
+                .unwrap()
+                .motion(&at)
+                .err()
+                .unwrap();
+            assert!(
+                error.contains("face: run again")
+                    && error.ends_with(&format!(
+                        "({REGROUP_READ_BACK}: the start position is radius 30, z 20, as written)"
+                    )),
+                "{error}"
+            );
+            TurnReplay::new(close.clone())
+                .unwrap()
+                .with_stock(TurnStock::new(close.stock.clone()).unwrap())
+                .unwrap()
+                .motion(&at)
+                .expect("a move from the middle of a program");
+        }
+
         #[test]
         fn a_stated_bound_regroups_every_new_tool_at_the_start() {
             let j = within([30., 40.]);
@@ -16303,7 +16561,7 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             let mut kept = j.clone();
             kept.tool_change = TurnToolChange::TipKept;
             super::plan(&kept).expect("clear when every tool starts at the start");
-            let error = plan(&j).err().unwrap();
+            let error = plan(&first_tool_last(&j)).err().unwrap();
             for part in [
                 "groove: the tool change from \"cnmg\" to \"groove3\" is not clear",
                 "within radius ±30 mm, z ±40 mm (tip_within_mm)",
@@ -16334,7 +16592,7 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                 tip_within_mm: [30., 20.],
             };
             plan(&near).expect("z 10..50 is in front of everything");
-            let error = plan(&j).err().unwrap();
+            let error = plan(&first_tool_last(&j)).err().unwrap();
             assert!(
                 error.contains("the tool change from \"cnmg\" to \"groove3\" is not clear: the tool would reach the chuck (z below -50.000)")
                     && error.contains("z ±85 mm")
@@ -16356,7 +16614,7 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             let mut bare = held.clone();
             bare.tool_change = TurnToolChange::TipKept;
             super::plan(&bare).expect("the grip itself is in order");
-            let error = plan(&held).err().unwrap();
+            let error = plan(&first_tool_last(&held)).err().unwrap();
             assert!(
                 error.contains("is not clear: the tool would reach the chuck (z below -44.000): its jaws hold the work over the 16 mm behind that face")
                     && error.contains("tip_within_mm"),
@@ -16578,7 +16836,17 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             wide.tool_change = TurnToolChange::CarriageKeptWithin {
                 tip_within_mm: [60., 90.],
             };
-            let mut replay = TurnReplay::new(wide).unwrap();
+            // (From the program's start its first tool is refused already.)
+            let error = TurnReplay::new(wide.clone())
+                .unwrap()
+                .motion(motions(&plan)[0])
+                .err()
+                .unwrap();
+            assert!(error.contains("run again for the next part"), "{error}");
+            let mut replay = TurnReplay::new(wide)
+                .unwrap()
+                .with_stock(TurnStock::new(j.stock.clone()).unwrap())
+                .unwrap();
             let mut refused = None;
             for m in motions(&plan) {
                 match replay.motion(m) {
@@ -16606,8 +16874,6 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                 )),
                 "{error}"
             );
-            // The first tool has no tool before it: nothing to regroup, as
-            // in the plan.
             assert_eq!(motions(&plan)[0].tool, "cnmg");
         }
 

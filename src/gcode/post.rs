@@ -5,6 +5,7 @@
 //! the native intent checker compares the result with the planned events.
 use super::controller::Controller;
 use super::machine::{Dialect, Machine, ToolSetting};
+use crate::first_descent::{StartRoom, premise};
 use crate::motion::{
     CompensationSide, Coolant, Curve, DrillCycle, Event, Motion, MoveKind, SpindleDirection, Vec3,
 };
@@ -116,9 +117,20 @@ pub struct DefaultPost {
     /// that names it (`PostProcessor._placed`). Set by `call` from the
     /// blocks each hook writes.
     placed: [bool; 3],
-    /// A lathe T word has been written: a later one changes the tool (and,
-    /// under `tool_change_tip_within_mm`, is followed by its regroup rapid).
+    /// A lathe's first tool is in place: a later T word changes it (and, under
+    /// `tool_change_tip_within_mm`, is followed by its regroup rapid).
     lathe_tool_mounted: bool,
+    /// Whether the tool is still to come down for the first time, X and Y a
+    /// block has named since the program began (and before the last call), and
+    /// the height the tool has stood at (`PostProcessor._come_down`).
+    starts: bool,
+    named: [bool; 2],
+    named_before: [bool; 2],
+    stood: Option<f64>,
+    room: Option<StartRoom>,
+    /// What the program rests on whose tool comes down over an X or Y no
+    /// block has named (`PostProcessor.start_premise`).
+    pub start_premise: Option<String>,
 }
 
 /// `PostProcessor.version`/`GCodePost.version` of the Python post this one
@@ -274,6 +286,27 @@ impl DefaultPost {
             probe_label: 100,
             placed: [false; 3],
             lathe_tool_mounted: false,
+            starts: false,
+            named: [false; 2],
+            named_before: [false; 2],
+            stood: None,
+            room: None,
+            start_premise: None,
+        }
+    }
+    /// The program begins: X and Y are named before the tool first comes down.
+    /// `room`: the declared travel and work offset error; `opening`: what the
+    /// engine wrote after the initialization (machine positions, which name
+    /// their axes). Not on a lathe, whose first tool goes to the start by its
+    /// words, nor on a beam table, whose rule is where the beam fires.
+    pub fn name_the_start(&mut self, room: Option<StartRoom>, opening: &[String]) {
+        self.starts = !self.turns();
+        self.room = room;
+        for line in opening {
+            let words = axis_words(line, &self.machine.dialect);
+            for (named, written) in self.named.iter_mut().zip(words) {
+                *named |= written;
+            }
         }
     }
     pub fn machine(&self) -> &Machine {
@@ -470,8 +503,18 @@ impl DefaultPost {
                 })
                 .cloned();
         }
+        self.named_before = self.named;
         match &hook {
-            Hook::Event(Event::Motion { motion }) => self.send_to_work(motion)?,
+            Hook::Event(Event::Motion { motion }) => {
+                let left = self.come_down(motion)?;
+                self.send_to_work(motion)?;
+                if !left.is_empty() {
+                    self.rest_on_start(left);
+                }
+            }
+            Hook::Event(Event::Probe { .. }) if self.starts => {
+                self.name_start()?;
+            }
             // Off.
             Hook::Event(Event::Beam { power_percent: 0. }) => {}
             // The beam goes through the sheet where it fires.
@@ -494,7 +537,11 @@ impl DefaultPost {
                 let axes: &[usize] = if self.turns() { &[0, 2] } else { &[0, 1, 2] };
                 self.name_over(axes, false)?;
             }
-            Hook::Begin { .. } | Hook::Event(Event::ToolChange { .. }) => self.fires = false,
+            Hook::Begin { .. } => self.fires = false,
+            Hook::Event(Event::ToolChange { .. }) => {
+                self.fires = false;
+                self.stood = None;
+            }
             _ => {}
         }
         match hook {
@@ -511,6 +558,65 @@ impl DefaultPost {
             return Err(format!("{name} emitted no blocks"));
         }
         Ok(self.lines.clone())
+    }
+
+    /// `PostProcessor._come_down`: before the tool first comes down, X and Y
+    /// are named at the height it stands at. A program is run again for the
+    /// next part, and finds the machine where the last run left it: an axis no
+    /// block has named is then wherever that part ended, over a clamp perhaps.
+    /// Returns the axes that stay unnamed.
+    fn come_down(&mut self, motion: &Motion) -> Result<Vec<usize>, String> {
+        let Some(position) = self.position_mm.filter(|_| self.starts) else {
+            return Ok(vec![]);
+        };
+        let stood = self.stood.map_or(position[2], |z| z.max(position[2]));
+        self.stood = Some(stood);
+        let half = 0.5 * self.machine.unit() * 10f64.powi(-(self.machine.decimals as i32));
+        // An arc in a vertical plane may dip below both its ends.
+        let dips = matches!(motion.curve,
+            Curve::Arc { plane, .. } | Curve::Helix { plane, .. } if plane != crate::motion::Plane::Xy);
+        if motion.curve.end()[2] >= stood - half && !dips {
+            return Ok(vec![]);
+        }
+        self.name_start()
+    }
+
+    /// `PostProcessor._name_start`: a traverse block to the X and Y the
+    /// program is at, for those no block has named yet; it moves nothing on
+    /// the first run. An axis whose word could take it past its travel, by the
+    /// work offset's declared error, is not written, and without a declared
+    /// travel and error neither is: the program then rests on the machine
+    /// standing there. Returns those axes.
+    fn name_start(&mut self) -> Result<Vec<usize>, String> {
+        let Some(position) = self.position_mm else {
+            return Ok(vec![]);
+        };
+        self.starts = false;
+        let may = self
+            .room
+            .as_ref()
+            .map_or([false; 2], |room| room.may_name(position, 0.));
+        let (named, left): (Vec<usize>, Vec<usize>) =
+            (0..2).filter(|&i| !self.named[i]).partition(|&i| may[i]);
+        // Written whatever the place: the decoder stands on these words
+        // (`Decoder::stand_at_start`).
+        self.name_over(&named, true)?;
+        if !left.is_empty() {
+            self.start_premise = Some(premise(&left, position, self.room.as_ref()));
+        }
+        Ok(left)
+    }
+
+    /// `PostProcessor._rest_on_start`: the premise of a move that came down
+    /// over `left`; none for an axis the block before a cut (`send_to_work`)
+    /// names after all.
+    fn rest_on_start(&mut self, mut left: Vec<usize>) {
+        let d = &self.machine.dialect;
+        left.retain(|&i| !self.lines.iter().any(|line| axis_words(line, d)[i]));
+        self.start_premise = self
+            .position_mm
+            .filter(|_| !left.is_empty())
+            .map(|position| premise(&left, position, self.room.as_ref()));
     }
 
     /// `PostProcessor._send_to_work`: before a cut, the axes that still stand
@@ -540,11 +646,7 @@ impl DefaultPost {
     /// `PostProcessor._turns`: whether the machine is a lathe, whose blocks
     /// name no Y.
     fn turns(&self) -> bool {
-        let d = &self.machine.dialect;
-        d.x_diameter
-            || d.tool_change == "lathe_t"
-            || d.declares("lathe_diameter_mode")
-            || d.declares("lathe_radius_mode")
+        self.machine.dialect.is_lathe()
     }
 
     /// `name_work` in a block over the work (`PostProcessor._traverse`): a
@@ -586,7 +688,8 @@ impl DefaultPost {
                 .ok_or("an axis position has no word")?;
             let scale = self.machine.unit() * if i == 0 && d.x_diameter { 0.5 } else { 1. };
             // Where a beam fires no other block comes between: its decoder
-            // takes the head to stand where these words say.
+            // takes the head to stand where these words say, as it does where
+            // a mill's tool first comes down.
             if fires
                 || word[d.axes[i].len()..]
                     .parse::<f64>()
@@ -620,8 +723,14 @@ impl DefaultPost {
     /// axes as parameters, not words that command them.
     fn track_placed(&mut self, name: &str, held: &[bool]) {
         match name {
-            "on_begin" => self.placed = [true; 3],
-            "on_probe" => self.placed = [false; 3],
+            "on_begin" => {
+                self.placed = [true; 3];
+                self.named = [false; 2];
+            }
+            "on_probe" => {
+                self.placed = [false; 3];
+                self.named = [true; 2];
+            }
             _ => {
                 let d = &self.machine.dialect;
                 let places: &[usize] = match self.machine.tool_change_position_mode.as_str() {
@@ -641,10 +750,14 @@ impl DefaultPost {
                             self.placed[i] = true;
                         }
                     }
-                    for (placed, written) in self.placed.iter_mut().zip(axis_words(line, d)) {
+                    let words = axis_words(line, d);
+                    for (placed, written) in self.placed.iter_mut().zip(words) {
                         if written {
                             *placed = false;
                         }
+                    }
+                    for (named, written) in self.named.iter_mut().zip(words) {
+                        *named |= written;
                     }
                 }
             }
@@ -663,8 +776,38 @@ impl DefaultPost {
     pub fn hold_placed(&mut self, hook: Hook<'_>, before: [bool; 3], held: &[bool]) {
         if held.contains(&true) {
             self.placed = before;
+            self.named = self.named_before;
             self.track_placed(hook_name(&hook), held);
         }
+    }
+
+    /// `GCodePost._go_to_start`: one rapid of X and Z to where the plan starts
+    /// the tool just put in place.
+    fn go_to_start(&mut self, position: Vec3) -> Result<(), String> {
+        let d = self.machine.dialect.clone();
+        let mut block = vec![d.code("rapid")?.to_string()];
+        block.extend(self.words(
+            &[d.axes[0].as_str(), d.axes[2].as_str()],
+            &[position[0], position[2]],
+            true,
+        )?);
+        self.emit_owned(block)
+    }
+
+    /// `GCodePost._first_lathe_tool`: after the program's first tool is in
+    /// place, X and Z go to the start by their words. Run again for the next
+    /// part, the change finds the turret where the last run parked it, with
+    /// the last tool's tip at the start: the first tool's is off it by the
+    /// difference of the two offsets. Both axes go in one block: whatever
+    /// their rates the tip stays in the rectangle between where the change
+    /// left it and the start, over which the setup's run checks the tool
+    /// against the new bar (`TurningJob::run_again`).
+    fn first_lathe_tool(&mut self, position: Vec3) -> Result<(), String> {
+        if self.lathe_tool_mounted {
+            return Ok(());
+        }
+        self.lathe_tool_mounted = true;
+        self.go_to_start(position)
     }
 
     fn fanuc_cancel_length(&mut self) -> Result<(), String> {
@@ -738,18 +881,10 @@ impl DefaultPost {
                         // bound of where the old one's was (#421): regroup.
                         // One rapid of X and Z to where the plan starts this
                         // tool (the start position), both words written
-                        // whatever the last block said. (The program's first
-                        // tool is the one mounted at the start.)
-                        let mut block = vec![d.code("rapid")?.to_string()];
-                        block.extend(self.words(
-                            &[d.axes[0].as_str(), d.axes[2].as_str()],
-                            &[position_after_mm[0], position_after_mm[2]],
-                            true,
-                        )?);
-                        self.emit_owned(block)?;
+                        // whatever the last block said.
+                        self.go_to_start(*position_after_mm)?;
                     }
-                    self.lathe_tool_mounted = true;
-                    return Ok(());
+                    return self.first_lathe_tool(*position_after_mm);
                 }
                 self.emit(&[&format!("{}{number}", d.tool_word)])?;
                 if d.tool_change == "m6" {
@@ -759,10 +894,14 @@ impl DefaultPost {
                     self.emit(&[
                         d.code("length_on")?,
                         &format!("{}{length_register}", d.length_word),
-                    ])
+                    ])?;
                 } else {
-                    self.emit(&[&format!("{}{length_register}", d.length_word)])
+                    self.emit(&[&format!("{}{length_register}", d.length_word)])?;
                 }
+                if d.is_lathe() {
+                    self.first_lathe_tool(*position_after_mm)?;
+                }
+                Ok(())
             }
             Event::Spindle { rpm, direction } => {
                 if *rpm != 0. && self.css {

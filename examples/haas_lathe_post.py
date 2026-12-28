@@ -69,7 +69,8 @@ What the manual says, and what this post does about it:
   was. An unclamping turret comes toward the spindle "a tiny amount (perhaps
   .1-.2")" (p. 385): keep the tool change position that much further clear.
 - So after its first T word too the program goes to its start position
-  before anything else, X and Z in one rapid. The first T word finds the
+  before anything else, X and Z in one rapid (every lathe post's,
+  GCodePost.on_tool_change). The first T word finds the
   turret where the last part left it, with the last tool's tip at the start
   position: the first tool's is off it by the difference of the two offsets,
   and a move along one axis alone would run at whatever the other then is.
@@ -283,14 +284,7 @@ class HaasLathePost(GCodePost):
     def on_tool_change(self, event):
         # G99 was for the thread alone: the new tool feeds per minute.
         self._feed_per_minute_again()
-        first = not getattr(self, "_lathe_tool_mounted", False)
         super().on_tool_change(event)
-        if first:
-            # The program's own start, stated: nothing before this block says
-            # where the axes stand (the generic post leaves an axis that its
-            # first moves keep without a word).
-            d, p = self.machine.dialect, event.position_after_mm
-            self.emit(d.code("rapid"), *self.words((d.axes[0], d.axes[2]), (p[0], p[2])))
 
     def _feed_per_minute_again(self):
         if self._per_rev and not getattr(self, "_feed_rev", None):
@@ -363,8 +357,6 @@ class HaasLatheDecoder(NativeGCodeDecoder):
         self.opened = self.numbered = self.closed = False
         # G99 alone, for a thread in a program that feeds per minute.
         self.lead_mode = False
-        # The first T word is read and its rapid to the start is not yet.
-        self.start_due = False
         self._axis_decimals = _AXIS_DECIMALS[machine.output_units]
 
     def validate_initialized(self):
@@ -412,8 +404,6 @@ class HaasLatheDecoder(NativeGCodeDecoder):
             return []
         self._check_words(text)
         words = text.split(" ")
-        if self.start_due:
-            return self._read_start(words)
         if text == d.code("feed_per_rev"):
             self.lead_mode = True
             return []
@@ -433,10 +423,10 @@ class HaasLatheDecoder(NativeGCodeDecoder):
             return events
         if words[0] in ("M3", "M4"):
             raise ValueError("the spindle starts in a block of G97 or G96, which says what its S is")
-        # (The regroup rapid after a T word under tool_change_tip_within_mm
-        # is the one rapid that moves both axes: the tool was checked over
-        # the whole box that holds every path it can take. The generic
-        # decoder reads it and refuses anything else in its place.)
+        # (The rapid to the start after the first T word, and after every one
+        # under tool_change_tip_within_mm, is the one rapid that moves both
+        # axes: it stays where tools are changed. The generic decoder reads
+        # it and refuses anything else in its place.)
         if words[0] == d.code("rapid") and not self.regroup_pending:
             x = next((float(w[1:]) for w in words if w.startswith("X")), None)
             z = next((float(w[1:]) for w in words if w.startswith("Z")), None)
@@ -454,25 +444,4 @@ class HaasLatheDecoder(NativeGCodeDecoder):
         if text == d.code("end"):
             # The offset stays with the tool; the program ends.
             self.length = None
-        first = self.active is None
-        events = super().read_line(line, context)
-        self.start_due = first and self.active is not None
-        return events
-
-    def _read_start(self, words):
-        """The block after the first T word: the rapid of X and Z to where
-        the program starts, whatever the turret stood at. It is no move of
-        the plan, which starts there."""
-        self.validate_initialized()
-        d = self.machine.dialect
-        values = {w[0]: float(w[1:]) * self.units for w in words[1:]}
-        if (
-            words[0] != d.code("rapid")
-            or len(words) != 3
-            or set(values) != {"X", "Z"}
-            or abs(values["X"] / 2 - self.position[0]) > self.machine.tolerance_mm
-            or abs(values["Z"] - self.position[2]) > self.machine.tolerance_mm
-        ):
-            raise ValueError("the first T word is followed by the rapid of X and Z to the program's start position")
-        self.start_due = False
-        return []
+        return super().read_line(line, context)

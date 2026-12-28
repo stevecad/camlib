@@ -1295,6 +1295,7 @@ class Job:
             material=release["material"],
             machine=release["machine"],
             adjustments=adjustments,
+            premises=release["premises"],
         )
 
     def post(self, setup_id, *, machine, cache=None, stock_before=None, **options):
@@ -1482,6 +1483,7 @@ class Job:
             material=results[-1].part,
             machine=checked,
             adjustments=adjustments,
+            premises=tuple(written.report["premises"]),
         )
 
     @staticmethod
@@ -1621,8 +1623,9 @@ class PostedProgram:
     """Checked NC program from Job.post_nc: ``text`` (or written to ``path``),
     its line and motion counts, actual decoded-output checks' findings, the
     finding kinds that were accepted to release it, the geometric checks
-    the setup did not configure (not run: no claim either way), and the
-    ``adjustments`` posting made to the plan (canned pecks, #581)."""
+    the setup did not configure (not run: no claim either way), the
+    ``adjustments`` posting made to the plan (canned pecks, #581), and the
+    ``premises`` the program rests on besides the machine's declaration."""
 
     text: str
     lines: int
@@ -1638,6 +1641,9 @@ class PostedProgram:
     # dict (operation, field, requested, planned, reason): canned pecks
     # planned at the peck the Q word holds (Job.post).
     adjustments: tuple = ()
+    # One sentence each: where the machine must stand every time the program
+    # is run, for an axis it does not name before the tool first comes down.
+    premises: tuple = ()
 
 
 @dataclass(frozen=True)

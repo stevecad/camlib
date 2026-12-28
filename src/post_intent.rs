@@ -4,6 +4,7 @@
 pub use crate::post_scheduling::{FeedAttribution, SchedulingOutput, StreamTiming};
 use crate::{
     dynamics::RotaryProgram,
+    first_descent::FirstDescent,
     motion::{Capabilities, Curve, Event, Motion, Program, ProgramValidator, Vec3, WorkFrame},
     pose_lowering::{RotaryTrack, pose_deviation},
     post::{Checked, Chunk, Identity, Line, check_chunk_size, curve_difference},
@@ -154,6 +155,9 @@ pub struct IntentChecker {
     beam_switched: bool,
     /// Gauge length per program tool, for gauge-line travel.
     gauge_lengths: std::collections::HashMap<String, f64>,
+    /// The program's own first descent, until it has come: X and Y are named
+    /// before it.
+    descent: Option<FirstDescent>,
     /// The rotary joints at the next source and the next decoded event.
     source_track: Option<RotaryTrack>,
     decoded_track: Option<RotaryTrack>,
@@ -653,6 +657,17 @@ impl IntentChecker {
             source_rapid_speed_unknown: 0, decoded_rapid_speed_unknown: 0,
             scope: if settings.motion_scheduling.is_some() {"scheduled_nominal_source_and_decoded_machine_axis_feed; authored_feeds_retained_in_scheduling_records"} else {"nominal_analytic_machine_axis_segment_interior_at_declared_or_configured_traverse_feed_only"},
         });
+        let beam = header
+            .tools
+            .iter()
+            .any(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam { .. }));
+        let mut descent = match &settings.rotary {
+            Some(_) => None,
+            None => FirstDescent::new(&settings.definition, &settings.work_to_machine, beam),
+        };
+        if let Some(descent) = &mut descent {
+            descent.open(lines, held);
+        }
         let mut state = Self {
             source,
             decoded,
@@ -678,6 +693,7 @@ impl IntentChecker {
                 .iter()
                 .map(|t| (t.id.clone(), t.gauge_length_mm))
                 .collect(),
+            descent,
             source_track: track.clone(),
             decoded_track: track,
         };
@@ -1447,6 +1463,13 @@ impl IntentChecker {
         let previous_tool = self.decoded.active_tool().map(str::to_owned);
         let previous_position = self.decoded.summary.final_position_mm;
         self.decoded.consume(actual)?;
+        if let Some(descent) = &mut self.descent
+            && descent
+                .follow(lines, held, actual, self.settings.tolerance_mm)
+                .map_err(|e| format!("event {index}: {e}"))?
+        {
+            self.descent = None;
+        }
         if carried {
             actual = &actual[1..];
         }

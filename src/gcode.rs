@@ -100,6 +100,7 @@ pub fn post_program(input: &str, cancel: &impl CancelSignal) -> Result<String, S
         "lines": lines,
         "motions": motions,
         "arc_output": engine.arc_output,
+        "premises": engine.premises(),
         "definition": engine.definition,
         "chunks": chunks,
     }))

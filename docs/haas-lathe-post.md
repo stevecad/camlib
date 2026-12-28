@@ -92,8 +92,8 @@ one of these:
 | Settings 337 to 339 (Safe Tool Change Location) are set: the control moves the turret there "for every tool change" (p. 475) | `TurnToolChange.machine_position(radius_mm, z_mm)` and each `carriage_to_tip_mm` | `tool_change_position_mode="table"`, each `position_after_mm=change.tip_mm(setting)` |
 
 With the bound, each `T` word is followed by one rapid of X and Z to the
-setup's start position (`T0202`, then `G0 X120. Z80.`). For every tool but the
-first it is checked everywhere the bound allows ([the carriage kept within a
+setup's start position (`T0202`, then `G0 X120. Z80.`), checked everywhere the
+bound allows ([the carriage kept within a
 stated bound](operations.md#the-carriage-kept-within-a-stated-bound)). Read
 back, any other block there is refused.
 
@@ -103,10 +103,11 @@ on a turret that is only so once the tool is brought there. When the program
 runs again for the next part, `T0101` turns the turret where the last tool was
 put away, and the first tool's tip is off the start position by the difference
 of the two offsets. Without the rapid the first moves, one axis at a time,
-would run at whatever X (or Z) that happens to be. The rapid itself is not
-checked against the new bar: start where the first tool, too, clears it from
-anywhere within the bound, and bring the turret clear of the work before the
-first cycle start.
+would run at whatever X (or Z) that happens to be. The first tool is checked over
+that way against the new bar, within the bound or from its stated offset, and a
+start too close is refused ([the first tool on the next
+part](operations.md#the-first-tool-on-the-next-part)). Bring the turret clear of
+the work before the first cycle start.
 
 An unclamping turret "moves towards the spindle a tiny amount (perhaps
 .1-.2")" (p. 385). camlib does not know it: keep the start position that much
