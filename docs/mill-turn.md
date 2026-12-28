@@ -205,7 +205,9 @@ The whole tool, its holder too, is then checked everywhere between there and whe
 the program takes it, against the turned body, the chuck and every `RevolvedBody`.
 These are the same at every angle of the spindle, and the tool is held to them by
 its shape seen along Y, so a Y axis may be off by anything. What was milled off the
-bar counts as still there: a change position is clear of the bar all round.
+bar counts as still there: a change position is clear of the bar all round. Where
+the control takes the turret to a place of its own, the tool that was at work is
+checked in the same way as it goes there.
 
 The program's first tool is checked too, as the program finds it when it is run
 again for the next part: the turret stands where the last tool was put away, at

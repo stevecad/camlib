@@ -835,14 +835,23 @@ pub(super) struct Loose {
     path: Vec3,
     /// What the linear joints' own positions carry of the two errors.
     command: Command,
-    /// The rotation of `Command::turned`, for each joint that has one.
-    stood: [Option<[Vec3; 3]>; 3],
+    /// The rotations that carried the two at `Command::turned`, for each
+    /// joint that has one.
+    stood: [Option<Stood>; 3],
     /// The program may hold the tool's length itself (a head that swivels):
     /// its joints then carry nothing of the gauge offset's error.
     leaning: bool,
     /// How far the workpiece's error may turn from where it stands with the
     /// joints at zero: the longest chord of a unit circle over the move.
     turned: f64,
+}
+/// The two errors as they were carried where a joint was put.
+#[derive(Clone, Copy)]
+struct Stood {
+    held: [[Vec3; 3]; 2],
+    /// How far each may have turned from there over the move: the chord of a
+    /// unit circle.
+    since: [f64; 2],
 }
 /// What the work offset's error does to a commanded position once the
 /// workpiece has turned (docs/multi-axis.md, 6.4). The error is the same
@@ -901,16 +910,6 @@ impl Command {
         lent: [false; 3],
         lent_always: [false; 3],
     };
-    /// Work positions throughout.
-    pub fn work(follows: Follows) -> Self {
-        Self {
-            follows,
-            exact: [false; 3],
-            always: [false; 3],
-            offset: [true; 3],
-            ..Self::MACHINE
-        }
-    }
     /// A move between two places the joints stand still at, each put there
     /// as `put` says and `lent` another tool's length or not.
     pub fn stands(put: &[[Put; 3]; 2], lent: &[[bool; 3]; 2]) -> Self {
@@ -945,17 +944,6 @@ impl Command {
             }),
             lent: std::array::from_fn(|k| at(&|e| lent[e][k])),
             lent_always: std::array::from_fn(|k| lent[0][k] && lent[1][k]),
-        }
-    }
-    /// A move whose joints are `exact` at its start and at its end.
-    pub fn between(follows: Follows, exact: &[[Option<f64>; 3]; 2]) -> Self {
-        let at = |e: usize, k: usize| exact[e][k].is_some();
-        Self {
-            follows,
-            exact: std::array::from_fn(|k| at(0, k) || at(1, k)),
-            always: std::array::from_fn(|k| at(0, k) && at(1, k)),
-            offset: std::array::from_fn(|k| !(at(0, k) && at(1, k))),
-            ..Self::MACHINE
         }
     }
 }
@@ -1043,8 +1031,19 @@ impl Loose {
             lag,
             path,
             command,
-            stood: (command.turned)
-                .map(|r| r.map(|r| rig.turned(rig.mount(Mount::Workpiece), &r).turn)),
+            stood: command.turned.map(|then| {
+                then.map(|then| {
+                    let since = |joints: Range<usize>| {
+                        let most = |k: usize| rotary.map(|r| (r[k] - then[k]).abs());
+                        let turn: f64 = joints.map(|k| most(k)[0].max(most(k)[1])).sum();
+                        2. * (turn.min(PI) / 2.).sin()
+                    };
+                    Stood {
+                        held: rig.held(tool, &then),
+                        since: [since(0..rig.work), since(rig.work..rig.turns.len())],
+                    }
+                })
+            }),
             leaning: rig.work < rig.turns.len(),
             turned: {
                 let most = |k: usize| rotary[0][k].abs().max(rotary[1][k].abs());
@@ -1104,32 +1103,41 @@ impl Loose {
             // whose words are the machine's axes.
             let unmeasured = untouched || c.lent[k] || stands && self.leaning;
             let measured = commanded && !c.lent_always[k];
+            // The tool swung on since its own length put the joint there.
+            let swung = self.leaning && measured && self.stood[k].is_some();
             let by = slide[k];
             let (work, gauge) = match &self.held {
                 Some([turned, spindle]) => {
                     let w = |own, straight| carried(turned, &self.work, k, own, straight);
                     let g = |own| carried(spindle, &self.gauge, k, own, 0.);
-                    // The part's error as it is turned now, the axis' as it
-                    // was then.
-                    let apart = self.stood[k].map_or([0.; 2], |then| {
-                        let one: [Vec3; 3] = std::array::from_fn(|j| {
-                            std::array::from_fn(|i| own * turned[j][i] + by * then[j][i])
-                        });
-                        carried(&one, &self.work, k, 1., 0.)
-                    });
+                    // What a body has of an error as it is turned now, and
+                    // the axis as it was then.
+                    let since = |j: usize, now: &[Vec3; 3], own: f64, range: &[Vec3; 2]| {
+                        self.stood[k].map_or([0.; 2], |then| {
+                            let one: [Vec3; 3] = std::array::from_fn(|n| {
+                                std::array::from_fn(|i| own * now[n][i] + by * then.held[j][n][i])
+                            });
+                            carried(&one, range, k, 1., 0.)
+                        })
+                    };
                     (
                         over(&[
                             (turns, w(by + own, 0.)),
                             (stands, w(own, by)),
                             (untouched, w(own, 0.)),
-                            (self.stood[k].is_some(), apart),
+                            (self.stood[k].is_some(), since(0, turned, own, &self.work)),
                         ]),
-                        over(&[(measured, g(by - tip)), (unmeasured, g(-tip))]),
+                        over(&[
+                            (measured, g(by - tip)),
+                            (unmeasured, g(-tip)),
+                            (swung, since(1, spindle, -tip, &self.gauge)),
+                        ]),
                     )
                 }
                 None => {
                     let (p, q) = (farthest(&self.work), farthest(&self.gauge));
                     let within = |r: f64| [-r, r];
+                    let since = |j: usize| self.stood[k].map_or(0., |then| then.since[j]);
                     (
                         over(&[
                             (turns, within((by + own).abs() * p)),
@@ -1138,11 +1146,15 @@ impl Loose {
                                 within(((by + own).abs() + own.abs() * self.turned) * p),
                             ),
                             (untouched, within(own.abs() * p)),
-                            (self.stood[k].is_some(), within((by.abs() + own.abs()) * p)),
+                            (
+                                self.stood[k].is_some(),
+                                within(((by + own).abs() + own.abs() * since(0)) * p),
+                            ),
                         ]),
                         over(&[
                             (measured, within((by - tip).abs() * q)),
                             (unmeasured, within(tip.abs() * q)),
+                            (swung, within(((by - tip).abs() + tip.abs() * since(1)) * q)),
                         ]),
                     )
                 }
@@ -1696,6 +1708,7 @@ impl Prepared {
             if from.rotary_rad == to.rotary_rad {
                 Command {
                     always: [false; 3],
+                    offset: [true; 3],
                     follows: Follows::Unknown,
                     ..Command::MACHINE
                 }
@@ -1917,6 +1930,68 @@ mod tests {
                 now,
             );
             same(lent, [[0., 0., -0.01], [0., 0., 0.03]], "lent");
+        }
+    }
+
+    /// A head that swung on since the tool's length put the axes there, by a
+    /// control that keeps the tip: the axes have the length's error as the
+    /// tool pointed then, and the tip as it points now.
+    #[test]
+    fn a_length_s_error_does_not_cancel_once_the_head_has_swung_on() {
+        let axis = [0., 1., 0.];
+        let rig = Rig {
+            turns: vec![Turn {
+                word: "B".into(),
+                side: Side::Head,
+                axis,
+                point: [0.; 3],
+                travel: None,
+                rate: 1.,
+            }],
+            work: 0,
+            slides: [[0.; 3], [1.; 3]],
+            place: Rigid::identity(),
+            gauge: [0.; 3],
+            tool: Rigid::identity(),
+            prepared: None,
+        };
+        let part = Role {
+            slide: [0.; 3],
+            workpiece: true,
+            tip: false,
+        };
+        let tool = Role {
+            slide: [1.; 3],
+            workpiece: false,
+            tip: true,
+        };
+        let put = Put::Turned {
+            rotary: [PI / 2., 0.],
+            follows: Follows::Workpiece,
+        };
+        for turning in [false, true] {
+            let from = if turning { PI / 2. } else { 0. };
+            let bound = Loose::new(
+                &rig,
+                &Rigid::identity(),
+                &[[from, 0.], [0.; 2]],
+                [[-1.; 3], [1.; 3]],
+                [[0., 0., -0.05], [0., 0., 0.05]],
+                [0.; 3],
+                Command::stands(&[[put; 3]; 2], &[[false; 3]; 2]),
+                false,
+            )
+            .between(part, tool);
+            for g in [-0.05, 0.05] {
+                let e = [0., 0., g];
+                let off = sub(rotate(axis, PI / 2., e), e);
+                for k in 0..3 {
+                    assert!(
+                        bound[0][k] <= off[k] + 1e-12 && bound[1][k] >= off[k] - 1e-12,
+                        "{bound:?} {off:?}"
+                    );
+                }
+            }
         }
     }
 }

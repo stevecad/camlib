@@ -717,28 +717,67 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             // The same tool, where it was.
             return Ok(());
         }
+        let mut way = None;
+        if let (Some(position), Some((old, at))) = (position, &before) {
+            // The control takes the old one to where it changes tools first,
+            // each axis at its own rate.
+            let off = self.job.offset(old)?;
+            let there = [position[0] + off[0], at[1], position[1] + off[1]];
+            let on_it = |e: String| {
+                format!(
+                    "{e} on the way to where the control changes tools: it takes {old:?} from radius {}, z {} to radius {}, z {} first, each axis at its own rate. Park the tools further from the work, or change them further from it",
+                    at[0], at[2], there[0], there[2]
+                )
+            };
+            let found = Found {
+                from: [at[0], at[2]],
+                within: None,
+            };
+            let places = found.region([there[0], there[2]]).map(|[r, z]| [z, r]);
+            self.shape_clear(&self.seen_along_y(old), &places, 0, true)
+                .map_err(on_it)?;
+            way = Some(there);
+        }
         self.found_clear(before.as_ref(), tool, again)?;
         let c = (!again && self.mode == SpindleMode::CAxis && self.c_known).then_some(self.c);
         let tip = self.tip;
-        if let (Some(position), Some((old, at))) = (position, &mut before) {
-            // The control takes the old one to where it changes tools.
-            let off = self.job.offset(old)?;
-            let there = [position[0] + off[0], at[1], position[1] + off[1]];
-            let path = LathePath::Line {
-                ends: [*at, there],
-                independent: true,
-            };
+        if let (Some(there), Some((old, at))) = (way, &mut before) {
+            let ends = [*at, there];
             let spindle = c.map_or(WorkSpindle::Any, |c| WorkSpindle::At([c; 2]));
             self.on_machine(|lathe, stock, made, cancel| {
-                lathe.check(old, &path, spindle, stock, true, made, cancel)
+                lathe.leave(old, ends, spindle, stock, made, cancel)
             })
             .map_err(|e| format!("on the way to the change's machine position: {e}"))?;
             *at = there;
         }
         self.on_machine(|lathe, stock, made, cancel| {
             let before = before.as_ref().map(|(t, at)| (t.as_str(), *at));
-            lathe.change(before, tool, tip, c, again, stock, made, cancel)
+            lathe.change(
+                before,
+                tool,
+                tip,
+                c,
+                way.is_some(),
+                again,
+                stock,
+                made,
+                cancel,
+            )
         })
+    }
+    /// A tool, turning or live, as convex pieces seen along Y, (z, r) about
+    /// its tip.
+    fn seen_along_y(&self, tool: &str) -> Vec<Vec<[f64; 2]>> {
+        if let Some(k) = self.job.live_tools.iter().position(|t| t.tool.id == tool) {
+            let live = &self.live_tools[k];
+            return (live.pieces.iter())
+                .map(|p| p.along_y(live.station))
+                .collect();
+        }
+        (self.lathe_tools.iter())
+            .find(|t| t.id == tool)
+            .map(|t| t.pieces.clone())
+            .unwrap_or_default()
     }
     /// The new tool from where the change finds its tip to where the program
     /// takes it, clear of the turned body, the chuck and the bodies about the
@@ -779,19 +818,7 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
         };
         let to = [self.tip[0], self.tip[2]];
         let places = found.region(to).map(|[r, z]| [z, r]);
-        let live = job.live_tools.iter().position(|t| t.tool.id == tool);
-        let seen: Vec<Vec<[f64; 2]>> = match live {
-            Some(k) => {
-                let tool = &self.live_tools[k];
-                (tool.pieces.iter())
-                    .map(|p| p.along_y(tool.station))
-                    .collect()
-            }
-            None => (self.lathe_tools.iter())
-                .find(|t| t.id == tool)
-                .map(|t| t.pieces.clone())
-                .unwrap_or_default(),
-        };
+        let seen = self.seen_along_y(tool);
         let Err(what) = self.shape_clear(&seen, &places, 0, true) else {
             return Ok(());
         };

@@ -9,8 +9,9 @@ use crate::{
     tool::PreparedAssembly,
 };
 
+use super::rotary::{Command, Follows};
 use again::Again;
-use carried::Carried;
+use carried::{Carried, Stands};
 
 const LIMIT: usize = 64 * 1024 * 1024;
 
@@ -25,11 +26,10 @@ struct Path {
     gauge: Vec3,
     speed: f64,
     dogleg: bool,
-    absolute: bool,
+    /// What each axis was put there by at its ends (`Stands::over`), and how
+    /// far it may be off along the way for more than the two calibrations.
+    command: Command,
     error: Vec3,
-    /// The machine axes that the length of another tool than the active one
-    /// put where the path starts; `error` has how far that one may be off.
-    lent: [bool; 3],
     /// For a decoded move, the machine axes still at a declared machine-axis
     /// position at its start, and those still there for the rest of it
     /// (`travel::curve_calibrated_exact`); the travel rule holds them
@@ -38,7 +38,10 @@ struct Path {
     exact_rest: [Option<f64>; 3],
 }
 impl Path {
-    fn absolute(from: Vec3, to: Vec3, dogleg: bool) -> Self {
+    /// A route of the axes that stand as the first of `ends` has it, and
+    /// then as the other.
+    fn route(from: Vec3, to: Vec3, dogleg: bool, ends: &[Stands; 2]) -> Self {
+        let (command, error) = Stands::over(ends);
         Self {
             from,
             to,
@@ -48,9 +51,8 @@ impl Path {
             gauge: [0.; 3],
             speed: sub(to, from).into_iter().map(f64::abs).sum(),
             dogleg,
-            absolute: true,
-            error: [0.; 3],
-            lent: [false; 3],
+            command,
+            error,
             exact_start: [None; 3],
             exact_rest: [None; 3],
         }
@@ -94,6 +96,10 @@ pub struct Session {
     /// block has commanded it in work coordinates since: `None` once one may
     /// have (see `Session::chunk`).
     exact: [Option<f64>; 3],
+    /// What put each machine axis where it stands, and so what its place
+    /// carries of the calibrations' errors: a machine position where `exact`
+    /// has one, else the work offset and a tool's length.
+    how: Stands,
     /// The bound post's axis word addresses (`Dialect.axes`) and whether
     /// parentheses are comments, to find which axes a posted block commands.
     /// `None` when the definition does not state them: then every block is
@@ -329,6 +335,7 @@ impl Session {
         let mut s = Self {
             axes: model.initial_axes_mm,
             exact: model.initial_axes_mm.map(Some),
+            how: Stands::MACHINE,
             axis_letters,
             parentheses_comments,
             cycle_axes: None,
@@ -373,6 +380,7 @@ impl Session {
         s.check_route(
             s.axes,
             false,
+            Stands::MACHINE,
             Attribution {
                 route: Some("initial_pose".into()),
                 ..Default::default()
@@ -434,6 +442,7 @@ impl Session {
         }
         next.report.findings.extend(found.findings);
         next.exact = self.exact;
+        next.how = self.how;
         next.last_event = self.last_event;
         *self = next;
         Ok(())
@@ -464,19 +473,23 @@ impl Session {
             std::array::from_fn(|k| axes[k].max_mm + slack),
         )
     }
-    /// A straight route of the linear axes between declared machine
-    /// positions.
+    /// A straight route of the linear axes from where they stand to `to`,
+    /// which leaves them as `goal` says: a declared machine position is one
+    /// exactly, and the place it sets out from may be one the work offset
+    /// and a tool's length put them at.
     fn check_route(
         &mut self,
         to: Vec3,
         dogleg: bool,
+        goal: Stands,
         at: Attribution,
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
         if self.carried.is_some() {
-            return self.carried_route(to, dogleg, None, &at, cancel);
+            return self.carried_route(to, dogleg, None, goal, &at, cancel);
         }
-        self.check_path(&Path::absolute(self.axes, to, dogleg), at, false, cancel)
+        let path = Path::route(self.axes, to, dogleg, &[self.how, goal]);
+        self.check_path(&path, at, false, cancel)
     }
     fn bodies(&self) -> Result<Vec<Placed>, String> {
         let mut bodies = self.prepared.state(self.active.as_deref().unwrap_or(""))?;
@@ -526,16 +539,6 @@ impl Session {
         let diff = sub(b.coefficients, a.coefficients);
         let w = f64::from(b.workpiece) - f64::from(a.workpiece);
         let tip = f64::from(b.tip) - f64::from(a.tip);
-        let cw = if path.absolute {
-            [w; 3]
-        } else {
-            add(diff, [w; 3])
-        };
-        let cg = if path.absolute {
-            [-tip; 3]
-        } else {
-            sub(diff, [tip; 3])
-        };
         let range = [
             self.prepared.model.work_error_min_mm,
             self.prepared.model.work_error_max_mm,
@@ -544,26 +547,32 @@ impl Session {
             Some(t) => gauge_error(self.calibration(t)?),
             None => [[0.; 3]; 2],
         };
-        // An axis no block has commanded yet stands at a machine position,
-        // which the two errors have no part in: nothing cancels on it.
-        // Where another tool's length has it, this one's cancels nothing
-        // either.
-        let exact = path.exact_start.map(|e| e.is_some());
-        let unmeasured: [bool; 3] = std::array::from_fn(|k| exact[k] || path.lent[k]);
-        let still = |on: [bool; 3], commanded: Vec3, own: f64| {
-            std::array::from_fn(|k| if on[k] { own } else { commanded[k] })
-        };
-        let (a, b) = (
-            interval_add(interval_scaled(cw, range), interval_scaled(cg, gauge)),
-            interval_add(
-                interval_scaled(still(exact, cw, w), range),
-                interval_scaled(still(unmeasured, cg, -tip), gauge),
-            ),
-        );
-        let e: [Vec3; 2] = [
-            std::array::from_fn(|k| a[0][k].min(b[0][k])),
-            std::array::from_fn(|k| a[1][k].max(b[1][k])),
-        ];
+        // An axis a block sent to a work position carries both errors, and
+        // they cancel on what else carries them. One at a machine position
+        // carries neither, and one another tool's length put there nothing
+        // of this one's.
+        let c = &path.command;
+        let e: [[f64; 2]; 3] = std::array::from_fn(|k| {
+            let scaled = |by: f64, range: &[Vec3; 2]| {
+                let ends = range.map(|v| by * v[k]);
+                [ends[0].min(ends[1]), ends[0].max(ends[1])]
+            };
+            let own = !(c.always[k] || c.lent_always[k]);
+            [
+                (own, diff[k] + w, diff[k] - tip),
+                (c.exact[k], w, -tip),
+                (c.lent[k], diff[k] + w, -tip),
+            ]
+            .into_iter()
+            .filter(|(may, ..)| *may)
+            .map(|(_, work, length)| {
+                let (work, length) = (scaled(work, &range), scaled(length, &gauge));
+                [work[0] + length[0], work[1] + length[1]]
+            })
+            .reduce(super::rotary::hull)
+            .unwrap_or([0.; 2])
+        });
+        let e: [Vec3; 2] = std::array::from_fn(|s| std::array::from_fn(|k| e[k][s]));
         let p = std::array::from_fn(|k| diff[k].abs() * path.error[k]);
         Ok([sub(e[0], p), add(e[1], p)])
     }
@@ -1015,6 +1024,8 @@ impl Session {
     ) -> Result<(), String> {
         if !(self.failed || self.finished) {
             self.exact = [None; 3];
+            let how = self.how.sent([true; 3], &[None; 3], Follows::Unknown);
+            self.how.put = how.put;
             self.cycle_axes = None;
             // Nor what they name on a second run.
             self.again = None;
@@ -1100,6 +1111,11 @@ impl Session {
                 left = true;
             }
         }
+        let follows = self
+            .carried
+            .as_ref()
+            .map_or(Follows::Unknown, Carried::follows);
+        self.how = self.how.sent(moved, &[None; 3], follows);
         if left && check {
             let mut budget = Budget {
                 remaining: self.prepared.model.options.max_axis_tests,
@@ -1353,6 +1369,8 @@ impl Session {
         let exact_start = self.exact;
         let exact_rest: [Option<f64>; 3] =
             std::array::from_fn(|k| exact_start[k].filter(|_| !moved[k]));
+        let goal = self.how.sent(moved, &[None; 3], Follows::Unknown);
+        let (command, apart) = Stands::over(&[self.how, goal]);
         if self.active.as_deref() != Some(&motion.tool) {
             return Err("decoded motion has no matching active machine tool".into());
         }
@@ -1376,7 +1394,7 @@ impl Session {
         }
         let error = crate::verification::path_error(&motion, m.options.tolerance_mm);
         let b = curve.bounds();
-        let coordinate_error = std::array::from_fn(|k| {
+        let coordinate_error: Vec3 = std::array::from_fn(|k| {
             // A stationary commanded coordinate is exact, including a lathe's
             // fixed Y. Endpoint/circle tolerance cannot invent motion on it.
             let row = [
@@ -1413,9 +1431,8 @@ impl Session {
             frame: m.work_to_machine.clone(),
             gauge: g,
             dogleg,
-            absolute: false,
-            error: coordinate_error,
-            lent: [false; 3],
+            command,
+            error: add(coordinate_error, apart),
             exact_start,
             exact_rest,
         };
@@ -1460,6 +1477,7 @@ impl Session {
         }
         self.axes = to;
         self.exact = exact_rest;
+        self.how = goal;
         self.report.decoded_motions += 1;
         Ok(())
     }
@@ -1472,21 +1490,9 @@ impl Session {
         for p in points {
             let to = std::array::from_fn(|k| p[k].unwrap_or(self.axes[k]));
             let dogleg = self.prepared.model.rapid_mode == RapidMode::AxisIndependent;
-            // On a second run it may set out from work positions.
-            let ends = (self.carried.as_ref())
-                .and_then(Carried::stood)
-                .map(|now| [now, now.sent(p.map(|v| v.is_some()), p, Default::default())]);
-            if let Some(c) = &mut self.carried {
-                c.follow_words(ends);
-            }
-            let checked = self.check_route(to, dogleg, at.clone(), cancel);
-            if let Some(c) = &mut self.carried {
-                c.follow_words(None);
-                if let Some([_, there]) = ends {
-                    c.stand(there);
-                }
-            }
-            checked?;
+            let goal = self.how.sent(p.map(|v| v.is_some()), p, Follows::Unknown);
+            self.check_route(to, dogleg, goal, at.clone(), cancel)?;
+            self.how = goal;
             self.axes = to;
             // A declared waypoint puts an axis at that machine position; an
             // axis it retains stays as it was.
@@ -1502,7 +1508,8 @@ impl Session {
     /// stands, which leaves it in the spindle: its waypoints, and the index
     /// envelope where the tool is changed. `again`: on a second run, whose
     /// envelope is declared for the change the program begins with, not for
-    /// the tool it ends with. That tool is examined itself, where it goes.
+    /// the tool it ends with. A mill's is examined itself, where it goes; a
+    /// lathe's swings away with the turret, in the envelope of its own change.
     fn mount(
         &mut self,
         tool: &str,
@@ -1526,8 +1533,19 @@ impl Session {
         };
         let mut bodies = self.bodies()?;
         bodies.retain(|b| !r.replaces.contains(&b.id));
-        let shapes = r
-            .index_envelopes
+        let mut envelopes = r.index_envelopes.clone();
+        if again
+            && self.replay.manifest().turning.is_some()
+            && let Some(last) = self.active.as_ref()
+            && let Some(own) = self.prepared.model.tool_change_routes.get(last)
+        {
+            for solid in &own.index_envelopes {
+                if !envelopes.contains(solid) {
+                    envelopes.push(solid.clone());
+                }
+            }
+        }
+        let shapes = envelopes
             .iter()
             .map(|s| s.prepare(self.prepared.model.options.tolerance_mm, &mut work))
             .collect::<Result<Vec<_>, _>>()?;
@@ -1600,13 +1618,13 @@ impl Session {
         }
         retained.push(envelope);
         if self.carried.is_some() {
-            self.carried_route(self.axes, false, Some(retained), at, cancel)?;
+            self.carried_route(self.axes, false, Some(retained), self.how, at, cancel)?;
         } else {
-            let path = Path::absolute(self.axes, self.axes, false);
+            let path = Path::route(self.axes, self.axes, false, &[self.how; 2]);
             self.check_bodies(&retained, &path, at, false, &mut work)?;
         }
         self.active = Some(tool.into());
-        self.lend(saved.as_deref())?;
+        self.lend(saved.as_deref(), tool)?;
         at.route = Some(format!("tool_change:{tool}:after_index"));
         self.waypoints(&r.after_index_mm, at, cancel)
     }
@@ -1633,7 +1651,7 @@ impl Session {
         }) {
             return Err("decoded change differs from bound stock-replay tool-change pose".into());
         }
-        self.check_route(self.axes, false, at, cancel)?;
+        self.check_route(self.axes, false, self.how, at, cancel)?;
         self.report.tool_changes += 1;
         Ok(())
     }

@@ -1524,3 +1524,84 @@ fn a_second_run_on_a_turned_table_is_off_by_what_the_offset_does() {
     assert_eq!(status(PI, Some(false), 0.19), Status::Uncertain);
     assert_eq!(status(PI, None, 0.19), Status::Uncertain);
 }
+
+/// The first run's own change on a table at 90 degrees, with the offset known
+/// to 0.05 in Y. The words put the axes at X-19 before it, and the route goes
+/// over to X20 and back level. The part's error is turned onto Z. The axes'
+/// is still along Y where the control leaves the offset standing: a clamp on
+/// the part beside the holder (radius 3) is as near as that. Where the
+/// control turns it the axes are off along Z with the part, and a post of the
+/// machine under the tool is as near as that.
+#[test]
+fn a_change_s_route_on_a_turned_table_starts_where_the_words_put_the_axes() {
+    let found = |turns: Option<bool>, id: &str, gap: f64| {
+        let clamp = if id == "clamp" {
+            // Machine Y 3 + gap to 8, Z 48 to 52.
+            let solid = cube([-2., -52., 3. + gap], [2., -48., 8.]);
+            body("clamp", "fixture", Mount::Workpiece, solid)
+        } else {
+            let solid = cube([-2., -2., 20.], [2., 2., 35. - gap]);
+            body("post", "fixture", Mount::Fixed, solid)
+        };
+        let mut m = trunnion(FRAC_PI_2, vec![clamp]);
+        m.options.spatial_resolution_mm = 0.002;
+        (m.work_error_min_mm, m.work_error_max_mm) = ([0., -0.05, 0.], [0., 0.05, 0.]);
+        let start = [-20., 0., 35.];
+        m.initial_axes_mm = [-20., 0., 60.];
+        let route = m.tool_change_routes.get_mut("t1").unwrap();
+        route.before_index_mm = vec![[Some(20.), None, None]];
+        route.after_index_mm = vec![[Some(-19.), None, None]];
+        let there = [-19., 0., 35.];
+        let change = Event::ToolChange {
+            tool: "t1".into(),
+            number: 1,
+            length_register: 1,
+            position_after_mm: there,
+        };
+        // The setup's frame is upright on the machine.
+        let frame = on_its_side();
+        let mut s = session(&m, &frame, start).unwrap();
+        let blocks = vec![
+            told(1, "G0 X-19 Y0 Z35", start, there, turns, None),
+            posted(2, "T1 M6", None, vec![change], None, None),
+        ];
+        // Without its letters every block is one that names every axis: the
+        // change's own is read before it goes.
+        read(&mut s, blocks).unwrap();
+        let r = s.finish(1, &NEVER).unwrap();
+        let on_route = |f: &&Finding| {
+            f.route.as_ref().is_some_and(|r| r.starts_with("tool_change"))
+        };
+        let found: Vec<_> = r.findings.iter().filter(on_route).cloned().collect();
+        assert!(found.iter().all(|f| f.bodies.contains(&id.to_string())), "{found:?}");
+        !found.is_empty()
+    };
+    let (stands, turned) = (Some(false), Some(true));
+    assert!(found(stands, "clamp", 0.04));
+    assert!(!found(stands, "clamp", 0.06));
+    assert!(!found(turned, "clamp", 0.01));
+    assert!(found(turned, "post", 0.04));
+    assert!(!found(turned, "post", 0.06));
+    assert!(!found(stands, "post", 0.01));
+    // Not known: either.
+    assert!(found(None, "clamp", 0.04) && found(None, "post", 0.04));
+    assert!(!found(None, "clamp", 0.06) && !found(None, "post", 0.06));
+}
+
+/// A move between two turned places of the job ends at work positions: with
+/// the table at 180 degrees and the offset known to 0.1, the tool may be 0.2
+/// from its place beside a clamp.
+#[test]
+fn a_joint_move_on_a_turned_table_carries_the_offset_s_error_twice() {
+    let beside = |gap: f64| {
+        // The holder (radius 3) goes by it at machine Z 48 to 52.
+        let clamp = cube([-2., -8., -52.], [2., -3. - gap, -48.]);
+        let mut m = trunnion(PI, vec![body("clamp", "fixture", Mount::Workpiece, clamp)]);
+        m.work_error_min_mm = [0., -0.1, 0.];
+        m.work_error_max_mm = [0., 0.1, 0.];
+        let level = |x: f64| at([x, 0., 60.], [PI, 0.]);
+        clear(&turn(&m, level(-20.), level(20.), None))
+    };
+    assert!(!beside(0.15));
+    assert!(beside(0.21));
+}

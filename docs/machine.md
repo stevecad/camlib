@@ -115,6 +115,12 @@ but does not prove that the intermediate indexing mechanism stays inside the
 envelope. Camlib does not infer it from sampled rotary positions. The declared
 route must finish at the independently decoded tool-change tip/gauge pose.
 
+A waypoint puts its axis exactly there. An axis a route keeps, and every axis where
+the route begins, stands where the program's last words put it: off by the work
+offset's error, turned or not as 6.4 of [multi-axis.md](multi-axis.md) has it, and
+by the length of the tool that was at work. That length still counts once the next
+tool is in its place, until a block names the axis.
+
 Milling tool/holder outer enclosures come from the existing `ToolAssembly`;
 `body_solids` must be empty (a holder given as a model reaches the assembly as
 its swept envelope: `camlib.tools.holder_sections_from_mesh`). Native turning
@@ -297,7 +303,9 @@ with that run's last tool, and the stock is the one the program began with:
   stand there.
 - The change to the first tool runs over its declared route from there. Its index
   envelope is examined where it is changed. The envelope of the first change need
-  not hold the program's last tool: that one is examined itself, on its way there.
+  not hold the program's last tool: that one is examined itself, on its way there. On
+  a lathe it swings away with the turret, so the envelope of its own change is
+  examined there too.
 - Every opening block runs from where the machine stands to the axes it names. All
   body pairs are examined over it like a route between machine positions, in the
   whole box of its ends with `rapid_mode="axis_independent"`. The tool is held to

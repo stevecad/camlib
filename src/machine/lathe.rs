@@ -18,8 +18,8 @@ use super::{
     gauge, gauge_error,
     geometry::{Budget, Shape, add, sub},
     rotary::{
-        Command, Follows, Loose, Meeting, Query, Rig, Rigid, Role, STILL_MM, StockTree, Target,
-        Track, along, measures, norm, place_of,
+        Command, Follows, Loose, Meeting, Put, Query, Rig, Rigid, Role, STILL_MM, StockTree,
+        Target, Track, along, measures, norm, place_of,
     },
 };
 use crate::{
@@ -87,6 +87,32 @@ pub(crate) enum LathePath<'a> {
     Curve(&'a PreparedCurve),
 }
 
+/// To a work position. The spindle's axis is the part's: the offset's error
+/// along it does not turn, and there is none across it.
+const WORK: Put = Put::Offset(Follows::Workpiece);
+/// How well the slides' places are known over a move.
+struct Known {
+    command: Command,
+    /// How far another tool's offset may have each off for its own.
+    apart: Vec3,
+}
+impl Known {
+    /// From one place to another, each put there as said.
+    fn moved(put: &[Put; 2]) -> Self {
+        Self::lent(put, [None; 2])
+    }
+    /// The same, where the offset with this `error` of another tool than the
+    /// one at work has the slides at one end or both.
+    fn lent(put: &[Put; 2], error: [Option<[Vec3; 2]>; 2]) -> Self {
+        let lent = error.map(|e| [e.is_some(); 3]);
+        Self {
+            command: Command::stands(&put.map(|p| [p; 3]), &lent),
+            apart: std::array::from_fn(|k| {
+                (error.iter().flatten().flatten()).fold(0., |most: f64, e| most.max(e[k].abs()))
+            }),
+        }
+    }
+}
 struct Station {
     id: String,
     gauge: Vec3,
@@ -446,6 +472,39 @@ impl Lathe {
         made: u64,
         cancel: &C,
     ) -> Result<(), String> {
+        let known = Known::moved(&[WORK; 2]);
+        self.run(tool, path, spindle, stock, on_stock, known, made, cancel)
+    }
+    /// The control takes the turret from where `tool` was parked to a machine
+    /// position, `ends` being the tool's tips, each axis at its own rate.
+    pub fn leave<C: CancelSignal>(
+        &mut self,
+        tool: &str,
+        ends: [Vec3; 2],
+        spindle: WorkSpindle,
+        stock: LatheStock<'_>,
+        made: u64,
+        cancel: &C,
+    ) -> Result<(), String> {
+        let path = LathePath::Line {
+            ends,
+            independent: true,
+        };
+        let known = Known::moved(&[WORK, Put::Machine]);
+        self.run(tool, &path, spindle, stock, true, known, made, cancel)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn run<C: CancelSignal>(
+        &mut self,
+        tool: &str,
+        path: &LathePath<'_>,
+        spindle: WorkSpindle,
+        stock: LatheStock<'_>,
+        on_stock: bool,
+        known: Known,
+        made: u64,
+        cancel: &C,
+    ) -> Result<(), String> {
         let k = self.station(tool)?;
         let [c0, c1] = match spindle {
             WorkSpindle::At(c) => c,
@@ -483,6 +542,7 @@ impl Lathe {
             matches!(spindle, WorkSpindle::Any),
             stock,
             on_stock,
+            known,
             made,
             cancel,
         )
@@ -492,8 +552,13 @@ impl Lathe {
     /// whichever way it turns, and the new tool's tip then brought to `tip`,
     /// from where its own offset has put it. `from`: the tool before it and
     /// its tip; none at the start, where the model says how the machine
-    /// stands. `again`: at the start of a second run, where the program's
-    /// last tool was put away.
+    /// stands. `placed`: the control took the turret to a machine position
+    /// for it. `again`: at the start of a second run, where the program's last
+    /// tool was put away.
+    ///
+    /// What put the axes there counts: a machine position, which the work
+    /// offset has no part in, or the words of the tool before it, whose own
+    /// offset's error is then not the new one's.
     #[allow(clippy::too_many_arguments)]
     pub fn change<C: CancelSignal>(
         &mut self,
@@ -501,6 +566,7 @@ impl Lathe {
         to: &str,
         tip: Vec3,
         c: Option<f64>,
+        placed: bool,
         again: bool,
         stock: LatheStock<'_>,
         made: u64,
@@ -539,6 +605,14 @@ impl Lathe {
             }
             (None, None) => start,
         };
+        let put = if placed || from.is_none() {
+            Put::Machine
+        } else {
+            WORK
+        };
+        let lent = before
+            .filter(|j| *j != k && put != Put::Machine)
+            .map(|j| self.stations[j].error);
         if self.turret && before != Some(k) {
             let here = Joints {
                 linear_mm: stands,
@@ -552,6 +626,7 @@ impl Lathe {
                 any,
                 stock,
                 true,
+                Known::lent(&[put; 2], [lent; 2]),
                 made,
                 cancel,
             )
@@ -573,6 +648,7 @@ impl Lathe {
             any,
             stock,
             true,
+            Known::lent(&[put, WORK], [lent, None]),
             made,
             cancel,
         )
@@ -591,6 +667,7 @@ impl Lathe {
         any: bool,
         stock: LatheStock<'_>,
         on_stock: bool,
+        known: Known,
         made: u64,
         cancel: &C,
     ) -> Result<(), String> {
@@ -618,10 +695,8 @@ impl Lathe {
             &rotary,
             [m.work_error_min_mm, m.work_error_max_mm],
             active.map_or([[0.; 3]; 2], |k| stations[k].error),
-            [0.; 3],
-            // The spindle's axis is the part's: its error along it does not
-            // turn, and there is none across it.
-            Command::work(Follows::Workpiece),
+            known.apart,
+            known.command,
             !track.certain(),
         );
         if any || active.is_none() {
