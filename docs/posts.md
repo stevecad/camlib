@@ -659,7 +659,9 @@ The decoded program is held to the same rule: where a word would have been
 safe, a program whose tool first comes down over an X or Y no earlier block has
 named is refused. A start that no word says (10 mm in inches is `X0.3937`,
 9.99998 mm) is read where its words put it, within half a step of the output
-(`GCodeDecoder.stand_where_named`).
+(`GCodeDecoder.stand_where_named`). The machine check has it where the machine
+is declared to stand until a block names it, and follows the half step the block
+then moves it.
 
 A lathe has no such choice to make: after its first tool is in place X and Z go
 to the start by their words, always. Run again, the change finds the turret

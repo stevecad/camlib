@@ -1469,3 +1469,114 @@ fn an_end_above_everything_is_asked_for_only_where_the_spindle_reaches_it() {
     assert!(text.contains("travel ends below"), "{text}");
     assert!(text.contains("xy_mm=(120, 105)"), "{text}");
 }
+/// The first moves of a program in inches at four decimals whose setup starts
+/// at X 1, Y 2 (its words X0.0394 Y0.0787: 1.00076, 1.99898 mm), as decoded:
+/// the change to t1, the block that names X and Y, and the way down.
+fn in_inches(m: Model, start: Vec3, names: &str) -> Result<Report, String> {
+    let mut definition = definition(&m);
+    definition["machine"]["output_units"] = json!("inch");
+    definition["machine"]["decimals"] = json!(4);
+    definition["machine"]["dialect"] = json!({
+        "axes": ["X", "Y", "Z"], "parentheses_comments": true, "x_diameter": false,
+        "tool_change": "m6",
+        "commands": [{"effect": "rapid", "code": "G0"}, {"effect": "linear", "code": "G1"}],
+    });
+    let mut stock = manifest();
+    stock.initial_position_mm = start;
+    let line = |number: usize, event_index: Option<usize>, text: &str| camlib::post::Line {
+        number,
+        event_index,
+        operation: None,
+        motion_id: None,
+        text: text.into(),
+        holds_axes: false,
+    };
+    let check = |event_index: usize, number: usize, motion, effects| camlib::post::Checked {
+        event_index,
+        line_interval: [number; 2],
+        motion,
+        deviation_bound_mm: None,
+        control_effects: effects,
+        cycle_event_index: None,
+        opens_cycle: false,
+        seconds: None,
+        axis_move: None,
+        machine_mm: None,
+        offset_turns: None,
+    };
+    let change = Event::ToolChange {
+        tool: "t1".into(),
+        number: 1,
+        length_register: 1,
+        position_after_mm: start,
+    };
+    let down = Motion {
+        id: 1,
+        operation: "down".into(),
+        tool: "t1".into(),
+        kind: MoveKind::Rapid,
+        curve: Curve::Line {
+            start,
+            end: [start[0], start[1], 20.32],
+        },
+        feed_mm_min: None,
+        axis: Default::default(),
+    };
+    let lines = [
+        line(1, Some(0), "T1 M6"),
+        line(2, None, names),
+        line(3, Some(1), "G0 Z0.8"),
+    ];
+    let checked = [
+        check(0, 1, None, Some(vec![change])),
+        check(1, 3, Some(down), None),
+    ];
+    let mut s = Session::new(m, stock, &definition, &NEVER)?;
+    s.chunk(&lines, &checked, &NEVER)?;
+    s.finish(1, &NEVER).cloned()
+}
+#[test]
+fn a_start_no_word_says_exactly_is_where_it_was_declared_until_a_block_names_it() {
+    let words = [0.0394 * 25.4, 0.0787 * 25.4, 35.];
+    let names = "G0 X0.0394 Y0.0787";
+    let mut m = model();
+    m.initial_axes_mm = [1., 2., 60.];
+    for tool in [Some("t1".to_string()), None] {
+        m.initial_tool = tool;
+        let report = in_inches(m.clone(), words, names).unwrap();
+        assert!(report.complete);
+        assert_eq!((report.decoded_motions, report.tool_changes), (1, 1));
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+        // An axis no block names stays there: it is on its way down where it
+        // was declared.
+        assert!(in_inches(m.clone(), words, "(start)").is_ok());
+        // Farther than half a step it is another place, as in millimetres:
+        // 0.00127 mm, and X 1.003 is 0.0022 off.
+        let mut far = m.clone();
+        far.initial_axes_mm[0] = 1.003;
+        assert!(in_inches(far, words, names).is_err());
+        // And so is a height no word was read for.
+        let mut low = m.clone();
+        low.initial_axes_mm[2] = 60.001;
+        assert!(in_inches(low, words, names).is_err());
+    }
+    // The head's side is at X 0 where the machine stands and at 0.00076 where
+    // the word sends it. A guard up to X 0.0004 beside it is in its way there.
+    fixture(&mut m, [-4., -4., 62.], [0.0004, 8., 68.]);
+    let report = in_inches(m.clone(), words, names).unwrap();
+    assert_eq!(report.status, Status::Violation);
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.bodies.contains(&"clamp".into())),
+        "{:?}",
+        report.findings
+    );
+    // One on the other side is met where the word sends it.
+    let mut after = model();
+    after.initial_axes_mm = [1., 2., 60.];
+    fixture(&mut after, [2.0004, -4., 62.], [6., 8., 68.]);
+    let report = in_inches(after, words, names).unwrap();
+    assert_eq!(report.status, Status::Violation);
+}

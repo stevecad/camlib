@@ -1788,6 +1788,12 @@ impl StreamProducer {
         }
         Ok(self.state.position)
     }
+    /// The program's first tool stands where its own words put it: an X or Y
+    /// they do not say exactly is half a step of the output off the declared
+    /// pose (`GCodeDecoder.stand_where_named`), which the caller has checked.
+    pub(crate) fn stand_at(&mut self, tip: Vec3) {
+        self.state.position = tip;
+    }
     fn gauge_length(&self, tool: &str) -> Result<f64, String> {
         self.state
             .manifest
