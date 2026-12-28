@@ -492,7 +492,6 @@ class MachineLatheAndPersistenceTest(unittest.TestCase):
         self.assertEqual(report['status'], 'violation', report)
         self.assertTrue(any(set(f['bodies']) == {'other', 'tailstock'} for f in report['findings']))
 
-
     def test_a_lathe_run_again_takes_its_slide_to_the_start(self):
         # The second tool is 3 further in and 12 further toward the chuck than the first. Parked at the start (radius
         # 30, z 20) it leaves the reference point at X52 Z72, and the first tool's is at X55 Z60 there. The first
