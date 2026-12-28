@@ -121,6 +121,49 @@ class FlowCurves(unittest.TestCase):
                 self.assertAlmostEqual(math.hypot(p[0], p[1]), 8)
                 self.assertLessEqual(math.dist(p, q), 0.5)
 
+    def test_lines_along_a_face_that_closes_go_all_the_way_round(self):
+        import cadquery as cq
+
+        def cone(turn=360):
+            return cq.Workplane(obj=cq.Solid.makeCone(8, 4, 20, angleDegrees=turn)).faces("%CONE").val()
+
+        cylinder = cq.Workplane("XY").cylinder(20, 8).faces("%CYLINDER").val()
+        # A chord of 3 mm on the radius of 8 turns 2 asin(3 / 16) = 21.61 degrees: 16 of them and one of 14.2.
+        # Across a slot of 10 degrees (a chord of 1.39 mm) the first line and the last are near each other too: both
+        # edges of an open face are cut, 350 / 21.61 is 16 steps and a rest.
+        for name, face, length, count in (
+            ("cylinder", cylinder, 20, 17),
+            ("cone", cone(), math.hypot(20, 4), 17),
+            ("slit cone", cone(350), math.hypot(20, 4), 18),
+        ):
+            with self.subTest(name):
+                curves = camlib.flow_curves(face, stepover_mm=3, along="v", sample_mm=0.5)
+                self.assertEqual(len(curves), count)
+                turns = []
+                for c in curves:
+                    low = min(c.points_mm, key=lambda p: p[2])
+                    self.assertAlmostEqual(math.hypot(low[0], low[1]), 8)
+                    self.assertAlmostEqual(math.dist(c.points_mm[0], c.points_mm[-1]), length)
+                    turns.append(math.degrees(math.atan2(low[1], low[0])) % 360)
+                turns.sort()
+                steps = [b - a for a, b in zip(turns, turns[1:] + [turns[0] + 360])]
+                # None twice, none farther apart than the step.
+                self.assertGreater(min(steps), 1)
+                self.assertLessEqual(max(steps), 2 * math.degrees(math.asin(3 / 16)) + 1e-6)
+
+        # A step wider than the face: a line on either side.
+        curves = camlib.flow_curves(cylinder, stepover_mm=40, along="v", sample_mm=0.5)
+        self.assertEqual(len(curves), 2)
+        self.assertAlmostEqual(math.dist(curves[0].points_mm[0], curves[1].points_mm[0]), 16)
+
+        # The other way: rings up the cone's side, 20.396 mm along it at 3 mm at most.
+        rings = camlib.flow_curves(cone(), stepover_mm=3, along="u", sample_mm=0.5)
+        self.assertEqual(len(rings), 8)
+        for ring in rings:
+            for p in ring.points_mm:
+                self.assertAlmostEqual(p[2], ring.points_mm[0][2])
+                self.assertAlmostEqual(math.hypot(p[0], p[1]), 8 - p[2] / 5)
+
 
 class Runs(unittest.TestCase):
     def test_a_dome_is_finished_with_the_tool_leading(self):

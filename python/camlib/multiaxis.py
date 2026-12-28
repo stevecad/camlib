@@ -240,7 +240,10 @@ def flow_curves(face, *, stepover_mm, along="u", sample_mm=0.25):
 
     ``sample_mm`` is the most the points of a line are apart: fine enough that the lines between them stay within the
     operation's ``path_error_mm`` seen square to the face. The face must be whole between its parameter bounds (not
-    trimmed inside them): a line over a hole is not on the surface, and the operation refuses it."""
+    trimmed inside them): a line over a hole is not on the surface, and the operation refuses it.
+
+    On a face that closes on itself (a full cylinder, cone or tube) lines that run lengthwise go all the way round it,
+    the one on its seam once."""
     if along not in ("u", "v"):
         raise ValueError('along must be "u" or "v"')
     if not (math.isfinite(stepover_mm) and stepover_mm > 0 and math.isfinite(sample_mm) and sample_mm > 0):
@@ -272,7 +275,10 @@ def flow_curves(face, *, stepover_mm, along="u", sample_mm=0.25):
     lines, t = [line(v0, n)], v0
     last = line(v1, n)
     while t < v1:
-        if gap(lines[-1], last) <= stepover_mm:
+        # Near the last line means near everything on the way to it: on a face that goes round, the line beside the
+        # last one across the seam is the first, with the whole face still between them.
+        way = [line(t + (v1 - t) * k / 4, n) for k in (1, 2, 3)] + [last]
+        if all(gap(lines[-1], other) <= stepover_mm for other in way):
             lines.append(last)
             break
         low, high = t, v1
@@ -286,6 +292,9 @@ def flow_curves(face, *, stepover_mm, along="u", sample_mm=0.25):
             raise ValueError("the face's lines cannot be laid out at this stepover (a degenerate parameter)")
         t = low
         lines.append(line(t, n))
+    if gap(lines[0], last) <= 1e-6 and gap(lines[0], line((v0 + v1) / 2, n)) > 1e-6:
+        # The face closes: its last line is its first. One line alone would leave the far side out.
+        lines = lines[:-1] if len(lines) > 2 else [lines[0], line((v0 + v1) / 2, n)]
     # A line shrunk to a point (a pole) is no pass.
     return tuple(ContactCurve(points) for points in lines if math.fsum(map(math.dist, points, points[1:])) > 1e-6)
 
