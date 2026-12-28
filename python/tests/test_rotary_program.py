@@ -792,12 +792,19 @@ class Records(unittest.TestCase):
             [(program('lean', WorkFrame(), moves, start=(0, 0, 0)), RotarySetup(start_rotary_deg=(0, 0)))],
             lathe_or_mill(trunnion(), words()),
         )
-        read = [e.axis for e in done.setups[0]['events'] if isinstance(e, Motion) and isinstance(e.axis, AxisJoints)]
-        angles = [[math.degrees(v) for v in axis.to_rad] for axis in read]
+        motions = [e for e in done.setups[0]['events'] if isinstance(e, Motion) and isinstance(e.axis, AxisJoints)]
+        angles = [[math.degrees(v) for v in e.axis.to_rad] for e in motions]
         self.assertGreater(min(a for a, _ in angles), -0.01)
         self.assertAlmostEqual(angles[-1][0], 40, delta=0.01)
         self.assertAlmostEqual(abs(math.remainder(angles[-1][1], 360)), 180, delta=0.01)
-        self.assertEqual(done.report['repositions'], 1)
+        # The table goes half way round once, before anything is cut: the tip stands still, and no later block turns it back.
+        turn, cuts = angles[:-400], angles[-400:]
+        self.assertEqual(done.report['repositions'], len(turn))
+        self.assertLess(max(abs(a) for a, _ in turn), 0.01)
+        steps = [c - before for (_, before), (_, c) in zip([(0, 0), *turn], turn)]
+        self.assertTrue(all(step < 0 for step in steps) or all(step > 0 for step in steps))
+        self.assertLess(max(math.dist(e.curve.end, (0, 0, 0)) for e in motions[: len(turn)]), 0.002)
+        self.assertLess(max(abs(abs(c) - 180) for _, c in cuts), 0.01)
 
     def test_a_tool_back_at_another_place_starts_a_stretch(self):
         from camlib.jobs import _cut_records, _stretches
