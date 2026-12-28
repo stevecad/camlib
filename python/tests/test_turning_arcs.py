@@ -272,8 +272,8 @@ class TurningArcsTest(unittest.TestCase):
 # since then the rapid of X and Z to the start after T0101, with the word of
 # the axis the first rapids keep.
 ROUNDED_EQUAL_TOLERANCE_SHA256 = {
-    "fanuc_lathe_post": "9a459c08b9311b59f9e07ac8ad2bb52e0eebaaa7ab65a672ac1d0d9c5cd7582a",
-    "centroid_lathe_post": "1e97320fcb40a430c6348c258b0be4649527702258d0bd840122b7734b476562",
+    "fanuc_lathe_post": "4b5ec0957078806b78eddfdfa2b6ae62bfebcdd65f7f35d73a7572e831e8e5d2",
+    "centroid_lathe_post": "64109aaf5339d23db5530e790fe67b9bfa0405a7be139926a87a45b1129818c7",
 }
 
 

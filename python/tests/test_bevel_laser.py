@@ -109,10 +109,11 @@ SHAPES = {
 
 
 def rectangle(**changes):
-    """30 x 24 mm, a V along y = 16 and y = 40 at 90 % and the other two sides straight at 60 %, in one firing."""
-    parts = region(Boundary.polygon(((16, 16), (46, 16), (46, 40), (16, 40))))
+    """40 x 24 mm, a V along y = 16 and y = 40 at 90 % and the other two sides straight at 60 %, in one firing. It
+    begins on a bevel, the longest cut (the straight ones run 6 mm past each corner)."""
+    parts = region(Boundary.polygon(((16, 16), (56, 16), (56, 40), (16, 40))))
     bevel = Bevel.v(30, drawn="top", feed_mm_min=900, power_percent=90)
-    return cut(parts, (BevelOn.edges([(31, 16), (31, 40)], bevel),), **changes)
+    return cut(parts, (BevelOn.edges([(36, 16), (36, 40)], bevel),), **changes)
 
 
 def countersunk():
@@ -130,7 +131,7 @@ def planned(name):
     if name == "slug falls":
         return countersunk(), ((0, 0, 0), (130, 120, THICKNESS))
     heights = {"mixed": "off", "straight": "straight", "all": "all"}
-    return rectangle(height_control=heights[name]), ((0, 0, 0), (62, 56, THICKNESS))
+    return rectangle(height_control=heights[name]), ((0, 0, 0), (72, 56, THICKNESS))
 
 
 CHECKS = camlib.StreamChecks(stock_contact=camlib.StockContactOptions())
@@ -499,12 +500,12 @@ class OneFiring(unittest.TestCase):
                     # Tilted, on the way to it or from it, the bevel's.
                     if tilt > 0.1:
                         self.assertEqual(power, 90)
-                    if 24 < x < 38:
+                    if 29 < x < 43:
                         self.assertAlmostEqual(tilt, 30, delta=0.05)
                         nearest["bevel"] = min(nearest.get("bevel", math.inf), (abs(y - 28) - 12) * COS30)
-                    if 24 < y < 32 and abs(x - 31) > 10:
+                    if 24 < y < 32 and abs(x - 36) > 15:
                         self.assertEqual((round(tilt, 3), power), (0, 60))
-                        nearest["straight"] = min(nearest.get("straight", math.inf), abs(x - 31) - 15)
+                        nearest["straight"] = min(nearest.get("straight", math.inf), abs(x - 36) - 20)
                 self.assertAlmostEqual(nearest["bevel"], AT30 / 2 + KEPT, delta=0.004)
                 self.assertAlmostEqual(nearest["straight"], UPRIGHT / 2 + KEPT, delta=0.004)
 
@@ -703,7 +704,7 @@ class WholeProgram(unittest.TestCase):
                 # The V along y = 16 and y = 40, with the kerf of its own angle.
                 state = self.sheet
                 cells = state.grid["cells"]
-                column = int(31 / (box[1][0] / cells[0]))
+                column = int(36 / (box[1][0] / cells[0]))
                 for k in range(cells[2]):
                     z = (k + 0.5) * THICKNESS / cells[2]
                     out = (THICKNESS - z) * TAN30 + KEPT / COS30
