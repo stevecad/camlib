@@ -35,7 +35,7 @@ use crate::{
         tool::{Insert, TurningTool},
     },
 };
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 /// Two directions, or two angles, nearer than this are one (up to the
 /// rounding of a conversion from degrees).
@@ -138,11 +138,24 @@ pub(crate) struct Lathe {
     boxes: Option<Boxes>,
 }
 
-/// A turning tool as a box round each of its pieces, the controlled point at
-/// the origin, in the lathe's directions.
+/// Turning shapes need not fit their tool closer than this (mm), however fine
+/// a resolution the model asks for: a drill of 50 is then some 500 planes, and
+/// the work grows with them.
+const FINEST_MM: f64 = 1e-3;
+
+/// A turning tool as the convex solids it is made of, the controlled point at
+/// the origin, in the lathe's directions. Each encloses its piece and passes
+/// no face of it by more than `resolution` ([`Shape::enclosing`]): the pieces
+/// of [`tool_geometry`] already stand round every arc of the insert, the
+/// largest insert of its tolerance, and a bar.
+///
+/// A drill's outline is the half of its section on one side of the axis: the
+/// drill is that turned about the axis, and its chuck stands on both sides.
 pub(super) fn turning_shapes(
     tool: &TurningTool,
     controlled_point: ControlledPoint,
+    resolution: f64,
+    cancel: &impl CancelSignal,
 ) -> Result<Vec<Shape>, String> {
     let geometry = tool_geometry(tool, controlled_point)?;
     if tool
@@ -156,33 +169,67 @@ pub(super) fn turning_shapes(
             tool.id
         ));
     }
+    let resolution = resolution.max(FINEST_MM);
+    let tip = geometry.tip;
+    let place = |v: &Vec3| [v[1] - tip[1], v[2], v[0] - tip[0]];
+    let drill = matches!(tool.insert, Insert::Drill { .. });
+    // A model of the holder is the whole of it.
+    let half = drill && tool.body.as_ref().is_none_or(|b| b.model.is_none());
     let mut shapes = vec![];
-    for (i, pieces) in [geometry.insert_body, geometry.holder_body]
-        .into_iter()
-        .enumerate()
-    {
-        for piece in pieces {
-            let mut lo = [f64::INFINITY; 3];
-            let mut hi = [f64::NEG_INFINITY; 3];
-            for v in piece {
-                let v = [v[1] - geometry.tip[1], v[2], v[0] - geometry.tip[0]];
-                for k in 0..3 {
-                    lo[k] = lo[k].min(v[k]);
-                    hi[k] = hi[k].max(v[k]);
-                }
-            }
-            if i == 0
-                && let Insert::Drill { diameter_mm, .. } = tool.insert
-            {
-                for k in 0..2 {
-                    lo[k] = -diameter_mm / 2.;
-                    hi[k] = diameter_mm / 2.;
-                }
-            }
-            shapes.push(Shape::aabb(lo, hi));
+    let mut enclose = |points: &[Vec3], resolution: f64| {
+        if cancel.is_cancelled() {
+            return Err("machine crash check cancelled".to_string());
+        }
+        shapes.push(Shape::enclosing(points, resolution));
+        Ok(())
+    };
+    for piece in &geometry.insert_body {
+        let points: Vec<Vec3> = piece.iter().map(place).collect();
+        if drill {
+            // Half of what it may be off goes to the round, half to the planes.
+            enclose(&revolved(&points, resolution / 2.), resolution / 2.)?;
+        } else {
+            enclose(&points, resolution)?;
+        }
+    }
+    for piece in &geometry.holder_body {
+        let mut points: Vec<Vec3> = piece.iter().map(place).collect();
+        enclose(&points, resolution)?;
+        // Drawn on the side the tool's own side puts it.
+        let one_side = [1., -1.]
+            .iter()
+            .any(|side| points.iter().all(|p| side * p[0] >= -SAME));
+        if half && one_side {
+            points.iter_mut().for_each(|p| p[0] = -p[0]);
+            enclose(&points, resolution)?;
         }
     }
     Ok(shapes)
+}
+/// Points whose convex hull encloses that of `section`, (radius, 0, z), turned
+/// about the axis: a regular polygon round each point's circle, by at most
+/// `resolution`, all of them the same way round, with a side square to X and
+/// one to Y, where it reaches no farther than the circle.
+fn revolved(section: &[Vec3], resolution: f64) -> Vec<Vec3> {
+    let most = section.iter().fold(0_f64, |m, p| m.max(p[0].abs()));
+    if most == 0. {
+        return section.to_vec();
+    }
+    let n = (PI / (most / (most + resolution)).acos()).ceil() as usize;
+    let n = n.next_multiple_of(4).max(4);
+    let out = 1. / (PI / n as f64).cos();
+    let mut points = vec![];
+    for p in section {
+        if p[0] == 0. {
+            points.push(*p);
+            continue;
+        }
+        points.extend((0..n).map(|k| {
+            let (sin, cos) = (TAU * (k as f64 + 0.5) / n as f64).sin_cos();
+            [p[0] * out * cos, p[0] * out * sin, p[2]]
+        }));
+    }
+    points
 }
 
 /// The greatest size anything in the box has.
@@ -363,7 +410,12 @@ impl Lathe {
                     LatheTool::Turning {
                         tool,
                         controlled_point,
-                    } => turning_shapes(tool, *controlled_point)?,
+                    } => turning_shapes(
+                        tool,
+                        *controlled_point,
+                        model.options.spatial_resolution_mm,
+                        cancel,
+                    )?,
                     LatheTool::Live { tool, axis } => {
                         let stand = along(*axis);
                         assembly_shapes(tool, model.options.spatial_resolution_mm, &mut work)?
@@ -821,4 +873,453 @@ impl Boxes {
 /// with the turret at zero.
 fn at_zero(rig: &Rig, angle: f64) -> Rigid {
     rig.turned(rig.spindle(), &[0., angle]).inverse()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::geometry::{Pair, dot};
+    use super::super::{Axis, Body, Model, Options, ToolCalibration};
+    use super::*;
+    use crate::{
+        motion::WorkFrame,
+        stock::NEVER,
+        turning::{
+            body::{InsertBody, ToolBody, test_solid_bar},
+            model::testing,
+            ops::hull,
+            size::SizeTolerance,
+            stock::{TurnSide, TurnStockSpec},
+            tool::{Bar, Hand, Holder, Outline, Segment},
+        },
+        verification::Status,
+    };
+
+    const RESOLUTION: f64 = 0.05;
+
+    fn tool(insert: Insert, rn: f64, side: TurnSide, edge_deg: f64) -> TurningTool {
+        let drill = matches!(insert, Insert::Drill { .. });
+        TurningTool {
+            id: "tool".into(),
+            holder: Holder::rectangle(&insert, rn, side, 16., 60., 1.).unwrap(),
+            insert,
+            nose_radius_mm: rn,
+            side,
+            hand: Hand::Right,
+            body: Some(ToolBody {
+                insert: (!drill).then_some(InsertBody {
+                    insert_thickness_mm: 3.18,
+                    insert_clearance_deg: 7.,
+                    rake_deg: 0.,
+                    inclination_deg: 0.,
+                    edge_deg,
+                    curved_for_diameter_mm: None,
+                    blade_clearance: None,
+                    size_tolerance: None,
+                }),
+                holder_y_mm: [-8., 8.],
+                bar_axis_y_mm: 0.,
+                solid_bar: None,
+                model: None,
+            }),
+        }
+    }
+    /// The neutral 35 degree insert: both its edges 17.5 degrees off X.
+    fn neutral() -> TurningTool {
+        let insert = Insert::iso_turning(35., 72.5, 14., 0.8).unwrap();
+        tool(insert, 0.8, TurnSide::Outer, -17.5)
+    }
+
+    /// Each kind of insert, right-handed.
+    fn kinds() -> Vec<(String, TurningTool)> {
+        let mut all = vec![("wedge 35 neutral".to_string(), neutral())];
+        for (code, approach) in [
+            ("VNMG160408", 72.5),
+            ("VNMG160408", 93.),
+            ("DNMG150608", 93.),
+            ("CNMG120408", 95.),
+            ("WNMG080408", 95.),
+            ("TNMG160408", 91.),
+            ("SNMG120408", 75.),
+            ("RCMT10T3M0", 95.),
+        ] {
+            for side in [TurnSide::Outer, TurnSide::Inner] {
+                let (insert, rn) = Insert::iso_code(code, approach).unwrap();
+                let mut t = tool(insert, rn, side, approach - 90.);
+                // A clamped negative insert.
+                if code.as_bytes()[1] == b'N' {
+                    let b = t.body.as_mut().unwrap().insert.as_mut().unwrap();
+                    (b.insert_clearance_deg, b.rake_deg, b.inclination_deg) = (0., -6., -6.);
+                }
+                if side == TurnSide::Inner {
+                    t.holder.bar = Some(Bar {
+                        diameter_mm: 16.,
+                        axis_x_mm: 10.,
+                        z_mm: [15., 90.],
+                        min_bore_diameter_mm: None,
+                    });
+                }
+                all.push((format!("{code} at {approach} {side:?}"), t));
+            }
+        }
+        let (insert, rn) = Insert::iso_code("CNMG120408", 95.).unwrap();
+        let mut sized = tool(insert, rn, TurnSide::Outer, 5.);
+        sized
+            .body
+            .as_mut()
+            .unwrap()
+            .insert
+            .as_mut()
+            .unwrap()
+            .size_tolerance = Some(SizeTolerance {
+            d_mm: 0.08,
+            m_mm: 0.13,
+        });
+        all.push(("CNMG120408 of the largest size".into(), sized));
+        let groove = Insert::Groove {
+            width_mm: 3.,
+            depth_mm: 12.,
+            side_turn_depth_mm: None,
+        };
+        let face = Insert::FaceGroove {
+            width_mm: 3.,
+            depth_mm: 12.,
+        };
+        let thread = Insert::Thread {
+            profile_angle_deg: 60.,
+            depth_mm: 2.,
+        };
+        let drill = |point_angle_deg| Insert::Drill {
+            diameter_mm: 12.,
+            point_angle_deg,
+            flute_length_mm: 40.,
+        };
+        // A form tool with a notch in its back: not convex.
+        let line = |to_mm| Segment::Line { to_mm };
+        let notched = Insert::Outline {
+            outline: Outline {
+                start_mm: [-0.4, 0.],
+                segments: vec![
+                    Segment::Arc {
+                        center_mm: [0., 0.],
+                        radius_mm: 0.4,
+                        start_deg: 180.,
+                        end_deg: 270.,
+                    },
+                    line([10., -0.4]),
+                    line([10., 6.]),
+                    line([5., 2.]),
+                    line([2., 6.]),
+                    line([-0.4, 6.]),
+                    line([-0.4, 0.]),
+                ],
+            },
+            corner: 0,
+            cutting: vec![0, 1, 6],
+            programming_point_mm: [-0.4, -0.4],
+        };
+        for (name, insert, rn, side) in [
+            ("groove", groove.clone(), 0.2, TurnSide::Outer),
+            ("bore groove", groove, 0.2, TurnSide::Inner),
+            ("face groove", face, 0.2, TurnSide::Outer),
+            ("thread", thread.clone(), 0.1, TurnSide::Outer),
+            ("bore thread", thread, 0.1, TurnSide::Inner),
+            ("drill 118", drill(118.), 0., TurnSide::Inner),
+            ("drill 180", drill(180.), 0., TurnSide::Inner),
+            ("notched form", notched, 0.4, TurnSide::Outer),
+        ] {
+            all.push((name.into(), tool(insert, rn, side, 0.)));
+        }
+        all.push(("solid bar".into(), test_solid_bar(20., 5.5)));
+        let mut modelled = neutral();
+        let block = testing::loft(14.5, [16., 40., -8., 8.], 60., [20., 30., -12., 4.]);
+        modelled.body.as_mut().unwrap().model = Some(testing::model(block, 0.01, 5.));
+        all.push(("neutral, holder from a model".into(), modelled));
+        all
+    }
+    /// Where the pieces truly are: as the planner has them, with a drill
+    /// turned about its axis and its chuck on both sides of it.
+    fn truth(t: &TurningTool) -> (Vec<Vec<Vec3>>, Vec<Vec<Vec3>>) {
+        let g = tool_geometry(t, ControlledPoint::Tip).unwrap();
+        let drill = matches!(t.insert, Insert::Drill { .. });
+        let place = |piece: &Vec<Vec3>| -> Vec<Vec3> {
+            piece
+                .iter()
+                .map(|v| [v[1] - g.tip[1], v[2], v[0] - g.tip[0]])
+                .collect()
+        };
+        let insert = g.insert_body.iter().map(|piece| {
+            let piece = place(piece);
+            if !drill {
+                return piece;
+            }
+            let round = |p: &Vec3| {
+                let [r, _, z] = *p;
+                (0..720).map(move |k| {
+                    let (sin, cos) = (f64::from(k) * 0.5).to_radians().sin_cos();
+                    [r * cos, r * sin, z]
+                })
+            };
+            piece.iter().flat_map(round).collect()
+        });
+        let mut holder: Vec<Vec<Vec3>> = g.holder_body.iter().map(place).collect();
+        if drill {
+            let other = |piece: &Vec<Vec3>| piece.iter().map(|p| [-p[0], p[1], p[2]]).collect();
+            holder.extend(holder.iter().map(other).collect::<Vec<_>>());
+        }
+        (insert.collect(), holder)
+    }
+    fn directions() -> Vec<Vec3> {
+        let round = (0..720).map(|k| {
+            let (sin, cos) = (f64::from(k) * 0.5).to_radians().sin_cos();
+            [cos, 0., sin]
+        });
+        let sphere = (0..3000).map(|k| {
+            let z = 1. - (2. * f64::from(k) + 1.) / 3000.;
+            let (sin, cos) = (f64::from(k) * 2.399963229728653).sin_cos();
+            let r = (1. - z * z).sqrt();
+            [r * cos, r * sin, z]
+        });
+        round.chain(sphere).collect()
+    }
+    fn reach(points: &[Vec3], n: Vec3) -> f64 {
+        points
+            .iter()
+            .fold(f64::NEG_INFINITY, |m, p| m.max(dot(n, *p)))
+    }
+    /// How far toward the chuck `solids` reach at the height `x`, seen along Y.
+    fn front(solids: &[Vec<Vec3>], x: f64) -> f64 {
+        let mut least = f64::INFINITY;
+        for solid in solids {
+            let around = hull(solid.iter().map(|p| [p[0], p[2]]).collect());
+            for (i, a) in around.iter().enumerate() {
+                let b = around[(i + 1) % around.len()];
+                if (a[0] - x) * (b[0] - x) <= 0. && a[0] != b[0] {
+                    least = least.min(a[1] + (x - a[0]) / (b[0] - a[0]) * (b[1] - a[1]));
+                }
+            }
+        }
+        least
+    }
+
+    /// No point of any piece is outside its solid, whatever the insert, the
+    /// hand and the side; and no solid stands off its piece by more than the
+    /// arcs' chords may. Prints what the box round each piece had over it.
+    #[test]
+    fn a_turning_tool_s_solids_hold_all_of_it_and_little_more() {
+        let directions = directions();
+        println!("the most a solid of the insert stands out of it, and how far toward the");
+        println!("chuck it reaches past it 1 mm above the tip (mm): as a box, and as it is");
+        for (name, right) in kinds() {
+            for hand in [Hand::Right, Hand::Left] {
+                let t = TurningTool {
+                    hand,
+                    ..right.clone()
+                };
+                // A model is placed as mounted, whatever the hand.
+                let shapes = turning_shapes(&t, ControlledPoint::Tip, RESOLUTION, &NEVER).unwrap();
+                let (insert, holder) = truth(&t);
+                assert_eq!(shapes.len(), insert.len() + holder.len(), "{name}");
+                let mut most = [0_f64; 2];
+                for (k, (piece, s)) in insert.iter().chain(&holder).zip(&shapes).enumerate() {
+                    let boxed = Shape::around(piece);
+                    for n in directions.iter().chain(&s.normals) {
+                        let own = reach(piece, *n);
+                        let held = s.project(*n)[1];
+                        assert!(held >= own, "{name} {hand:?} piece {k} {n:?}: {held} {own}");
+                        assert!(
+                            held <= boxed.project(*n)[1] + 1e-7,
+                            "{name} {hand:?} piece {k}"
+                        );
+                        if k < insert.len() {
+                            most[0] = most[0].max(boxed.project(*n)[1] - own);
+                            most[1] = most[1].max(held - own);
+                        }
+                        // A corner two planes make stands out farther than
+                        // either; the sharpest here is 35 degrees.
+                        let off = 2.5 * RESOLUTION;
+                        assert!(
+                            held - own < off,
+                            "{name} {hand:?} piece {k} {n:?}: {held} {own}"
+                        );
+                    }
+                }
+                let inner = t.side == TurnSide::Inner && !matches!(t.insert, Insert::Drill { .. });
+                let x = if inner { -1. } else { 1. };
+                let solids: Vec<Vec<Vec3>> = shapes[..insert.len()]
+                    .iter()
+                    .map(|s| s.vertices.clone())
+                    .collect();
+                let boxes: Vec<Vec<Vec3>> =
+                    insert.iter().map(|p| Shape::around(p).vertices).collect();
+                let at = front(&insert, x);
+                let (old, new) = (at - front(&boxes, x), at - front(&solids, x));
+                let sides: Vec<[usize; 2]> = shapes
+                    .iter()
+                    .map(|s| [s.normals.len(), s.edges.len()])
+                    .collect();
+                println!(
+                    "{name}, {hand:?}: {:.3} -> {:.3}; front {old:.3} -> {new:.3}; planes, edges {sides:?}",
+                    most[0], most[1]
+                );
+            }
+        }
+    }
+
+    /// A curved face grooving blade is still asked for as solids.
+    #[test]
+    fn a_curved_face_groover_has_no_solids_of_its_own() {
+        let insert = Insert::FaceGroove {
+            width_mm: 3.,
+            depth_mm: 12.,
+        };
+        let mut t = tool(insert, 0.2, TurnSide::Outer, 0.);
+        t.body
+            .as_mut()
+            .unwrap()
+            .insert
+            .as_mut()
+            .unwrap()
+            .curved_for_diameter_mm = Some([40., 60.]);
+        let e = turning_shapes(&t, ControlledPoint::Tip, RESOLUTION, &NEVER)
+            .err()
+            .unwrap();
+        assert!(e.contains("body_solids"), "{e}");
+    }
+
+    /// The neutral insert goes 6 along Z past the corner of a stop that is
+    /// 2 up from its tip. Worked by hand: the edge toward the chuck is 17.5
+    /// degrees off X and touches the nose, 0.8 round about (0.8, 0.8) from the
+    /// tip, so with n = (-sin 17.5, -cos 17.5) it is where
+    /// n (x - 0.8, z - 0.8) = 0.8: at x 2 that is z -0.41718.
+    #[test]
+    fn a_lathe_lets_a_tool_pass_what_only_its_box_meets() {
+        let edge = {
+            let (sin, cos) = 17.5_f64.to_radians().sin_cos();
+            0.8 - (0.8 + sin * (2. - 0.8)) / cos
+        };
+        assert!((edge + 0.41718).abs() < 1e-5, "{edge}");
+        let cos = 17.5_f64.to_radians().cos();
+        let t = neutral();
+        let c = RotaryJoint {
+            word: "C".into(),
+            side: Side::Work,
+            axis: [0., 0., 1.],
+            point_mm: [0.; 3],
+            travel_rad: None,
+            wraps: true,
+            max_rate_rad_s: 10.,
+            max_acceleration_rad_s2: None,
+        };
+        let stock = TurnStock::new(TurnStockSpec {
+            version: 1,
+            units: "mm".into(),
+            z_min_mm: -60.,
+            z_max_mm: 2.,
+            outer_radius_mm: 20.,
+            bore_radius_mm: 0.,
+            cell_mm: 0.5,
+            max_cells: 10_000,
+            sections: vec![],
+        })
+        .unwrap();
+        // The stop's corner stands `off` from the edge with the tip at Z14.
+        let pass = |off: f64| {
+            let body = |id: &str, component: &str, min_mm: Vec3, max_mm: Vec3| Body {
+                id: id.into(),
+                component: component.into(),
+                mount: Mount::Fixed,
+                solids: vec![Solid::Box { min_mm, max_mm }],
+                indexed_solids: Default::default(),
+            };
+            let top = 14. + edge - off / cos;
+            let model = Model {
+                version: 1,
+                units: "mm".into(),
+                id: "synthetic-lathe".into(),
+                revision: "1".into(),
+                process: Process::Turning,
+                axes: std::array::from_fn(|k| Axis {
+                    drive: if k == 1 { Drive::Fixed } else { Drive::Head },
+                    min_mm: if k == 1 { 0. } else { -500. },
+                    max_mm: if k == 1 { 0. } else { 500. },
+                }),
+                work_offset: 1,
+                work_to_machine: WorkFrame::identity(),
+                work_error_min_mm: [0.; 3],
+                work_error_max_mm: [0.; 3],
+                initial_axes_mm: [40., 0., 20.],
+                initial_tool: Some("tool".into()),
+                rapid_mode: RapidMode::Linear,
+                controller_reference: "synthetic controller".into(),
+                tools: vec![ToolCalibration {
+                    tool: "tool".into(),
+                    length_register: 1,
+                    body_solids: vec![],
+                    gauge_offset_min_mm: [0.; 3],
+                    gauge_offset_max_mm: [0.; 3],
+                }],
+                bodies: vec![
+                    body("chuck", "chuck", [-30., -30., -90.], [30., 30., -61.]),
+                    body("stop", "tailstock", [30., -2., 4.], [42., 2., top]),
+                ],
+                absent_components: [
+                    "turret",
+                    "other_tools",
+                    "quill",
+                    "steady_rest",
+                    "bed",
+                    "enclosure",
+                ]
+                .map(|c| (c.to_string(), "synthetic lathe without one".to_string()))
+                .into(),
+                allowed_contacts: vec![],
+                tool_change_routes: Default::default(),
+                program_end_route_mm: vec![],
+                options: Options {
+                    tolerance_mm: 1e-5,
+                    spatial_resolution_mm: RESOLUTION,
+                    max_axis_tests: 1_000_000,
+                    max_findings: 16,
+                    stock_contact: Default::default(),
+                },
+                kinematics: Some(crate::kinematics::Kinematics {
+                    joints: vec![c.clone()],
+                    tool_axis: [1., 0., 0.],
+                    gauge_mm: [0.; 3],
+                    part_to_machine: WorkFrame::identity(),
+                    prefer: None,
+                }),
+                initial_rotary_rad: None,
+            };
+            let turning = LatheTool::Turning {
+                tool: &t,
+                controlled_point: ControlledPoint::Tip,
+            };
+            let mut lathe = Lathe::new(&model, None, &c, false, &[(1, turning)], &NEVER).unwrap();
+            let path = LathePath::Line {
+                ends: [[40., 0., 20.], [40., 0., 14.]],
+                independent: false,
+            };
+            let stock = LatheStock::Turned(&stock);
+            lathe.check("tool", &path, WorkSpindle::Any, stock, true, 1, &NEVER)
+        };
+        pass(0.15).unwrap();
+        let e = pass(-0.02).unwrap_err();
+        assert!(e.contains("tool tool") && e.contains("stop"), "{e}");
+        // The box round the insert is over that stop, 2 deep.
+        let shapes = turning_shapes(&t, ControlledPoint::Tip, RESOLUTION, &NEVER).unwrap();
+        let mut work = Budget {
+            remaining: 100_000,
+            cancel: &NEVER,
+        };
+        let stop = Shape::aabb([-10., -2., -20.], [2., 2., edge - 0.15 / cos]);
+        let boxed = Pair::new(&Shape::around(&shapes[0].vertices), &stop, &mut work).unwrap();
+        let hit = boxed
+            .linear([0.; 3], [0.; 3], [[0.; 3]; 2], 1e-5, &mut work)
+            .unwrap();
+        assert!(
+            hit.status == Status::Violation && hit.margin_mm > 1.9,
+            "{hit:?}"
+        );
+    }
 }

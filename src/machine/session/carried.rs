@@ -1290,7 +1290,7 @@ impl Session {
         match self.replay.run_stock() {
             RunStock::Dexel(stock) => StockTree::dexel(stock, cancel),
             RunStock::Height(stock) => StockTree::height(stock, cancel),
-            RunStock::Turn(stock) => StockTree::turn(stock, cancel),
+            RunStock::Turn(stock) => StockTree::round(stock, cancel),
         }
     }
     /// Every pair of bodies, and the stock, over one run of a move. In a move

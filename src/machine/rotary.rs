@@ -598,27 +598,8 @@ impl StockTree {
             cancel,
         )
     }
-    /// Turning stock: a box round each bin, a bore counted as material.
-    pub fn turn(stock: &TurnStock, cancel: &impl CancelSignal) -> Result<Self, String> {
-        Self::build(
-            [stock.cells().len(), 1],
-            &|i: usize, _: usize, out: &mut Vec<Cell>| {
-                let c = stock.cells()[i];
-                let r = c.outer.upper_mm;
-                if r > c.inner.lower_mm {
-                    let [z0, z1] = stock.bin(i);
-                    out.push(Cell {
-                        lo: [-r, -r, z0],
-                        hi: [r, r, z1],
-                        certain: None,
-                    });
-                }
-            },
-            cancel,
-        )
-    }
-    /// [`StockTree::turn`] nearer to round: the body in strips across Y, each
-    /// as wide as the circle is in it.
+    /// Turning stock, a bore counted as material: each bin in strips across Y,
+    /// each as wide as the circle is in it.
     pub fn round(stock: &TurnStock, cancel: &impl CancelSignal) -> Result<Self, String> {
         const STRIPS: usize = 32;
         Self::build(
