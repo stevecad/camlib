@@ -245,7 +245,7 @@ class CropCutTest(unittest.TestCase):
     def test_no_cell_a_control_offset_crop_cut_removed_lies_in_the_remnant(self):
         # A control that applies the kerf itself pierces and ends the crop cut
         # half a kerf beside its line. Independent of the construction: every
-        # cell the simulated cut removed lies outside the remnant, at the
+        # cell the simulated cut surely removed lies outside the remnant, at the
         # tightest claim (no pierce clearance, no margin). The remnant of the
         # same cut with a computed kerf would hold some of them.
         from camlib.simulation import Simulation
@@ -285,7 +285,7 @@ class CropCutTest(unittest.TestCase):
                             ((i + 0.5) * s.dx, (j + 0.5) * s.dy)
                             for j in range(s.ny)
                             for i in range(s.nx)
-                            if s.heights[2 * (j * s.nx + i)] < 3 - 1e-9
+                            if s.heights[2 * (j * s.nx + i) + 1] < 3 - 1e-9
                         ]
                     self.assertEqual([p for p in cells if in_region(p, left.region)], [])
                     self.assertTrue(any(in_region(p, computed.region) for p in cells))

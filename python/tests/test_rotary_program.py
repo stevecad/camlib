@@ -222,7 +222,13 @@ class FourFaces(unittest.TestCase):
         done = self.job().post_program(machine=replace(on_linuxcnc(), crash_model=model), executable=engine())
         self.assertEqual((done.findings, done.machine['status']), ((), 'clear'))
         # A post that names it is refused.
-        after_turn = lambda line: 'G0 X-5 Y0 Z80' if line == 'G0 X-5 Y0' else line  # noqa: E731
+        turned = []
+
+        def after_turn(line):
+            # (The first G0 X-5 Y0 names the axes before the tool comes down.)
+            turned.extend([line] if line.startswith('G0 A') else [])
+            return 'G0 X-5 Y0 Z80' if turned and line == 'G0 X-5 Y0' else line
+
         machine = replace(on_linuxcnc(), crash_model=model)
         with self.assertRaises(ExportRefused) as refused:
             self.job().post_program(machine=machine, executable=engine(), post=changed(RotaryGCodePost, after_turn))
