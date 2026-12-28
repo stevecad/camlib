@@ -598,7 +598,11 @@ none (its columns reach its box's faces).
   built by a library and measured by camlib before anyone gets one
   (`src/planar/offset/check.rs`): all of the outline is at the offset from the region
   it was made from, within the tolerance, and nothing is missing that lies more than 5
-  tolerances inside it. One that is off is refused, whatever it was for.
+  tolerances inside it. The library is off on some outlines of many short facets, by
+  millimetres where it closes a gap with a straight line: such an offset is made again,
+  with a finer joining distance and then from chords, and measured the same
+  (`PreparedRegion::offset_again`; the construction's `diagnostics` say so). Only where
+  neither passes is it refused.
 - **Not proven:** posts have not been run on real machines (issue #20); camlib
   cannot know the real work offsets, tool lengths or clamps. A probing cycle
   (`src/probe.rs`) records what it stores on the controller (a work offset, a

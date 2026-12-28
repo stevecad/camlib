@@ -689,6 +689,13 @@ fn group_loops(
     Ok(components)
 }
 
+/// Why an offset was not made.
+struct NotMade {
+    why: String,
+    /// It was made and is off; else it is no region.
+    off: bool,
+}
+
 /// The sagitta of the chords of a swept disk's outline, as a part of its
 /// radius (`PreparedRegion::subtract_chain_sweeps`): 157 chords to a circle.
 const SWEEP_SAGITTA: f64 = 2e-4;
@@ -938,17 +945,12 @@ impl PreparedRegion {
             Some((prepared, error, removed)) => (prepared, *error, *removed),
             None => (self, 0., 0),
         };
-        let components =
-            offset::offset_components(&from.shape, delta_mm, self.epsilon, from.origin)?;
-        let mut result = self.finish(
-            components,
-            "cavalier_contours_0.9.0",
-            self.definition.boundary_error_mm + self.options.tolerance_mm + envelope_error,
-            Some(delta_mm),
-            0.,
-            0.,
-        )?;
-        self.check_offset(&from.definition, &result, delta_mm)?;
+        let error =
+            self.definition.boundary_error_mm + self.options.tolerance_mm + envelope_error;
+        let mut result = match self.offset_arcs(from, delta_mm, self.epsilon, error) {
+            Ok(made) => made,
+            Err(first) => self.offset_again(from, delta_mm, error, first)?,
+        };
         if envelope_vertices > 0 {
             result.report.normalization_error_mm += envelope_error;
             result.report.normalized_vertices += envelope_vertices;
@@ -956,15 +958,100 @@ impl PreparedRegion {
         }
         Ok(result)
     }
+    /// The arc kernel's offset of `from`, measured. `epsilon_mm`: how near two
+    /// points are one to it.
+    fn offset_arcs(
+        &self,
+        from: &PreparedRegion,
+        delta_mm: f64,
+        epsilon_mm: f64,
+        error: f64,
+    ) -> Result<PreparedConstruction, NotMade> {
+        let backend = "cavalier_contours_0.9.0";
+        // A hole of nothing is no part of an offset: that is off.
+        let made = offset::offset_components(&from.shape, delta_mm, epsilon_mm, from.origin)
+            .map_err(|why| NotMade { why, off: true })?;
+        let made = self
+            .finish(made, backend, error, Some(delta_mm), 0., 0.)
+            .map_err(|why| NotMade { why, off: false })?;
+        self.check_offset(&from.definition, &made, delta_mm)?;
+        Ok(made)
+    }
+    /// The offset where the kernel's first was off, or no region.
+    ///
+    /// On outlines of many short facets it can take two of its crossings for
+    /// one, or drop the slice between them, and then close the gap by a
+    /// straight line, millimetres off. Told to tell points apart 32 times
+    /// finer it does not, but for a few: those are made by the integer kernel
+    /// from chords, its rounds of chords too, which loses their arcs. Each is
+    /// measured like the first. An offset that really touches itself is no
+    /// region either way and stays refused: the caller knows what to do.
+    fn offset_again(
+        &self,
+        from: &PreparedRegion,
+        delta_mm: f64,
+        error: f64,
+        first: NotMade,
+    ) -> Result<PreparedConstruction, String> {
+        const FINER: f64 = 32.;
+        let second = match self.offset_arcs(from, delta_mm, self.epsilon / FINER, error) {
+            Ok(mut made) => {
+                made.report.diagnostics.push(
+                    "the first offset was not where it belongs and was made again with a finer joining distance".into(),
+                );
+                return Ok(made);
+            }
+            Err(second) => second,
+        };
+        if !first.off && !second.off {
+            return Err(first.why);
+        }
+        self.offset_chords(from, delta_mm, error)
+            .map_err(|_| first.why)
+    }
+    /// The integer kernel's offset of `from`, of chords, measured.
+    fn offset_chords(
+        &self,
+        from: &PreparedRegion,
+        delta_mm: f64,
+        error: f64,
+    ) -> Result<PreparedConstruction, NotMade> {
+        let not_made = |why: String| NotMade { why, off: false };
+        let tolerance = self.options.tolerance_mm;
+        let (grid, chord) = ((tolerance / 128.).max(1e-8), tolerance / 8.);
+        // Numeric safety: well inside the integers a binary64 holds exactly.
+        if delta_mm.abs() / grid > 1e13 {
+            return Err(not_made("offset too large for its tolerance".into()));
+        }
+        let paths = integer_paths(from, self.origin, grid, chord).map_err(not_made)?;
+        let mut kernel = clipper2_rust::ClipperOffset::new(2., chord / grid, false, false);
+        kernel.add_paths(
+            &paths,
+            clipper2_rust::JoinType::Round,
+            clipper2_rust::EndType::Polygon,
+        );
+        let mut closed = Paths64::new();
+        kernel.execute(-delta_mm / grid, &mut closed);
+        let backend = "clipper2_rust_1.2.0_chorded";
+        let mut made = self
+            .integer_result(closed, backend, error, chord, grid)
+            .map_err(not_made)?;
+        self.check_offset(&from.definition, &made, delta_mm)?;
+        made.report.applied_offset_mm = Some(delta_mm);
+        made.report.diagnostics.push(
+            "the first offset was not where it belongs and was made again from chords: it has no arcs".into(),
+        );
+        Ok(made)
+    }
     /// The kernel's word is not taken for an offset: it is measured against
     /// `from`, what it was made from, and against this region where that is
-    /// its envelope (`offset::check`). One that is off is no offset.
+    /// its envelope (`offset::check`).
     fn check_offset(
         &self,
         from: &PlanarRegion,
         made: &PreparedConstruction,
         delta_mm: f64,
-    ) -> Result<(), String> {
+    ) -> Result<(), NotMade> {
         #[cfg(feature = "profile-planning")]
         let _profile = crate::planning_profile::span("planar.check_offset");
         let tolerance = self.options.tolerance_mm + made.report.normalization_error_mm;
@@ -981,10 +1068,11 @@ impl PreparedRegion {
                 let least = delta_mm - tolerance;
                 offset::check::keeps_off(&self.definition.components, result, least)
             })
-            .map_err(|miss| {
-                format!(
+            .map_err(|miss| NotMade {
+                why: format!(
                     "the outline offset by {delta_mm} mm is not where it belongs, and was not used: {miss}"
-                )
+                ),
+                off: true,
             })
     }
     /// Extra erosion accounts for source/operation error in the engineering model.

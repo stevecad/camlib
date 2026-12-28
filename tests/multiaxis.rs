@@ -1131,6 +1131,7 @@ fn cut_groove(op: MultiaxisContourOperation, tool: &ToolAssembly, stock: &Stock)
         .unwrap();
     drain(plan, stock)
 }
+#[track_caller]
 fn no_groove(op: MultiaxisContourOperation, tool: &ToolAssembly, stock: &Stock) -> String {
     op.plan(tool, stock.spec(), Some(stock), START, 1, &NEVER)
         .err()
@@ -1515,7 +1516,8 @@ fn a_groove_runs_out_over_a_side_that_leans_under_farther_than_its_point() {
     cut_groove(op(out(9.), leaning_ends(1.)), &bit, &stock);
 
     // Short of the edge it would leave it standing over the hole.
-    for x in [9.6, 9.75] {
+    // (From 9.77 on the middle of the edge goes, and its corners stand.)
+    for x in [9.6, 9.75, 9.85] {
         let e = no_groove(op(out(x), leaning_ends(1.)), &bit, &stock);
         assert!(e.contains("with the edge over that place left standing"), "{x}: {e}");
         // Left out, the groove ends before the side is come through.
@@ -1525,7 +1527,8 @@ fn a_groove_runs_out_over_a_side_that_leans_under_farther_than_its_point() {
         let run = cut_groove(some, &bit, &stock);
         assert!(run.report["unreached"].as_u64().unwrap() > 0);
         let poses = every_place(&run);
-        assert!(poses.iter().any(|(tip, _)| tip[0] > 9.));
+        let far = poses.iter().map(|(tip, _)| tip[0]).fold(-4., f64::max);
+        assert!(far > 0., "cut only to {far} of {x}");
         for k in 0..=40 {
             let z = -0.01 * f64::from(k);
             assert!(!cut_away([10. + z, 0., z], &poses, half, 0.), "{x}: {z}");

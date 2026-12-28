@@ -41,8 +41,9 @@
 //!    - the way straight up the side stays between the groove's flanks, seen
 //!      along the cut, so from any place of the groove's section on that side
 //!      it leads to the edge inside the section;
-//!    - all of the side within the section, less the width's error, is gone:
-//!      the cells of claim 3, laid on the side instead of the surface.
+//!    - all of the side within the section, less the width's error, is gone, up
+//!      to the edge: the cells of claim 3, laid on the side instead of the
+//!      surface.
 //!
 //!    So the opening in the side is the groove's own section, open up to the
 //!    surface. The tool stands no farther over than the cone leans out, so all

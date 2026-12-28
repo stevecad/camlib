@@ -64,8 +64,9 @@ pub(crate) struct Opening {
 /// What is known of a move through an opening.
 pub(crate) struct Passage {
     pub clearance: PoseClearance,
-    /// What of the sides that lean under farther than the cutter leans out it
-    /// comes out through, deeper than the surface. Empty unless clear.
+    /// The sides that lean under farther than the cutter leans out and that it
+    /// comes out through, as far as they lie in the opening, up to the surface.
+    /// Empty unless clear, and where it is through none deeper than that.
     pub through: Vec<[Vec3; 3]>,
 }
 
@@ -139,14 +140,14 @@ impl Opening {
     }
     /// What of a facet lies outside, as triangles added to `out`. A facet
     /// without area is the edge of its neighbours, which are asked themselves.
-    /// What of a side that leans under too far lies in the box and deeper than
-    /// the surface goes to `deep` where the opening may go `through` it.
+    /// What of a side that leans under too far lies in the box is no part of
+    /// that, but added to `leaning`, where the opening may go `through` it.
     fn outside(
         &self,
         t: &[Vec3; 3],
         own: bool,
         out: &mut Vec<[Vec3; 3]>,
-        deep: &mut Vec<[Vec3; 3]>,
+        leaning: &mut Leaning,
     ) {
         let Some(normal) = facing(t) else {
             return;
@@ -155,6 +156,7 @@ impl Opening {
             out.push(*t);
             return;
         };
+        let through = self.through && self.leans(t);
         let mut rest = t.to_vec();
         let sides = [
             [self.low[0], self.high[0]],
@@ -167,15 +169,28 @@ impl Opening {
                     continue;
                 }
                 let [within, beyond] = parted(&rest, |p| sign * (self.place.local(p)[k] - at));
-                let under = k == 2 && sign < 0. && self.through && self.leans(t);
-                fan(&beyond, if under { &mut *deep } else { &mut *out });
+                let deep = through && k == 2 && sign < 0.;
+                let to = if deep { &mut leaning.deep } else { &mut *out };
+                fan(&beyond, to);
                 if within.len() < 3 {
                     return;
                 }
                 rest = within;
             }
         }
+        if through {
+            fan(&rest, &mut leaning.edge);
+        }
     }
+}
+
+/// What of the sides that lean under too far lies in an opening.
+#[derive(Default)]
+struct Leaning {
+    /// Deeper than the surface goes.
+    deep: Vec<[Vec3; 3]>,
+    /// At the surface's own height: the edge over it.
+    edge: Vec<[Vec3; 3]>,
 }
 
 /// A convex polygon as triangles, added to `out`.
@@ -339,7 +354,7 @@ impl ObliqueSurface {
             exact: true,
         };
         let stretch = Stretch::new(&whole, check.fixed, check.guard);
-        let (mut outside, mut deep) = (vec![], vec![]);
+        let (mut outside, mut leaning) = (vec![], Leaning::default());
         let mut facets: Vec<[Vec3; 3]> = vec![];
         for (surface, is_own) in [(Some(own), true), (rest, false)] {
             let Some(surface) = surface else {
@@ -354,7 +369,7 @@ impl ObliqueSurface {
             };
             for t in met {
                 let t = &surface.triangles[t as usize];
-                opening.outside(t, is_own, &mut outside, &mut deep);
+                opening.outside(t, is_own, &mut outside, &mut leaning);
                 facets.push(*t);
             }
         }
@@ -368,12 +383,16 @@ impl ObliqueSurface {
             };
             ObliqueSurface::new(&pieces, cancel)
         };
-        // Of the sides that lean too far under: what it does come out through.
-        // All it met that lies past that is outside.
+        // Of the sides that lean too far under: what it does come out through,
+        // the edge over that with it. All it met that lies past it is outside.
         let mut through = vec![];
         // Numeric safety: a mesh may say it has no error at all.
         let off = self.surface_error.max(1e-6);
-        for t in deep {
+        let deep = leaning.deep.into_iter().map(|t| (t, true));
+        for (t, deep) in deep.chain(leaning.edge.into_iter().map(|t| (t, false))) {
+            if !deep && through.is_empty() {
+                break;
+            }
             let piece = indexed(vec![t])?;
             let Some(stop) = piece.prove(&body, &mut check)? else {
                 continue;
@@ -425,9 +444,9 @@ mod tests {
     }
     /// What of a facet lies outside an opening through nothing but the surface.
     fn kept_outside(t: &[Vec3; 3], own: bool, out: &mut Vec<[Vec3; 3]>) {
-        let mut deep = vec![];
-        opening().outside(t, own, out, &mut deep);
-        assert!(deep.is_empty(), "{deep:?}");
+        let mut leaning = Leaning::default();
+        opening().outside(t, own, out, &mut leaning);
+        assert!(leaning.deep.is_empty() && leaning.edge.is_empty());
     }
 
     #[test]
@@ -504,22 +523,25 @@ mod tests {
     #[test]
     fn what_leans_farther_is_kept_apart_where_it_may_be_gone_through() {
         // The wedge's face of before carried on up to the surface, whose
-        // heights end 0.1 deep: what is deeper is given back, the rest is the
-        // surface's edge.
+        // heights end 0.1 deep: what is deeper and the edge over it are given
+        // back apart.
         let mut open = opening();
         open.through = true;
         let wedge = [[0., -0.2, -0.5], [0., 0.3, 0.], [1., -0.2, -0.5]];
-        let (mut out, mut deep) = (vec![], vec![]);
-        open.outside(&wedge, false, &mut out, &mut deep);
+        let (mut out, mut leaning) = (vec![], Leaning::default());
+        open.outside(&wedge, false, &mut out, &mut leaning);
         assert!(out.is_empty(), "{out:?}");
-        let kept: f64 = deep.iter().map(area).sum();
         // Of a triangle 0.5 high the top 0.1 is a twenty-fifth.
-        assert!((kept - area(&wedge) * 0.96).abs() < 1e-9, "{kept}");
+        for (part, share) in [(&leaning.deep, 0.96), (&leaning.edge, 0.04)] {
+            let kept: f64 = part.iter().map(area).sum();
+            assert!((kept - area(&wedge) * share).abs() < 1e-9, "{kept}");
+        }
         // Lying along the surface it is the far side of a thin part.
         let flat = [[0., -0.2, -0.3], [0., 0.2, -0.29], [1., -0.2, -0.3]];
-        let (mut out, mut deep) = (vec![], vec![]);
-        open.outside(&flat, false, &mut out, &mut deep);
-        assert_eq!((out, deep), (vec![flat], vec![]));
+        let (mut out, mut leaning) = (vec![], Leaning::default());
+        open.outside(&flat, false, &mut out, &mut leaning);
+        assert_eq!(out, [flat]);
+        assert!(leaning.deep.is_empty() && leaning.edge.is_empty());
     }
 
     #[test]

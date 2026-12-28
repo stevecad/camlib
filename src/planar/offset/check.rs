@@ -903,7 +903,7 @@ fn guard(outline: &Outline) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::{ConstructionOptions, PlanarRegion};
+    use super::super::super::{ConstructionOptions, PlanarRegion, PreparedRegion};
     use super::*;
     use std::f64::consts::{FRAC_PI_8, TAU};
 
@@ -1217,5 +1217,84 @@ mod tests {
         }
         assert!(passed > 250, "{passed}");
         assert!(asked_for.into_iter().all(|n| n > 5000), "{asked_for:?}");
+    }
+
+    /// An outline as a sliced mesh gives it: many short facets round a waved
+    /// oval, its corners rounded to a file's decimals, some with noise.
+    fn sliced(r: &mut Random, case: i32) -> PreparedRegion {
+        let facets = 20 + (r.next() * 1500.) as usize;
+        let round = 10f64.powi(3 + case % 4);
+        let noise = [0., 1e-6, 1e-5, 1e-4][(case % 4) as usize];
+        let (a, b) = (r.within(3., 40.), r.within(3., 40.));
+        let (waves, wave) = (f64::from(2 + case % 5), r.within(0., 0.3));
+        let points = (0..facets)
+            .map(|i| {
+                let t = i as f64 / facets as f64 * TAU;
+                let far = 1. + wave * (waves * t).cos();
+                let p = [a * far * t.cos(), b * far * t.sin()];
+                let [x, y] = p.map(|v| ((v + r.within(-1., 1.) * noise) * round).round() / round);
+                [x, y, 0.]
+            })
+            .collect();
+        region(&[points]).prepare(OPTIONS).unwrap()
+    }
+
+    #[test]
+    fn an_offset_the_kernel_gets_wrong_is_made_again_and_right() {
+        // Of 26674 offsets of such outlines, and of their offsets, 67 came out
+        // of the kernel wrong, most by millimetres and well formed. Of those:
+        // one 1e-4 off, one 14 mm, one that runs through the outline itself,
+        // two made right by chords alone, and one with a hole of nothing.
+        let (mut wrong, mut chords) = (0, 0);
+        for (seed, case) in [
+            (0x468f_75f6_91b3_9d02, 3914),
+            (0x258b_d924_e472_5bfb, 3605),
+            (0x50a2_bda0_756a_600e, 8541),
+            (0x1f74_fa61_2209_fb8c, 4256),
+            (0x93ea_d2e5_b65c_06e2, 7348),
+        ] {
+            let mut r = Random(seed);
+            let mut source = sliced(&mut r, case);
+            for step in 0..3 {
+                let size = 10f64.powf(r.within(-2., 1.));
+                let delta = if r.next() < 0.5 { size } else { -size };
+                let first = super::super::offset_components(
+                    &source.shape,
+                    delta,
+                    source.epsilon,
+                    source.origin,
+                )
+                .and_then(|c| source.finish(c, "", 0., None, 0., 0.));
+                let right = first.is_ok_and(|made| {
+                    let made = &made.region().definition.components;
+                    offset(&source.definition.components, made, asked(delta)).is_ok()
+                });
+                wrong += usize::from(!right);
+
+                let made = source.offset_prepared(delta).unwrap();
+                chords += usize::from(made.report().backend.contains("chorded"));
+                let stated = made.report().region.boundary_error_mm;
+                let mut points = Random(7);
+                for _ in 0..400 {
+                    let p = [points.within(-60., 60.), points.within(-60., 60.)];
+                    let from = source.query(p).unwrap().signed_clearance_mm.unwrap();
+                    if (from - delta).abs() <= 4. * stated {
+                        continue;
+                    }
+                    let found = made.region().query(p).unwrap().signed_clearance_mm;
+                    assert_eq!(
+                        found.is_some_and(|d| d > 0.),
+                        from > delta,
+                        "{case}, {step}: {p:?}, {delta}: {from} {found:?}"
+                    );
+                }
+                source = made.into_parts().1;
+                if source.definition().components.is_empty() {
+                    break;
+                }
+            }
+        }
+        // Another host's cosines round the outlines otherwise in places.
+        assert!(wrong > 2, "{wrong} wrong at first, {chords} made of chords");
     }
 }
