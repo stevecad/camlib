@@ -1888,20 +1888,25 @@ tool lies on neither side of its groove and undercuts none.
 Three things are proven of the groove cut, against the mesh:
 
 1. *Nothing else is cut.* For each move take the box on the surface that is the
-   declared groove and the stated error wide on either side, and as long as the
-   move and what the cone reaches before and behind it. The facets are parted along
+   declared groove and the stated error (less the mesh's own) wide on either side,
+   and as long as the move and what the cone reaches before and behind it. Where the
+   normal turns about the curve the two ends of a move have the groove on either side
+   of the tip's line, and the box is as wide as both allow. The facets are parted along
    its planes. The whole cutter, not shrunk, stays more than the mesh's error off
    every piece outside (8.4's proof), so whatever it opens is inside. A wall that
    stands up in the box counts as outside from where it is higher than the surface
-   may be there, and so does a face along the surface deeper than that: the far
-   side of a thin part. Faces that go down from the surface's edge may be cut,
-   where a groove runs out.
+   may be there, and so does the far side of a thin part. Faces that go down from
+   the surface's edge may be cut, where a groove runs out; of those that lean under
+   the surface, only such as lean by less than `h - κ`. From a point of such a face
+   inside the cone the way up the face, at most `h` from the tool's axis, stays inside
+   it, so the face is open up to the surface; the cutter cannot come out through the
+   underside of a wedge and leave its edge standing.
 2. *The depth.* The tip's line is straight and the facets are flat: the height of
    the one over the other is linear between the edges it crosses, so its ends give
-   the greatest error.
+   the greatest error, held to `path_error_mm` and the mesh's error.
 3. *The width.* The surface inside the declared groove less the stated error is cut
    into cells along the curve, and each cell has a place of the cut at which all its
-   corners are inside the cutter. The cutter is convex, so the cell is; so the
+   corners are inside the cutter by the mesh's error. The cutter is convex, so the cell is; so the
    surface there is gone. Where the tool leads, its cone is widest beside its point,
    and the place is taken from the move that has it there.
 

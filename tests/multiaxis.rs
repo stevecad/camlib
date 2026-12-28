@@ -1303,6 +1303,69 @@ fn a_leaning_point_leaves_the_groove_the_report_says() {
 }
 
 #[test]
+fn a_groove_that_winds_round_a_bar_keeps_both_its_edges() {
+    // 45 degrees round a bar of radius 5: the normal turns about the curve by
+    // 1/10 rad a mm, so the point goes from one side of a straight move to
+    // the other. With 60 degrees and 0.4 deep each edge is 0.2309 off in a
+    // flat face; the bar bends by 1/10 across the curve, which brings it
+    // 0.2309^2 tan 30 / 20 = 0.0015 nearer.
+    let on = |u: f64, v: f64| {
+        let a = u / 5.;
+        [5. * a.sin(), v, 5. * (a.cos() - 1.)]
+    };
+    let line: Vec<Vec3> = (0..=60)
+        .map(|k| on(-1.5 + 0.05 * k as f64, -1.5 + 0.05 * k as f64))
+        .collect();
+    let stock = block([-2., -8., -5.], [2., 8., 1.]);
+    let bit = point(60., 0.);
+    let run = cut_groove(groove(round_face(5., 1.), line, 0.4, 0.03), &bit, &stock);
+    let poses = every_place(&run);
+    let half = 30f64.to_radians();
+    for k in -8..=8 {
+        let at = 0.15 * k as f64;
+        for side in [1., -1.] {
+            let found = edge(&poses, half, 0., |s| {
+                let aside = side * s * std::f64::consts::FRAC_1_SQRT_2;
+                on(at + aside, at - aside)
+            });
+            // The path's error moves it by itself and by tan 30 of it, the
+            // steps between the places and along the surface by 0.002.
+            assert!((found - 0.2294).abs() < 0.012, "{found} at {at}");
+        }
+    }
+}
+
+#[test]
+fn a_groove_goes_round_a_corner_as_wide_as_before_it() {
+    // Leading or not, 60 degrees and 0.4 deep: 0.4 cot(t) to either side,
+    // cos t = sin 30 / cos(lead).
+    let stock = block([-10., -5., -5.], [10., 5., 0.]);
+    let bit = point(60., 0.);
+    let half = 30f64.to_radians();
+    for (leading, wide) in [(0., 0.230_94), (15., 0.241_99)] {
+        let corner = vec![[-5., 0., 0.], [0., 0., 0.], [0., 4., 0.]];
+        let mut op = groove(flat_face(), corner, 0.4, 0.05);
+        op.axis = lead(leading, 0.);
+        let run = cut_groove(op, &bit, &stock);
+        assert_eq!(run.report["unreached"], 0);
+        assert_eq!(run.report["cuts"], 1);
+        let poses = every_place(&run);
+        for side in [1., -1.] {
+            let first = edge(&poses, half, 0., |s| [-2.5, side * s, 0.]);
+            let second = edge(&poses, half, 0., |s| [side * s, 2., 0.]);
+            for found in [first, second] {
+                assert!((found - wide).abs() < 0.003, "{found}, not {wide}");
+            }
+        }
+        // Turning toward +Y at the corner cuts nothing beyond the outer edge.
+        for k in 0..=20 {
+            let p = [-0.5 + 0.025 * k as f64, -0.3, 0.];
+            assert!(!cut_away(p, &poses, half, 0.), "{p:?}");
+        }
+    }
+}
+
+#[test]
 fn a_groove_cuts_the_surface_and_nothing_else_of_the_part() {
     let stock = block([-10., -5., -5.], [10., 5., 5.]);
     let bit = point(90., 0.);
@@ -1336,8 +1399,32 @@ fn a_groove_cuts_the_surface_and_nothing_else_of_the_part() {
     let e = no_groove(thin, &bit, &stock);
     assert!(e.contains("into the part beside the groove"), "{e}");
 
+    // The edge of a wedge, 45 degrees between the surface and the face under
+    // it: 0.35 from the edge that face is 0.35 deep. A slender point, 0.2309
+    // to either side, comes out through it with the edge still standing. A
+    // blunt one opens the edge itself, 0.4767 to either side.
+    let edge_of = |bit: &ToolAssembly| {
+        let mut op = groove(plate(20., [-5., 0.35]), line.clone(), 0.4, 0.05);
+        let under = quad(
+            [-20., -4.65, -5.],
+            [-20., 0.35, 0.],
+            [20., 0.35, 0.],
+            [20., -4.65, -5.],
+        );
+        op.part = Some(mesh(under.to_vec(), 0.));
+        op.plan(bit, stock.spec(), Some(&stock), START, 1, &NEVER)
+    };
+    let e = edge_of(&point(60., 0.))
+        .err()
+        .expect("the wedge is thinner than the groove is deep");
+    assert!(e.contains("into the part beside the groove"), "{e}");
+    let blunt = point(100., 0.);
+    let run = drain(edge_of(&blunt).unwrap(), &stock);
+    assert_eq!(cuts(&run).count(), 1);
+
     // Out at both ends of the part, through its upright sides.
-    let mut out = groove(flat_face(), vec![[-10., 0., 0.], [10., 0., 0.]], 0.4, 0.05);
+    let across = vec![[-10., 0., 0.], [10., 0., 0.]];
+    let mut out = groove(plate(10., [-5., 5.]), across, 0.4, 0.05);
     let mut sides = vec![];
     for (x, y) in [(10., 5.), (-10., -5.)] {
         sides.extend(quad([x, -y, -5.], [x, y, -5.], [x, y, 0.], [x, -y, 0.]));

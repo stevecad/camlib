@@ -4276,8 +4276,10 @@ The groove meant is the one that cutter leaves in a flat face at that depth and
 lean: `tip_diameter + 2 depth tan(angle / 2)` wide when it stands square. What is
 proven of the one cut (the mathematics is [8.7](multi-axis.md#87-multi-axis-contouring)):
 
-- **Depth**: within `path_error_mm` all along, between the contacts too.
-- **Width**: each edge within `width_error_mm` of where it is in the flat face, and
+- **Depth**: within `path_error_mm`, and the mesh's own `surface_error_mm`, all along,
+  between the contacts too.
+- **Width**: each edge within `width_error_mm` of where it is in the flat face, measured
+  from the line the tool follows (within `path_error_mm` of the curve), and
   all of the surface between them gone. You have to give it: where a surface bends
   across the groove its edges come nearer (over a round) or farther (in a hollow),
   by about `x^2 tan(angle / 2) / 2R` at `x` from the middle, and only you know what
@@ -4286,7 +4288,9 @@ proven of the one cut (the mathematics is [8.7](multi-axis.md#87-multi-axis-cont
 - **Nothing else**: the cutter goes through that opening of the surface and stays
   off the rest of the surface and `part`; neck, shank and holder keep `clearance_mm`.
   A groove may run out through the side of the part. It may not come out at the
-  far side of a thin one, or run into a wall beside it.
+  far side of a thin one or through the underside of a wedge, or run into a wall beside
+  it. `part`'s facets too are counterclockwise seen from outside: that tells its sides
+  from its far side.
 
 At the ends of a curve, and on the outside of a corner in it, the groove has the
 round of the cutter. A tool that leads or trails opens it to its full width a
@@ -4306,6 +4310,7 @@ deeper each time. The report's `groove` has the width (least and greatest, as th
 tool leans) and the most the depth and the edges are off. A finished part
 (`SolidCheck`) that the stock is compared with needs the groove in it: against one
 without, the groove is a gouge.
+
 ## Round a rotary axis: `Wrap`, `RotaryRoughing`, `RotaryFinishing`
 
 The part turns about a line of it while the tool, along the line's radius,

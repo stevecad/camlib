@@ -227,8 +227,11 @@ class Runs(unittest.TestCase):
             out = math.hypot(x, y)
             if not 3.8 < out < 6.2:
                 continue
-            # What is there at the cell's middle lies between what is certain and what is possible, and both are no
-            # farther from it than the groove rises over two cells.
+            # A Z ray stands for its whole cell. What is possible there is the highest the cutter left over the cell's
+            # corners, half a diagonal from its middle; what is certain is what a cutter wider by half a diagonal
+            # leaves, its point lower by half a diagonal times the sine of its lean, 0.009. So the groove's own height
+            # lies between them, and both are heights it has within half a diagonal; the other half is room for the
+            # cells where one move ends and the next begins.
             heights = [height(out + k * across / 4) for k in range(-8, 9)]
             self.assertLessEqual(low, height(out) + slack, (x, y))
             self.assertGreaterEqual(high, height(out) - slack, (x, y))

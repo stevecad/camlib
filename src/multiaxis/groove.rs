@@ -15,19 +15,25 @@
 //! the plane of outward normal `u` holds it where `u . a = -sin h`, which
 //! gives each flank's direction, and it lies `t cos h` off the tip's centre.
 //!
-//! **Claims**, all against the mesh, whose own error adds to them:
+//! **Claims**, for the line the tool follows, which is within `path_error_mm`
+//! of the curve:
 //!
 //! 1. *Nothing else is cut.* Each move goes through one opening of the
 //!    surface no wider than the declared groove and `width_error_mm` on either
 //!    side (`surface::oblique::opening`): cutter, neck, shank and holder stay
-//!    off all the rest of the part. This is a proof for the whole move.
+//!    off all the rest of the part. This is a proof for the whole move. The
+//!    opening is made on the mesh, and a point of the true surface is up to
+//!    `surface_error` from the mesh's, along the surface too: the mesh is held
+//!    to the width's error less that (`Groove::margin`).
 //! 2. *The depth.* The tip runs a straight line, the facets are flat, so the
 //!    surface's height over that line is straight between the edges it
-//!    crosses: its ends give the greatest error, held to `path_error_mm`.
+//!    crosses: its ends give the greatest error, held to `path_error_mm` and
+//!    the mesh's own.
 //! 3. *The width is there.* The surface within the declared groove less
 //!    `width_error_mm` on either side is cut into cells, and every cell lies
-//!    whole inside the cutter at one place of the cut: its corners do, and
-//!    the cutter is convex. So all of it is gone.
+//!    whole inside the cutter at one place of the cut, deeper than the mesh's
+//!    error: its corners do, and the cutter is convex. So all of it is gone.
+//!    The cells too reach out by that error for the true surface.
 //!
 //! Where the surface bends across the groove its edges come out nearer or
 //! farther than in a flat face, by about `x^2 tan(h) / 2R`; what that makes is
@@ -158,8 +164,12 @@ struct Stretch {
     span: [f64; 2],
     /// The surface's height over the tip's line at both.
     heights: [f64; 2],
-    /// The declared edges at its ends, `[left, right]`, off the line.
+    /// The declared edges at its ends, `[left, right]`, off the tip's line. A
+    /// normal that turns about the curve between the two contacts puts them
+    /// to one side of it at one end and to the other at the other.
     edges: [[f64; 2]; 2],
+    /// How much the declared groove's own sides differ between its ends.
+    change: f64,
     spread: f64,
 }
 
@@ -249,10 +259,10 @@ impl Groove {
             ));
         }
         let half = tip + depth_mm * sin / cos;
-        let least = 2. * surface_error / cos;
+        let least = (surface_error + surface_error / cos) / (1. - ROOM);
         if !(width_error_mm.is_finite() && width_error_mm > least && width_error_mm < half) {
             return Err(format!(
-                "width_error_mm {width_error_mm} must be more than {least:.4} (twice what the surface's own error makes of an edge) and less than half the groove's width, {half:.4}"
+                "width_error_mm {width_error_mm} must be more than {least:.4} (what the surface's own error takes of it) and less than half the groove's width, {half:.4}"
             ));
         }
         let radius = cutter.diameter_mm / 2.;
@@ -432,10 +442,15 @@ impl Groove {
         let edges = Self::edges(&declared, contact.normal, contact.feed);
         Ok((edges, self.edges_off(contact, pose, edges)?))
     }
-    /// Of the width's error, what an edge may be off at a contact: the rest is
-    /// the mesh's own error and the room of claim 3.
+    /// Of the width's error, what an edge on the mesh may be off anywhere: a
+    /// point of the true surface is up to the mesh's error beside it.
+    fn margin(&self) -> f64 {
+        self.spec.width_error_mm - self.surface_error
+    }
+    /// Of that, what an edge may be off at a contact: the rest is what the
+    /// mesh's error makes of a flank, and the room of claim 3.
     fn allowed(&self) -> f64 {
-        (1. - ROOM) * self.spec.width_error_mm - self.surface_error / self.cos
+        self.margin() - ROOM * self.spec.width_error_mm - self.surface_error / self.cos
     }
 
     /// The tool set for the groove at `contact`, proven to cut nothing but it.
@@ -464,7 +479,10 @@ impl Groove {
         for (k, side) in ["left", "right"].into_iter().enumerate() {
             if off[k].abs() > self.allowed() {
                 let slope = self.sin / self.cos;
-                let need = (off[k].abs() + slope * self.path_error + self.surface_error / self.cos)
+                let need = (off[k].abs()
+                    + slope * self.path_error
+                    + self.surface_error
+                    + self.surface_error / self.cos)
                     / (1. - ROOM);
                 return Ok(Err(Blocked::Groove(format!(
                     "the surface bends across the groove here, or the tool leans otherwise than asked: on the {side} its edge comes out {:.4} mm {} than the {:.4} mm a flat face has; cut less deep, use a more slender point, or allow a width_error_mm of at least {:.4}",
@@ -517,26 +535,43 @@ impl Groove {
         if q[0] <= p[0] {
             return hollow();
         }
+        let left = place.axes[1];
         let mut spread = 0f64;
-        let mut edges = [[0.; 2]; 2];
-        for (edges, contact) in edges.iter_mut().zip([from, to]) {
+        let (mut wide, mut edges) = ([[0.; 2]; 2], [[0.; 2]; 2]);
+        for (k, contact) in [from, to].into_iter().enumerate() {
             let Some(way) = tangent(feed, contact.normal) else {
                 return hollow();
             };
-            match self.declared(contact, way) {
+            // The axis asked for along this stretch: at a corner the
+            // contact's own feed is between two.
+            let along_it = Contact {
+                feed: way,
+                ..*contact
+            };
+            match self.declared(&along_it, way) {
                 Ok(section) => {
-                    *edges = Self::edges(&section, contact.normal, way);
+                    wide[k] = Self::edges(&section, contact.normal, way);
                     spread = spread.max(section.spread);
                 }
                 Err(why) => return Some(Err(why)),
             }
+            let to = sides(contact.normal, way);
+            let at = place.local(contact.point)[1];
+            edges[k] = [
+                at + wide[k][0] * dot(to[0], left),
+                -at - wide[k][1] * dot(to[1], left),
+            ];
         }
+        let change = (wide[0][0] - wide[1][0])
+            .abs()
+            .max((wide[0][1] - wide[1][1]).abs());
         Some(Ok(Stretch {
             place,
             length: distance(a.0, b.0),
             span: [p[0], q[0]],
             heights: [p[2], q[2]],
             edges,
+            change,
             spread,
         }))
     }
@@ -561,7 +596,13 @@ impl Groove {
         (to, b): (&Contact, Pose),
         run: Option<&Stretch>,
     ) -> Result<Opening, Blocked> {
-        let error = self.spec.width_error_mm;
+        let error = self.margin();
+        // A side of the cone nowhere leans less from the normal than this.
+        let steepest = |normal: Vec3| {
+            let lean = angle_between(a.1, normal).max(angle_between(b.1, normal));
+            let half = metallic::atan2(self.sin, self.cos);
+            metallic::sin((half - lean).max(NO_FLANK))
+        };
         if let Some(run) = run {
             let [f, _, n] = run.place.axes;
             let [low, high] = [
@@ -576,6 +617,7 @@ impl Groove {
                 low: [run.span[0].min(0.) - behind, -right],
                 high: [run.span[1].max(run.length) + ahead, left],
                 surface: [low, high],
+                under: steepest(n),
             });
         }
         // In one place: as far each way as either pose reaches.
@@ -613,6 +655,7 @@ impl Groove {
             low: [-ways[0][1] - error, -ways[1][1] - error],
             high: [ways[0][0] + error, ways[1][0] + error],
             surface: [-spread, spread],
+            under: steepest(n),
         })
     }
 
@@ -664,9 +707,8 @@ impl Groove {
     /// The most the depth is off along a stretch, or why it is no groove as
     /// declared.
     fn follows(&self, run: &Stretch, a: Pose, b: Pose) -> Result<f64, Blocked> {
-        let error = self.spec.width_error_mm;
-        let [l, r] = [0, 1].map(|k| [run.edges[0][k], run.edges[1][k]]);
-        if (l[0] - l[1]).abs().max((r[0] - r[1]).abs()) > ROOM * error {
+        let margin = self.margin();
+        if run.change > ROOM * self.spec.width_error_mm {
             return Err(Blocked::Groove(
                 "the tool leans against the surface ever more along the curve, so the groove's width changes faster than width_error_mm lets one move follow; use an axis that keeps to the surface (SurfaceAxis)".into(),
             ));
@@ -674,7 +716,7 @@ impl Groove {
         let place = &run.place;
         let [f, left, n] = place.axes;
         let [from, to] = run.span;
-        let wide = l[0].max(l[1]).max(r[0]).max(r[1]);
+        let wide = run.edges.iter().flatten().copied().fold(0., f64::max);
         let facets: Vec<[Vec3; 3]> = self
             .own
             .facets_in(place, [from, -wide, 0.], [to, wide, self.rim[0]])
@@ -734,7 +776,7 @@ impl Groove {
         // The surface inside the declared groove lies over both flanks.
         for (k, way) in [left, left.map(|v| -v)].into_iter().enumerate() {
             let sign = if k == 0 { 1. } else { -1. };
-            let inner = run.edges[0][k].max(run.edges[1][k]) - error;
+            let inner = run.edges[0][k].max(run.edges[1][k]) - margin;
             let mut flanks = vec![];
             for axis in [a.1, b.1] {
                 flanks.push(self.flank(axis, way, n).ok_or(Blocked::Cutter)?);
@@ -747,7 +789,7 @@ impl Groove {
                         .map(|flank| dot(flank.point(p[2]), way) - sign * p[1])
                         .fold(f64::INFINITY, f64::min);
                     // Numeric safety: the rounding of a flat face.
-                    if room < error - self.allowed() - 1e-9 {
+                    if room < margin - self.allowed() - 1e-9 {
                         return Err(self.narrow(place, run, f));
                     }
                 }
@@ -876,7 +918,7 @@ impl Groove {
             let axis = turned(a.1, b.1, 0.5);
             for (sign, k) in [(1., 0), (-1., 1)] {
                 let way = left.map(|v| sign * v);
-                let inner = run.edges[0][k].max(run.edges[1][k]) - self.spec.width_error_mm;
+                let inner = run.edges[0][k].max(run.edges[1][k]) - self.margin();
                 let Some(flank) = self.flank(axis, way, n) else {
                     return Ok(Err(Blocked::Cutter));
                 };
@@ -906,7 +948,7 @@ impl Groove {
                     }
                     let middle = (from + to) / 2.;
                     let at = start + middle - ahead;
-                    let on_it = at >= first && at <= last;
+                    let on_it = (first..=last).contains(&at);
                     let own = start + middle.clamp(0., run.length);
                     let near = [at.clamp(first, last), own];
                     if near.into_iter().any(|u| inside(&points, pose_at(u))) {

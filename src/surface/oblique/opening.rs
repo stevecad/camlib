@@ -46,6 +46,9 @@ pub(crate) struct Opening {
     pub high: [f64; 2],
     /// Between which heights the surface it is let into lies there.
     pub surface: [f64; 2],
+    /// The sine of the least angle between the third direction and a side of
+    /// the cutter, whichever way round it.
+    pub under: f64,
 }
 
 /// A convex polygon parted by the plane `beyond = 0`: what is on the near
@@ -84,17 +87,25 @@ impl Opening {
     /// wall of it no higher than the surface is there. Of the rest of the
     /// part a face that goes down from the surface's edge may be cut, where
     /// a groove runs out of the part. One that lies along the surface may only
-    /// where it carries the surface on: deeper it is another face, such as
-    /// the far side of a thin part.
+    /// where it carries the surface on: deeper it is another face.
+    ///
+    /// The far side of a thin part or of a wedge faces down. One that lies
+    /// along the surface may be cut nowhere. One that leans under it by less
+    /// than every side of the cutter leans out is a side of the part: from a
+    /// point of it inside the cutter the way up the face stays inside, for it
+    /// is nearer the tool's axis than the cutter's side is, so what is opened
+    /// there is open up to the surface. One that leans farther may only be cut
+    /// at the surface's own height: deeper the cutter could come out through
+    /// it with the edge still standing.
     fn heights(&self, normal: Vec3, own: bool) -> Option<[f64; 2]> {
         let up = dot(normal, self.place.axes[2]);
         let [low, high] = self.surface;
-        if own && up < -LEVEL {
+        if up < -LEVEL {
             None
-        } else if own && up > LEVEL {
-            Some([f64::NEG_INFINITY, f64::INFINITY])
-        } else if up.abs() > LEVEL {
+        } else if up < -self.under || (up > LEVEL && !own) {
             Some([low, high])
+        } else if up > LEVEL {
+            Some([f64::NEG_INFINITY, f64::INFINITY])
         } else {
             Some([f64::NEG_INFINITY, high])
         }
@@ -302,6 +313,7 @@ mod tests {
             low: [-1., -0.5],
             high: [3., 0.5],
             surface: [-0.1, 0.1],
+            under: 0.5,
         }
     }
 
@@ -341,17 +353,39 @@ mod tests {
 
     #[test]
     fn the_far_side_of_a_thin_part_is_no_part_of_the_opening() {
-        // Facing down 0.3 under the surface, whole inside the box's plan.
-        let under = [[0., -0.2, -0.3], [1., 0.2, -0.3], [2., -0.2, -0.3]];
-        for own in [true, false] {
-            let mut out = vec![];
-            opening().outside(&under, own, &mut out);
-            assert_eq!(out.len(), 1, "{own}");
+        // Facing down 0.3 under the surface, whole inside the box's plan, and
+        // a foil's, no deeper than the surface itself may be.
+        let level = |z: f64| [[0., -0.2, z], [1., 0.2, z], [2., -0.2, z]];
+        let under = level(-0.3);
+        for t in [under, level(-0.05)] {
+            for own in [true, false] {
+                let mut out = vec![];
+                opening().outside(&t, own, &mut out);
+                assert_eq!(out, [t], "{own}");
+            }
         }
         // The surface itself falls that far on a small dome: it is let into.
         let falling = [under[0], under[2], under[1]];
         let mut out = vec![];
         opening().outside(&falling, true, &mut out);
         assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn a_side_may_lean_under_the_surface_no_farther_than_the_cutter_leans_out() {
+        // The cutter's side is 30 degrees off the upright. A face 45 degrees
+        // under, z = y - 0.3 from 0.5 to 0.1 deep, is the underside of a
+        // wedge; one 20 degrees under, 0.5 to 0.2253 deep, a side of the part.
+        let wedge = [[0., -0.2, -0.5], [0., 0.2, -0.1], [1., -0.2, -0.5]];
+        let side = [[0., 0., -0.5], [0., 0.1, -0.2253], [1., 0., -0.5]];
+        for own in [true, false] {
+            let mut out = vec![];
+            opening().outside(&wedge, own, &mut out);
+            let kept: f64 = out.iter().map(area).sum();
+            assert!((kept - area(&wedge)).abs() < 1e-9, "{own}: {kept}");
+            let mut out = vec![];
+            opening().outside(&side, own, &mut out);
+            assert!(out.is_empty(), "{own}: {out:?}");
+        }
     }
 }
