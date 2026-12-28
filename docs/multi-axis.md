@@ -1995,7 +1995,13 @@ beam.
   axis, through the sheet. The beam's axis is offset from the cut face by
   `k/2` **across the beam**, that is by `k/(2 cos φ)` measured in the
   sheet's plane. The cut's length through the sheet is `s / cos φ`, which
-  is what the declared cutting data must be for.
+  is what the declared cutting data must be for. `k` may be declared by
+  `φ`: a laser's kerf through `s / cos φ` of plate is not the upright one.
+  Each pass then has its own `k`, a move that changes the tilt is proven
+  with the widest it comes by (between two declared angles `k` goes evenly
+  from the one to the other), and the stock asks for `k` by the beam's own
+  angle, so a program read back cuts it by the same rule. Into an inside
+  corner the offsets grow with `k`, to that of the line both faces meet in.
 - **Y and K bevels** (with a land) are two or three passes on one edge: a
   vertical pass and one or two bevel passes, each placed by the rule
   above with its own top or bottom reference; the order is declared.

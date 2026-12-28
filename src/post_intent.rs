@@ -555,7 +555,7 @@ impl IntentChecker {
             if let Some(t) = header
                 .tools
                 .iter()
-                .find(|t| t.cutter.shape == crate::tool::CutterShape::Beam)
+                .find(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam { .. }))
             {
                 return Err(format!(
                     "gauge_travel_mm gives a spindle tool's tip travel from its gauge length; beam tool {} has none: declare tip_travel_mm",

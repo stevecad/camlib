@@ -898,7 +898,7 @@ fn an_end_position_is_only_for_planned_milling_runs() {
     assert!(error.contains("an end position is planned after the last operation of a milling operation run"), "{error}");
     // A cutting table has no spindle gauge line.
     let mut table = m.clone();
-    table.tools[0].cutter.shape = camlib::tool::CutterShape::Beam;
+    table.tools[0].cutter.shape = camlib::tool::CutterShape::BEAM;
     let error = table.validate().unwrap_err();
     assert!(
         error.contains("a cutting table has no spindle gauge line"),

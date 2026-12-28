@@ -161,7 +161,7 @@ impl Engine {
         let beams: BTreeSet<String> = header
             .tools
             .iter()
-            .filter(|t| t.cutter.shape == crate::tool::CutterShape::Beam)
+            .filter(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam { .. }))
             .map(|t| t.id.clone())
             .collect();
         let indexed = Indexed::new(header, m)?;

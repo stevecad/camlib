@@ -30,7 +30,18 @@ and Makera's [Carvera.cps](https://github.com/MakeraInc/CarveraProfiles/blob/mai
 - Write `T<n> M6`; M6 measures and applies tool length. No G43, G49 or H
   activation is written. `automatic_tool_length=true` declares calibration
   enabled and that measured lengths agree with the supplied assemblies.
-  Post-change tip positions are explicit table poses; actual changer and
+  Where M6 leaves the spindle is declared: `tool_change_position_mode="table"`
+  with each tool's tip pose, or `"preserve_spindle"`. The stock firmware's M6
+  ends by lifting Z to its clearance height, machine -3 (`coordinate.clearance_z`
+  in Makera's `config.default`, and in `config2.default` for the Carvera Air, whose
+  tools are changed by hand; plan with the table poses where a machine's own config
+  gives another height), and going back to the X
+  and Y it was called at (`ATCHandler.cpp`, `on_main_loop`), and this post
+  calls it at -3, so the spindle ends where it stood: plan with
+  `Setup(tool_change=ToolChangeInPlace(retract_gauge_z_mm=<the work Z of machine
+  Z-3>))`, which brings the old tool up there first. The program then starts at
+  its first tool's tip, and `initial_gauge_length_mm` is that tool's length.
+  Actual changer and
   measurement routes require the caller's machine crash model. This stock ATC
   reference requires both `max_tool_number` and metadata `max_length_register`
   at most 6, following the post's `error6` policy; manual-change profiles are

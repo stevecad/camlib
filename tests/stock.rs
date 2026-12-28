@@ -646,7 +646,7 @@ fn profile_height(shape: &CutterShape, d: f64) -> f64 {
         return f64::INFINITY;
     }
     match *shape {
-        CutterShape::Flat | CutterShape::Beam => 0.,
+        CutterShape::Flat | CutterShape::Beam { .. } => 0.,
         CutterShape::Ball | CutterShape::Probe => 2. - (4. - d * d).max(0.).sqrt(),
         CutterShape::Bull {
             corner_radius_mm: c,

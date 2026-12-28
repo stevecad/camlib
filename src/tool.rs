@@ -18,6 +18,21 @@ fn positive(value: f64) -> bool {
     value.is_finite() && (1e-6..=1e6).contains(&value)
 }
 
+/// The kerf a beam cuts where it leans: `angle_deg` from the vertical, and
+/// the width square to the beam.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaningKerf {
+    pub angle_deg: f64,
+    pub kerf_width_mm: f64,
+}
+/// Declared angles stand at least this far (degrees) apart, the first one from
+/// the vertical, so an angle means one of them and no other.
+const KERF_STEP_DEG: f64 = 1.;
+/// This near (degrees) to a declared angle a beam stands at it: rounding of an
+/// axis is no other angle.
+pub(crate) const KERF_ANGLE_DEG: f64 = 0.01;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CutterShape {
@@ -35,8 +50,14 @@ pub enum CutterShape {
     },
     /// A plasma arc or laser beam: the diameter is the kerf width. It cuts
     /// through the whole sheet below the nozzle (the tip) wherever it moves
-    /// while on; it never cuts above the tip.
-    Beam,
+    /// while on; it never cuts above the tip. A leaning beam goes through
+    /// more plate, with a kerf of its own where the head's owner declares
+    /// one (`leaning`, by angle; see [`Cutter::kerf_mm`]). None declared: one
+    /// kerf at every angle.
+    Beam {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        leaning: Vec<LeaningKerf>,
+    },
     /// A touch probe: the diameter is the stylus ball's (its calibrated
     /// effective size), the shank is the stylus stem and the holder sections
     /// are the probe body. Its controlled point is the bottom of the ball.
@@ -85,6 +106,18 @@ pub enum CutterShape {
     },
 }
 impl CutterShape {
+    /// A beam with one kerf at every angle.
+    pub const BEAM: Self = Self::Beam {
+        leaning: Vec::new(),
+    };
+    /// The kerfs declared for a leaning beam; empty for every other tool.
+    pub fn leaning_kerfs(&self) -> &[LeaningKerf] {
+        if let Self::Beam { leaning } = self {
+            leaning
+        } else {
+            &[]
+        }
+    }
     pub fn indexable(&self) -> Option<&rotational::IndexableMilling> {
         if let Self::Indexable { milling } = self {
             Some(milling)
@@ -170,6 +203,38 @@ impl Cutter {
             _ => self.shape.undercuts(),
         }
     }
+    /// The widest a beam cuts, square to itself, over a move on which it leans
+    /// between these two angles from the sheet's normal (degrees). At a
+    /// declared angle that is its kerf (upright: `diameter_mm`), and between
+    /// two of them the kerf goes evenly from the one to the other: the plate
+    /// the beam goes through, `s / cos`, bends upward over the angle, so a kerf
+    /// that grows with it lies under that straight line. The planner's proof
+    /// and the stock both ask here.
+    pub fn kerf_mm(&self, [least, most]: [f64; 2]) -> f64 {
+        self.shape
+            .leaning_kerfs()
+            .iter()
+            .filter(|k| least < k.angle_deg && k.angle_deg < most)
+            .map(|k| k.kerf_width_mm)
+            .fold(self.kerf_at(least).max(self.kerf_at(most)), f64::max)
+    }
+    /// The kerf of a beam at one angle; past the steepest declared one, that
+    /// one's, which only a program read back a little off its plan asks for:
+    /// the planner refuses to lean further.
+    fn kerf_at(&self, lean_deg: f64) -> f64 {
+        let mut under = (0., self.diameter_mm);
+        for k in self.shape.leaning_kerfs() {
+            if lean_deg <= under.0 + KERF_ANGLE_DEG {
+                break;
+            }
+            if lean_deg < k.angle_deg - KERF_ANGLE_DEG {
+                let share = (lean_deg - under.0) / (k.angle_deg - under.0);
+                return under.1 + share * (k.kerf_width_mm - under.1);
+            }
+            under = (k.angle_deg, k.kerf_width_mm);
+        }
+        under.1
+    }
     pub fn prepare(&self) -> Result<PreparedCutter, String> {
         if !valid_id(&self.id) {
             return Err(
@@ -192,6 +257,18 @@ impl Cutter {
         }
         if self.flutes == 0 || self.flutes > 1000 {
             return Err("cutter.flutes must be in 1..=1000".into());
+        }
+        let mut under = 0.;
+        for k in self.shape.leaning_kerfs() {
+            if !positive(k.kerf_width_mm)
+                || !(k.angle_deg >= under + KERF_STEP_DEG && k.angle_deg < 90.)
+            {
+                return Err(format!(
+                    "cutter.{}: the kerfs of a leaning beam are given by its angle from the vertical, in rising order, each at least {} degree above the one before it (the upright beam's is 0) and under 90, with a positive width: not {} mm at {} degrees",
+                    self.id, KERF_STEP_DEG, k.kerf_width_mm, k.angle_deg
+                ));
+            }
+            under = k.angle_deg;
         }
         let neck_length = if let Some(neck) = &self.neck {
             if !positive(neck.diameter_mm)
@@ -257,7 +334,7 @@ impl Cutter {
         }
         let (tip_height, slope) = match self.shape {
             CutterShape::Indexable { .. } => (0., 0.),
-            CutterShape::Flat | CutterShape::Beam => (0., 0.),
+            CutterShape::Flat | CutterShape::Beam { .. } => (0., 0.),
             CutterShape::Lollipop => {
                 let neck = self.neck.as_ref().ok_or(
                     "a lollipop cutter needs a neck: the sphere's top joins it below the shank",
@@ -413,7 +490,7 @@ impl PreparedCutter {
         }
         Some(match self.definition.shape {
             CutterShape::Indexable { .. } => return None,
-            CutterShape::Flat | CutterShape::Beam | CutterShape::Dovetail { .. } => 0.,
+            CutterShape::Flat | CutterShape::Beam { .. } | CutterShape::Dovetail { .. } => 0.,
             CutterShape::Ball | CutterShape::Probe | CutterShape::Lollipop => {
                 self.radius
                     - ((self.radius - radius_mm) * (self.radius + radius_mm))
@@ -473,7 +550,7 @@ impl PreparedCutter {
     pub(crate) fn full_radius_from(&self) -> Option<f64> {
         let whole = !self.definition.undercuts()
             && self.indexable.is_none()
-            && !matches!(self.definition.shape, CutterShape::Beam);
+            && !matches!(self.definition.shape, CutterShape::Beam { .. });
         whole.then_some(self.tip_height)
     }
     pub fn radius_at(&self, z_mm: f64) -> Option<ProfileSlice> {
@@ -500,7 +577,7 @@ impl PreparedCutter {
                 match self.definition.shape {
                     CutterShape::Indexable { .. } => return None,
                     CutterShape::Flat
-                    | CutterShape::Beam
+                    | CutterShape::Beam { .. }
                     | CutterShape::Lollipop
                     | CutterShape::Dovetail { .. }
                     | CutterShape::Barrel { .. }

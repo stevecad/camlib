@@ -1045,6 +1045,59 @@ for both [SPGA, 350]: a misprint.)
   axis and the live tool's spindle number are the builder's: `M3 S…`,
   `M2=3 S2=…` with declared numbers.
 
+### 2.6 A laser under TRAORI (840D sl)
+
+**[SFB2]** Extended Functions, 09/2011; **[SSF]** Special Functions, 08/2018;
+**[SSYN]** Synchronized Actions, 07/2021.
+
+| Word | Meaning | Source |
+|---|---|---|
+| `$A_OUT[n]=1`, `=0` | digital NC output, "can be set block-synchronously in the part program" | [SFB2, 30, 35; SSF, 748] |
+| `$A_OUTA[n]=v` | analog NC output: "the corresponding voltage value in millivolts"; these outputs "are used in particular for grinding and laser machines" | [SFB2, 31, 43, 46] |
+| `WHEN TRUE DO $A_OUTA[n]=v` | the same with the next block: a synchronized action without `ID` "applies as long as the main run block following the synchronized action is active"; `WHEN`: "the action is executed once" | [SSYN, 20, 21; form as SPG, 356] |
+| `G642`, `CTOL=`, `OTOL=` | the path runs on, rounded "within the maximum permissible path deviation"; contour and orientation tolerance in mm and degrees "until they are reprogrammed" | [SPG, 309, 315; SPGA, 488-489] |
+| `STOPRE` | "The preceding block is halted in exact stop (as with G9)" | [SPGA, 467] |
+| `G4 F_` | dwell in seconds | [SPG, 387] |
+| `CLC(1)`, `(2)`, `(3)`, `(0)`, `(-1)` | clearance control on along the tool, on along a programmed vector, off, off with its offset taken back | [SSF, 739-740] |
+| `CLC_GAIN=` | multiplies its gain; 0 holds the offset it has; acts from the next block | [SSF, 744-745] |
+| `CC_FASTON(..)`, `CC_FASTOFF` | a digital output switched by `G0` and `G1` themselves, at the point to a fraction of a cycle | [SSF, 890-900] |
+
+**Decoder:**
+
+- "The axis stops between the two blocks" when "the following block does not
+  contain a path movement" [SPG, 316]: with the beam on, an output on a block of
+  its own would burn there. The power that changes on the way is a synchronized
+  action directly before its move; with one active even a block without movement
+  "is included and also executed" [SPG, 317], so nothing stands between.
+- `G642` keeps `CTOL` and `OTOL` only where MD20480 $MC_SMOOTHING_MODE says so, with
+  the option "Polynomial interpolation" [SPG, 309, 315]: declare it. Both are
+  counted in every block. With `G60`, as a milling program has it, the head
+  would stand still at every block end.
+- **A leaning head and its height sensor.** Along the tool, the usual way, "the
+  machining point on the workpiece surface is shifted during compensation
+  movements" once "the tool orientation is no longer perpendicular to the
+  workpiece surface"; along a vector square to the sheet it is not [SSF, 729].
+  Post `CLC(3)` with the three direction axes (MD62528) at 0, 0, 1. The largest
+  angle between the vector and the tool is MD65520 [SSF, 735]; up to which tilt
+  the sensor reads the sheet at all is **Not stated**, it is the sensor's:
+  declare it.
+- `CLC( )` with the beam on "will induce a drop in velocity"; "if necessary,
+  clearance control can be blocked and then re-enabled via the programmed gain
+  factor" [SSF, 740]. Post `CLC(3)` with `CLC_GAIN=0` before the beam is fired,
+  the gain over the cuts it is wanted on, and `CLC(-1)` after the beam.
+- `CLC(3)`: "The evaluation of the sensor collision signal is deactivated"
+  [SSF, 739]. The machine has to stop for it by other means.
+- An output keeps its value when the program is stopped: "At the end of the
+  program or on RESET, a specific default value can be assigned by the PLC user
+  program to every digital output" [SFB2, 36]. A modal synchronized action does
+  not help, a RESET aborts it [SSYN, 130]. The PLC has to take the beam's output
+  back in an NC stop, at a RESET and at an alarm (DB10 DBB4, "disable digital NCK
+  outputs" [SFB2, 35]); a fault of the NCU sets it to 0 V [SFB2, 32]. Declare it.
+- `CC_FASTON` "will only run correctly with deactivated transformation. There
+  is no monitoring function." [SSF, 902] Do not post it under `TRAORI`.
+- Which outputs the beam, its power and its gas are on is the builder's; so are
+  M codes for them.
+
 ---
 
 ## 3. Haas NGC
@@ -1383,6 +1436,30 @@ the wait is interrupt, and the variable #5399 will be holding the value -1"
 endpoint"; "Set Q to zero to disable the 'Naive CAM Detector'"
 [`docs/src/gcode/g-code.adoc`, G64].
 
+**A laser.** The outputs of `docs/src/gcode/m-code.adoc`; what they are wired to
+is the machine's HAL.
+
+| Word | Meaning | Lines |
+|---|---|---|
+| `M68 E_ Q_` | "set an analog output immediately"; it "will break blending" | 478-500 |
+| `M67 E_ Q_` | "set an analog output synchronized with motion": "The actual change of the specified outputs will happen at the beginning of the next motion command" | 451-476 |
+| `M64 P_`, `M65 P_` | a digital output on, off at once, breaking blending | 365-397 |
+| `M62 P_`, `M63 P_` | on, off with the next motion command; "If there is no subsequent motion command, the queued output changes won't happen" | 365-388 |
+| `M7`, `M8`, `M9` | coolant outputs, which "can be used to turn on any output via G-code" | 203-212 |
+
+**Decoder:** the power is `M68` with the beam off and `M67` directly on the way;
+`M3 S1` and `M5` let the beam out and stop it. The S word cannot carry the power on
+the way: the task waits for the motion before it (`src/emc/task/emctaskmain.cc`,
+`emcTaskCheckPreconditions`). A height follower is let go with `M62`, held with
+`M63`, and stopped for certain with `M65` once the beam is off, since after the
+last cut no motion command follows the `M63` but the way up. An abort stops the
+spindle, and so the beam (`emcSpindleAbort`, `src/emc/task/emctask.cc` and
+`emctaskmain.cc`), and leaves the digital outputs: `M65` for the gas and the
+follower stand at the program's start. A pause and a held feed stop neither: the HAL
+has to stop the beam then. The documentation has no word for a height sensor,
+its tilt, or a focus: the first two are declared, the focus stays where the head
+holds it.
+
 ### 4.6 No tilted plane, cylinder, polar or C-axis words
 
 The 2.9 G-code reference (`docs/src/gcode/g-code.adoc`) contains no G68.2,
@@ -1625,7 +1702,14 @@ No defaults: a missing value refuses the words that need it.
 - **Haas:** G234 start-at-zero machine or not, software with or without
   M154/M155, Setting 102, Settings 34 and 79 where G94 is used.
 - **LinuxCNC:** words of the switch and the mode at start, `WRAPPED_ROTARY`
-  per axis, path mode, the wiring of the tool length pin.
+  per axis, path mode, the wiring of the tool length pin; for a laser the
+  outputs of its power, its gas and its height follower, the tilt its
+  height sensor reads at, and that the HAL stops the beam in a pause and a
+  feed hold.
+- **Siemens, a laser:** the NC outputs of the beam, its power and its gas,
+  MD20480, `CTOL` and `OTOL`, the direction axes of the clearance control,
+  the tilt the height sensor reads at, and that the PLC stops the beam where
+  the program is stopped or reset.
 - **Centroid:** 166, 220, 86, 56 bit 3, `TWCS=No` of the offset used.
 - **Hypertherm:** head type, transformation mode, side of positive A,
   follower state at start ("Follower Initially" is a machine setting
@@ -1656,6 +1740,9 @@ PDF page = printed page + n.
 | SONE | SINUMERIK ONE NC programming, 07/2022, A5E48054250B AE | …/files/241/109812241 | 0 |
 | S828 | SINUMERIK 828D NC programming, 04/2026, A5E48764001B AL | …/files/132/110002132 | 0 |
 | STRF | SINUMERIK 840D sl Function Manual Transformations, 06/2019, A5E47435470B AA | …/files/453/109767453 | 0 |
+| SFB2 | SINUMERIK 840D sl / 828D Function Manual Extended Functions, 09/2011, 6FC5397-1BP40-2BA0 | …/files/510/56950510 | 0 |
+| SSF | SINUMERIK 840D sl / 828D Function Manual Special Functions, 08/2018, 6FC5397-2BP40-6BA2 | …/files/807/109760807 | 0 |
+| SSYN | SINUMERIK 840D sl Function Manual Synchronized Actions, 07/2021, 6FC5397-5BP40-6BA5 | …/files/193/109801193 | 0 |
 | SCYC | SINUMERIK 840D sl/840D/840Di sl/810D Cycles, 11/2006, 6FC5398-3BP20-0BA0 | …/files/633/109443633 | 0 |
 | SBHF | SINUMERIK 828D Milling, Operating Manual, 07/2010, 6FC5398-7CP40-0BA0 | …/files/402/48019402 | 0 |
 | HM20 | Haas Mill Operator's Manual NGC, 2020 | haascnc.com | +22 |
@@ -1676,7 +1763,10 @@ PDF page = printed page + n.
 Not read: FANUC's separate parameter manual (B-64490EN; every copy found
 was a web page or refused; the parameters above are from the appendix of
 F30), any 30i-B edition after /03, any 0i-F edition after /01, the
-builder's manual of any machine, ISO 841.
+builder's manual of any machine, ISO 841. Of laser controls: FANUC's operator's
+manual for the 30i-LB and 31i-LB (no public copy was found), Fagor's
+programming manual for the 8070 laser and Beckhoff's laser functions (not
+opened).
 
 ## 10. The table
 
@@ -1702,6 +1792,7 @@ silent on the named point; **Do not post**.
 | Siemens 840D sl, ONE | `TRAORI` + `ORIVECT` + `ORIWKS`, vectors | tip | P2; P3 near the pole | geometry axes; G93 1/F | `TRAFOOF` | Read, declare |
 | Siemens 840D sl, ONE | `TRAORI` + `ORIAXES`(`FR`) + `ORIMKS`, A B C | tip | P3 | the same | `TRAFOOF` | Read, declare |
 | Siemens 828D | `TRAORI`, A B C | tip | P3, four axes at most | the same | `TRAFOOF` | Read, declare |
+| Siemens 840D sl | `TRAORI` with a laser: `$A_OUT`, `$A_OUTA`, `G642` | nozzle | P3 | G94 its speed; G93 1/F | `TRAFOOF` | Read, declare (outputs, smoothing) |
 | Siemens all | `CYCLE800` | tip in the swivelled plane | P1 | as three axes | `CYCLE800()`, or a new swivel | Read, declare |
 | Siemens all | `TRACYL(d)` type 512 | X radius, Y mm on diameter d, Z | P4 | surface speed (inferred) | `TRAFOOF` | Read, declare; arcs not stated |
 | Siemens all | `TRANSMIT` | face X Y, Z | polar | F on the face, slowed near the pole | `TRAFOOF` | Read, declare |

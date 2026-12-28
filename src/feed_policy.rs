@@ -815,7 +815,7 @@ pub fn apply(
     if program
         .tools
         .iter()
-        .any(|t| t.cutter.shape == CutterShape::Beam)
+        .any(|t| matches!(t.cutter.shape, CutterShape::Beam { .. }))
     {
         return Err("engagement feed policy supports milling, not beam cutters".into());
     }
@@ -930,7 +930,8 @@ pub fn apply(
                         }
                 );
             let supported = tool.cutter.shape == CutterShape::Flat && horizontal;
-            let general = !policy.tool_limits.is_empty() && tool.cutter.shape != CutterShape::Beam;
+            let general = !policy.tool_limits.is_empty()
+                && !matches!(tool.cutter.shape, CutterShape::Beam { .. });
             let synchronized =
                 cycle_until.is_some_and(|end| index <= end) || motion.kind == MoveKind::Tap;
             let mut observation = Observation {

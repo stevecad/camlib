@@ -582,7 +582,9 @@ def fanuc_machine(kin, **change):
     return fanuc.define_machine('Trunnion mill', table(), kin, rw, **SETTINGS)
 
 
-def siemens_machine(kin, **change):
+def siemens_machine(kin, compressor=None, work_offset=1, **change):
+    if change.get('control') == '828D' and compressor is None:
+        compressor = False
     values = dict(
         control='840D',
         decimals=3,
@@ -595,7 +597,8 @@ def siemens_machine(kin, **change):
     )
     rw = siemens.rotary_words(kin, **{**values, **change})
     codes = {'off': 'M9', 'flood': 'M8'}
-    return siemens.define_machine('Swivel mill', table(), kin, rw, coolant_codes=codes, **SETTINGS)
+    given = dict(coolant_codes=codes, compressor=compressor, work_offset=work_offset, **SETTINGS)
+    return siemens.define_machine('Swivel mill', table(), kin, rw, **given)
 
 
 def centroid_machine(kin, **change):
@@ -788,6 +791,44 @@ class Planes(unittest.TestCase):
             ('G0 A=90', 'G0 A90', 'written with "="'),
         ):
             self.refused(machine, SIEMENS, old, new, says)
+
+    def test_siemens_stored_offsets_and_block_compression(self):
+        # Fundamentals 03/2013, pages 150-151 and 330-331: the 5th stored
+        # offset is G58 on 828D and G505 on 840D sl, where G58 replaces part of
+        # the programmable offset. Page 458: COMPOF is an option on 828D.
+        def posted(machine):
+            p = program('front', FRONT, cutting())
+            p = replace(p, events=(WorkOffset(5), *p.events[1:]))
+            setup = replace(self.setup, mode='joints')
+            return post_setups([(p, setup)], machine, **SIEMENS).lines
+
+        kin = trunnion()
+        for control, compressor, word in (('840D', None, 'G505'), ('828D', True, 'G58'), ('828D', False, 'G58')):
+            with self.subTest(control=control, compressor=compressor):
+                made = siemens_machine(
+                    kin,
+                    control=control,
+                    compressor=compressor,
+                    work_offset=5,
+                    modes=('joints',),
+                    swivel=None,
+                    orientation=None,
+                )
+                lines = posted(made)
+                self.assertEqual([line for line in lines if re.match(r'G5(4|8|05)', line)], [word])
+                self.assertEqual('COMPOF' in lines, compressor is not False)
+                self.assertIn('RTLION', lines)
+        rw = siemens.rotary_words(
+            kin,
+            control='828D',
+            decimals=3,
+            axis_tolerance_deg=0.02,
+            modes=('joints',),
+            inverse_time_max=99999.0,
+            inverse_time_decimals=3,
+        )
+        with self.assertRaisesRegex(ValueError, 'declare compressor'):
+            siemens.define_machine('mill', table(), kin, rw, coolant_codes={'off': 'M9', 'flood': 'M8'}, **SETTINGS)
 
     def test_the_orders_of_turning_differ_between_controls(self):
         # docs/multi-axis-controllers.md, section 7: Siemens 57 turns about

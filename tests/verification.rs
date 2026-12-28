@@ -1867,7 +1867,7 @@ fn machine_travel_is_declared_once_and_gauge_line_travel_refuses_what_it_cannot_
     );
     // A beam has no gauge length to derive its travel from.
     let mut beam = tool();
-    beam.cutter.shape = CutterShape::Beam;
+    beam.cutter.shape = CutterShape::BEAM;
     beam.cutter.neck = None;
     let e = s
         .prepare(Options::default())

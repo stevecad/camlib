@@ -34,9 +34,12 @@ impl Carvera {
                 && m.work_to_machine.z == [0., 0., 1.],
             "Carvera work offsets require Cartesian translation only",
         )?;
+        // Called at machine Z -3, M6 comes back to the X, Y and Z it was called
+        // at (Makera ATCHandler.cpp, on_main_loop).
+        let in_place = m.tool_change_position_mode == "preserve_spindle";
         require(
-            m.tool_change_position_mode == "table" && !m.flood,
-            "Carvera requires declared table poses after M6 and no flood coolant",
+            (in_place || m.tool_change_position_mode == "table") && !m.flood,
+            "Carvera requires declared table poses after M6, or preserve_spindle, and no flood coolant",
         )?;
         require(
             m.planes == [Plane::Xy, Plane::Xz, Plane::Yz]

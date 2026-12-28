@@ -1312,7 +1312,7 @@ impl Basics<'_> {
                     cutter.center_cutting
                         && cutter.shape.indexable().is_none()
                         && !cutter.shape.undercuts()
-                        && !matches!(cutter.shape, CutterShape::Beam | CutterShape::Probe),
+                        && !matches!(cutter.shape, CutterShape::Beam { .. } | CutterShape::Probe),
                     "the tool must be a centre-cutting milling cutter that does not narrow toward the spindle: it is fed straight down its own axis onto the part".into(),
                 ),
                 (

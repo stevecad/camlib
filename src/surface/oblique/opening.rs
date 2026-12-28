@@ -168,9 +168,8 @@ impl ObliqueSurface {
             let first = node.first as usize;
             for t in &self.triangles[first..first + node.count as usize] {
                 let p = t.map(|p| place.local(p));
-                let within = (0..3).all(|k| {
-                    p.iter().any(|p| p[k] >= low[k]) && p.iter().any(|p| p[k] <= high[k])
-                });
+                let within = (0..3)
+                    .all(|k| p.iter().any(|p| p[k] >= low[k]) && p.iter().any(|p| p[k] <= high[k]));
                 if within {
                     out.push(*t);
                 }

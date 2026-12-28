@@ -175,7 +175,7 @@ fn all_rotational_profiles_and_conical_holder_witnesses_match_analytic_sections(
         let p = f.contact_point_mm.unwrap();
         let z = p[2] - w.tip_mm[2];
         let radius = match shape {
-            CutterShape::Flat | CutterShape::Beam => 1.,
+            CutterShape::Flat | CutterShape::Beam { .. } => 1.,
             CutterShape::Ball | CutterShape::Probe => (z.min(1.) * (2. - z.min(1.))).sqrt(),
             CutterShape::Bull {
                 corner_radius_mm: c,
