@@ -2064,6 +2064,57 @@ impl StreamProducer {
             }
         })
     }
+    /// Whether a leaning tool's way over the work, level in the setup, leaves
+    /// the travel of the machine's linear axes (`over_the_work`).
+    pub(crate) fn climbs_out(&self, motion: &Motion) -> bool {
+        let manifest = &self.state.manifest;
+        matches!(motion.curve, Curve::Line { .. })
+            && motion.axis.is_fixed()
+            && manifest.indexed.as_ref().is_some_and(|s| s.leans())
+            && self
+                .tools
+                .get(&motion.tool)
+                .is_some_and(|t| self.beyond(t.definition(), motion))
+    }
+    fn beyond(&self, tool: &ToolAssembly, motion: &Motion) -> bool {
+        let manifest = &self.state.manifest;
+        manifest.indexed.as_ref().is_some_and(|s| {
+            s.check_travel(tool, motion, manifest.sweep.tolerance_mm)
+                .is_err()
+        })
+    }
+    /// The way over the work and down along the tool, by a corner the machine
+    /// reaches. With the head leaning, a traverse level in the setup climbs
+    /// on the machine, and from the top of its travel there is nowhere to
+    /// climb. The tool goes over at the machine's own height instead, as at
+    /// any index position, to where the way down passes that height, and down
+    /// from there: the same two moves with their corner further down. As
+    /// planned where there is no such corner. Every check is made of the
+    /// moves as they are here.
+    pub(crate) fn over_the_work(&self, over: Motion, down: Motion) -> (Motion, Motion) {
+        let corner = self
+            .tools
+            .get(&over.tool)
+            .filter(|_| over.tool == down.tool)
+            .and_then(|t| {
+                let setup = self.state.manifest.indexed.as_ref()?;
+                let at = setup.corner_within(t.definition(), &over, &down)?;
+                let (mut a, mut b) = (over.clone(), down.clone());
+                a.curve = Curve::Line {
+                    start: over.curve.start(),
+                    end: at,
+                };
+                b.curve = Curve::Line {
+                    start: at,
+                    end: down.curve.end(),
+                };
+                [&a, &b]
+                    .iter()
+                    .all(|m| !self.beyond(t.definition(), m))
+                    .then_some((a, b))
+            });
+        corner.unwrap_or((over, down))
+    }
     /// The moves that turn the machine to the job's next setup, each proven
     /// clear (`IndexedSetup::index_steps`), with consecutive ids; none when
     /// no setup follows on this machine.

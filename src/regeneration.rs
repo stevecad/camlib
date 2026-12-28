@@ -825,7 +825,28 @@ fn uncached<C: CancelSignal>(
         }
         let guard =
             crate::limits::LinkGuard::new(operation.limits(), tool, manifest.sweep.tolerance_mm)?;
-        while let Some(motion) = plan.next_motion_with_stock(producer.stock().unwrap(), cancel)? {
+        // A move planned with the one before it, and its events.
+        let mut waiting = None;
+        loop {
+            let (motion, events) = match waiting.take() {
+                Some(planned) => planned,
+                None => {
+                    let stock = producer.stock().unwrap();
+                    let Some(motion) = plan.next_motion_with_stock(stock, cancel)? else {
+                        break;
+                    };
+                    let events = plan.take_events();
+                    if producer.climbs_out(&motion)
+                        && let Some(down) = plan.next_motion_with_stock(stock, cancel)?
+                    {
+                        let (over, down) = producer.over_the_work(motion, down);
+                        waiting = Some((down, plan.take_events()));
+                        (over, events)
+                    } else {
+                        (motion, events)
+                    }
+                }
+            };
             let motion = manifest.retract_policy(
                 motion,
                 producer.stock().unwrap(),
@@ -846,7 +867,6 @@ fn uncached<C: CancelSignal>(
                     send(&check)?;
                 }
             }
-            let events = plan.take_events();
             if !events.is_empty() {
                 send(&encode_operation_control(
                     &manifest,

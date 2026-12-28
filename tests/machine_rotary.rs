@@ -1179,6 +1179,8 @@ fn posted(
             opens_cycle: false,
             seconds,
             axis_move,
+            machine_mm: None,
+            offset_turns: None,
         },
     )
 }
