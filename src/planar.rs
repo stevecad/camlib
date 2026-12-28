@@ -945,8 +945,7 @@ impl PreparedRegion {
             Some((prepared, error, removed)) => (prepared, *error, *removed),
             None => (self, 0., 0),
         };
-        let error =
-            self.definition.boundary_error_mm + self.options.tolerance_mm + envelope_error;
+        let error = self.definition.boundary_error_mm + self.options.tolerance_mm + envelope_error;
         let mut result = match self.offset_arcs(from, delta_mm, self.epsilon, error) {
             Ok(made) => made,
             Err(first) => self.offset_again(from, delta_mm, error, first)?,

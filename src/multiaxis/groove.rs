@@ -713,7 +713,15 @@ impl Groove {
         let found = self.passes(placer, &opening, from.1, to.1, cancel)?;
         if (from.0.closed || to.0.closed) && found.clearance != PoseClearance::Clear {
             // Whether it is only that no side may be come out through here.
-            let ends = [from, to].map(|(c, pose)| (Contact { closed: false, ..*c }, pose));
+            let ends = [from, to].map(|(c, pose)| {
+                (
+                    Contact {
+                        closed: false,
+                        ..*c
+                    },
+                    pose,
+                )
+            });
             let [a, b] = [&ends[0], &ends[1]].map(|(c, pose)| (c, *pose));
             let opening = match self.opening(a, b, run.as_ref()) {
                 Ok(opening) => opening,

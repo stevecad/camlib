@@ -250,7 +250,10 @@ mod tests {
             end_point: Vector2::new(10., 2e-5),
             ..slice
         };
-        assert_eq!(farther.validate_for_source(&square), ViewDataValidation::IsValid);
+        assert_eq!(
+            farther.validate_for_source(&square),
+            ViewDataValidation::IsValid
+        );
         if cfg!(debug_assertions) {
             // Run in a debug build this shows the section at work: it stopped
             // here before it.
@@ -278,12 +281,10 @@ mod tests {
     fn a_slice_the_kernel_leaves_over_is_found() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("fixtures/planar/cone-top-shadow.json");
-        let shadow: PlanarRegion =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let shadow: PlanarRegion = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let source = shadow.prepare(ConstructionOptions::default()).unwrap();
         let reach = -5.01067679461706;
-        let made =
-            offset_components(&source.shape, reach, source.epsilon, source.origin).unwrap();
+        let made = offset_components(&source.shape, reach, source.epsilon, source.origin).unwrap();
         let left_over = made.iter().filter(|c| c.outer.vertices.len() == 2);
         assert!(left_over.count() > 0);
         let asked = check::Asked {
@@ -300,7 +301,14 @@ mod tests {
     #[test]
     fn an_erosion_by_the_envelope_stays_where_the_region_is() {
         let (x, slip) = (20., 0.0018);
-        let outer = [[x, x], [slip - x, x], [-x, x], [-x, -x], [slip - x, -x], [x, -x]];
+        let outer = [
+            [x, x],
+            [slip - x, x],
+            [-x, x],
+            [-x, -x],
+            [slip - x, -x],
+            [x, -x],
+        ];
         let source = PlanarRegion {
             version: 1,
             units: "mm".into(),

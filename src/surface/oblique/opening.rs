@@ -142,13 +142,7 @@ impl Opening {
     /// without area is the edge of its neighbours, which are asked themselves.
     /// What of a side that leans under too far lies in the box is no part of
     /// that, but added to `leaning`, where the opening may go `through` it.
-    fn outside(
-        &self,
-        t: &[Vec3; 3],
-        own: bool,
-        out: &mut Vec<[Vec3; 3]>,
-        leaning: &mut Leaning,
-    ) {
+    fn outside(&self, t: &[Vec3; 3], own: bool, out: &mut Vec<[Vec3; 3]>, leaning: &mut Leaning) {
         let Some(normal) = facing(t) else {
             return;
         };

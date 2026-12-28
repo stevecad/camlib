@@ -434,7 +434,11 @@ impl Outline {
             let (a, b) = (2 * i, 2 * i + 1);
             let (x, y) = (apart(&self.boxes[a], &at), apart(&self.boxes[b], &at));
             // The nearer of the two is looked at first.
-            let two = if x <= y { [(b, y), (a, x)] } else { [(a, x), (b, y)] };
+            let two = if x <= y {
+                [(b, y), (a, x)]
+            } else {
+                [(a, x), (b, y)]
+            };
             for node in two {
                 if node.1 < best.1 * best.1 {
                     stack[depth] = node;
@@ -615,7 +619,11 @@ impl Check<'_> {
         // The tangents of a half and of a quarter of what it turns.
         let half = -self.side * half_turn(unit(u), v).abs();
         let quarter = half / (1. + (1. + half * half).sqrt());
-        let quarter = if half.is_finite() { quarter } else { -self.side };
+        let quarter = if half.is_finite() {
+            quarter
+        } else {
+            -self.side
+        };
         let start = unit([-self.side * u[1], self.side * u[0]]);
         Some(Arc::new(edge.b, radius, turned(start, quarter), quarter))
     }
@@ -661,9 +669,8 @@ impl Check<'_> {
             }
             let half = q.half(m);
             let small = half <= self.tolerance / 64. || to - from < 1e-9;
-            let below = distance - half >= least
-                || no_nearer(self.source, &q, least, self.guard)
-                || small;
+            let below =
+                distance - half >= least || no_nearer(self.source, &q, least, self.guard) || small;
             let above = below
                 && (distance + half <= most
                     || q.farthest(&self.source.edges[i]) <= most + self.guard
