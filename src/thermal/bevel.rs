@@ -768,7 +768,8 @@ impl<C: CancelSignal> Planner<'_, C> {
     fn along(&self, edge: &Edge, pass: &Pass, q0: f64, q1: f64) -> Result<Vec<Leg>, String> {
         let (a, b) = (self.stand(edge, pass, q0), self.stand(edge, pass, q1));
         let Course::Arc { center, turn, .. } = edge.course else {
-            return self.path(&[a, b], pass.feed, Part::Edge);
+            let line = self.path(&[a, b], pass.feed, Part::Edge)?;
+            return Ok(powered(&line, pass.power).collect());
         };
         if q1 - q0 <= 1e-9 {
             return Ok(vec![]);
