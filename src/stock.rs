@@ -469,6 +469,9 @@ fn is_default_axis_error(error: &f64) -> bool {
     *error == CURVE_ERROR_MM
 }
 
+/// The coarsest tolerance a stock sweep takes (`SweepOptions::tolerance_mm`).
+pub(crate) const COARSEST_SWEEP_MM: f64 = 0.1;
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SweepOptions {
@@ -510,7 +513,7 @@ impl Default for SweepOptions {
 impl SweepOptions {
     pub(crate) fn validate(&self) -> Result<(), String> {
         if !self.tolerance_mm.is_finite()
-            || !(1e-7..=0.1).contains(&self.tolerance_mm)
+            || !(1e-7..=COARSEST_SWEEP_MM).contains(&self.tolerance_mm)
             || !self.chord_error_mm.is_finite()
             || !(1e-7..=0.1).contains(&self.chord_error_mm)
             || !self.axis_error_mm.is_finite()

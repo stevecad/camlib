@@ -5,6 +5,7 @@ binary f64 bounds. A consumer commits only complete, validated motion prefixes.
 from __future__ import annotations
 
 from array import array
+import base64
 from dataclasses import asdict, dataclass
 from contextlib import nullcontext
 import gzip
@@ -213,11 +214,13 @@ class StockMesh:
 
     ``approximation`` is None for a mesh that is the stock as given, and says
     how the mesh differs from the stock otherwise (``StockState.stock_mesh``).
+    A mesh cannot bound a stock from both sides: ``certain`` is the solid of
+    what is certainly there, inside this one, which holds all that may be.
     ``vertices`` and ``indices`` read as flat, read-only buffers
     (``numpy.frombuffer(mesh.vertices).reshape(-1, 3)``).
     """
 
-    __slots__ = ("_vertices", "_indices", "_bounds", "_volume", "_approximation")
+    __slots__ = ("_vertices", "_indices", "_bounds", "_volume", "_approximation", "_certain")
 
     def __init__(self, vertices, indices, *, approximation=None):
         flat = array("d")
@@ -248,6 +251,9 @@ class StockMesh:
         self._vertices, self._indices = vertices, indices
         self._bounds, self._volume = (tuple(lo), tuple(hi)), volume
         self._approximation = approximation
+        # None: the mesh is the stock exactly. Else (the certain solid, or None
+        # when nothing is certain; how closely both solids' surfaces are known).
+        self._certain = None
 
     @classmethod
     def from_triangles(cls, triangles, *, approximation=None):
@@ -312,6 +318,37 @@ class StockMesh:
     def approximation(self):
         return self._approximation
 
+    @property
+    def certain(self):
+        """What is certainly material: a ``StockMesh`` inside this one, None
+        when nothing is, and this mesh itself when it is the stock exactly."""
+        return self if self._certain is None else self._certain[0]
+
+    @property
+    def certain_within_mm(self):
+        """How closely the surfaces of this mesh and of ``certain`` are known
+        where the stock is decided (a cut face: the sweep's guard on each side);
+        0 for a mesh that is the stock exactly."""
+        return 0.0 if self._certain is None else self._certain[1]
+
+    def with_certain(self, certain, within_mm):
+        """This mesh as all the material that may be there, with ``certain``
+        (a ``StockMesh`` inside it, or None: nothing is certain). A stock made
+        from it takes its upper bounds from this mesh and its lower bounds from
+        ``certain``. ``within_mm``: how closely a surface both show is known
+        (0 or more). A certain column that starts within it of the stock's
+        bottom counts as starting there, when it is no more than the two bounds
+        of a face a sweep cut; a looser one claims nothing over such a gap."""
+        if certain is not None and not isinstance(certain, StockMesh):
+            raise TypeError("a stock mesh's certain solid is a StockMesh, or None when nothing is certain")
+        if not _finite_number(within_mm) or within_mm < 0:
+            raise ValueError("how closely a stock's surface is known must be a finite distance of 0 mm or more")
+        mesh = object.__new__(StockMesh)
+        for name in ("_vertices", "_indices", "_bounds", "_volume", "_approximation"):
+            setattr(mesh, name, getattr(self, name))
+        mesh._certain = (certain, float(within_mm))
+        return mesh
+
     def triangles(self):
         """The triangles, each three (x, y, z) points."""
         v, t = self._vertices, self._indices
@@ -323,7 +360,8 @@ class StockMesh:
         translation_mm (rotation given by rows). Use it to move one setup's
         finished stock into the next setup's frame. The rotation must be
         proper (orthonormal, determinant +1): a mirror would turn the mesh
-        inside out. Its approximation, if any, is kept."""
+        inside out. Its approximation, if any, is kept, and its certain solid
+        is moved with it."""
         r = [tuple(float(c) for c in row) for row in rotation]
         t = tuple(float(c) for c in translation_mm)
         if len(r) != 3 or any(len(row) != 3 for row in r) or len(t) != 3:
@@ -342,19 +380,39 @@ class StockMesh:
         if det < 0:
             raise ValueError("rotation is a mirror (determinant -1); a stock can only be turned, not mirrored")
         v = self._vertices
-        moved = array("d")
-        for k in range(0, len(v), 3):
-            p = (v[k], v[k + 1], v[k + 2])
-            moved.extend(sum(row[m] * p[m] for m in range(3)) + t[n] for n, row in enumerate(r))
+        _resources.check_memory(48 * len(v), "stock mesh vertices", ValueError)
+        x, y, z = v[0::3], v[1::3], v[2::3]
+        moved = array("d", bytes(8 * len(v)))
+        for n, (a, b, c) in enumerate(r):
+            moved[n::3] = array("d", [0.0 + a * p + b * q + c * s + t[n] for p, q, s in zip(x, y, z)])
         mesh = object.__new__(StockMesh)
         mesh._set(moved, array(self._indices.typecode, self._indices), self._approximation, None)
+        if self._certain is not None:
+            solid, within = self._certain
+            mesh._certain = (None if solid is None else solid.transformed(rotation, translation_mm), within)
         return mesh
 
     def to_dict(self):
+        if self._certain is not None:
+            # A finished stock: a finely cut side has several triangles to a cell,
+            # so its numbers go as their bytes (src/stock_mesh.rs, ``Packed``).
+            solid, within = self._certain
+            return {
+                "packed": self._packed(),
+                "certain": {"packed": None if solid is None else solid._packed(), "within_mm": within},
+            }
         v, t = self._vertices, self._indices
         return {
             "vertices": [[v[k], v[k + 1], v[k + 2]] for k in range(0, len(v), 3)],
             "indices": [[t[k], t[k + 1], t[k + 2]] for k in range(0, len(t), 3)],
+        }
+
+    def _packed(self):
+        # Three copies while it is made: the bytes, their base64 and its text.
+        _resources.check_memory(32 * len(self._vertices) + 16 * len(self._indices), "stock mesh data", ValueError)
+        return {
+            "vertices": base64.b64encode(_le_bytes(self._vertices)).decode("ascii"),
+            "indices": base64.b64encode(_le_bytes(self._indices)).decode("ascii"),
         }
 
     def __repr__(self):
@@ -380,8 +438,9 @@ class StockSpec:
     see ``StockSpec.from_mesh``) the job starts from that solid, converted to
     the height field conservatively: each cell may hold material up to the
     highest point of the mesh above it, and is certain only where the whole
-    column is solid from the box's bottom up. Undercuts and voids are counted
-    as possibly material, never dropped."""
+    column is solid from the box's bottom up (of the mesh's ``certain`` solid,
+    when it has one: what an earlier setup may have cut is never certain).
+    Undercuts and voids are counted as possibly material, never dropped."""
 
     min_mm: tuple
     max_mm: tuple
@@ -1269,6 +1328,31 @@ def _finite_number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
+_CERTAIN_APPROXIMATION = (
+    "approximate: only the material that certainly remains; a cell that a cut may have reached keeps what lies "
+    "certainly under it, so up to one cell of the stock beside walls is left out."
+)
+
+
+def _bounded_mesh(heights, manifest, grid):
+    """The two solids of a height buffer (lower, upper pairs) as one
+    ``StockMesh``: its possible material, with its certain material beside it.
+
+    How closely their surfaces are known decides what still counts as standing
+    on the stock's bottom once the mesh is turned over: a face the run cut is
+    known to the sweep's guard on each side (its tolerance, or the rounding of
+    coordinates up to 1e6 mm when that is more, src/stock.rs), and the bottom of
+    a stock that came from an earlier setup's mesh as closely as that mesh says."""
+    mesh = manifest["stock"].get("mesh") or (manifest["stock"].get("blank") or {}).get("mesh") or {}
+    bottom = float((mesh.get("certain") or {}).get("within_mm", 0.0))
+    cut = 2.0001 * float(manifest["sweep"]["tolerance_mm"]) + 1e-6
+    possible, certain, approximation = _native_buffers.stock_mesh(
+        heights, json.dumps(grid, allow_nan=False), (bottom, cut)
+    )
+    solid = None if certain is None else StockMesh._checked(*certain, _CERTAIN_APPROXIMATION)
+    return StockMesh._checked(*possible, approximation).with_certain(solid, max(bottom, cut))
+
+
 class StockState:
     """Transactional Python consumer of native bounds, with a read-only cell view."""
 
@@ -1462,12 +1546,13 @@ class StockState:
         returns each cell as a solid column from the stock's bottom up to the
         highest material that may remain over it. The mesh contains all the
         material that may remain, but also everything below it in each column
-        and up to one cell of removed material beside walls. It is
-        conservative stock for a later setup (``StockSpec.from_mesh`` after
-        ``StockMesh.transformed``), not a measured or verified part. Refused
-        when no material is left."""
+        and up to one cell of removed material beside walls. ``mesh.certain``
+        is the solid of what certainly remains, up to one cell short of a wall.
+        Together they are conservative stock for a later setup, from both sides
+        (``StockSpec.from_mesh`` after ``StockMesh.transformed``), not a
+        measured or verified part. Refused when no material is left."""
         grid = {k: v for k, v in self._manifest["stock"].items() if k != "mesh"}
-        return StockMesh._checked(*_native_buffers.stock_mesh(self._heights, json.dumps(grid, allow_nan=False)))
+        return _bounded_mesh(self._heights, self._manifest, grid)
 
     @property
     def checkpoint_bytes(self):

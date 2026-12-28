@@ -3,7 +3,10 @@
 //! against the part for the whole assembly.
 //!
 //! The axis is the unit vector from the tip toward the spindle.
-use super::{contact::Contact, cross, distance, dot, norm, square_to, sub, tangent, turned, unit};
+use super::{
+    contact::Contact, cross, distance, dot, groove::Groove, norm, square_to, sub, tangent, turned,
+    unit,
+};
 use crate::{
     kinematics::{PoseMove, PreparedKinematics, turn_between},
     motion::{AxisLaw, Curve, Motion, MoveKind, Vec3, WorkFrame},
@@ -183,6 +186,8 @@ pub enum Blocked {
     /// The neck, shank or holder comes nearer the part than the clearance,
     /// or the cutter enters it away from the contact.
     Assembly,
+    /// No groove as declared comes of it there; the whole reason.
+    Groove(String),
     /// The proof did not decide; its reason.
     Unproven(String),
 }
@@ -194,7 +199,7 @@ impl std::fmt::Display for Blocked {
                 f,
                 "the cutter has no point that touches the surface at this tool axis; change the lead and tilt, or use a cutter whose profile faces that way"
             ),
-            Self::Machine(why) => write!(f, "{why}"),
+            Self::Machine(why) | Self::Groove(why) => write!(f, "{why}"),
             Self::Gouge(depth) => write!(
                 f,
                 "the cutter would cut {depth:.4} mm into the part beside the contact; use a smaller cutter, or allow the tool to tilt away (avoid_tilt_deg)"
@@ -274,6 +279,9 @@ pub struct Placer {
     pub surface_error_mm: f64,
     /// The neck, shank and holder keep this from the part.
     pub clearance_mm: f64,
+    /// The groove a pointed cutter cuts under the contact; none: the cutter
+    /// touches the surface there.
+    pub groove: Option<Groove>,
 }
 
 impl Placer {
@@ -287,6 +295,9 @@ impl Placer {
     /// The tip that puts the cutter on `contact` with the tool along `axis`
     /// (8.3), before anything is checked.
     pub fn touch(&self, contact: &Contact, axis: Vec3) -> Option<Vec3> {
+        if let Some(groove) = &self.groove {
+            return Some(groove.tip(contact, axis));
+        }
         self.tool.cutter().tip_for_contact(
             super::along(contact.point, contact.normal, self.allowance_mm),
             contact.normal,
@@ -344,6 +355,9 @@ impl Placer {
         axis: Vec3,
         cancel: &impl CancelSignal,
     ) -> Result<Result<Placed, Blocked>, String> {
+        if let Some(groove) = &self.groove {
+            return groove.place(self, contact, axis, cancel);
+        }
         let (placed, far, deep) = match self.seat(contact, axis, cancel)? {
             Ok(seated) => seated,
             Err(why) => return Ok(Err(why)),
@@ -363,6 +377,9 @@ impl Placer {
         axis: Vec3,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Placed>, String> {
+        if let Some(groove) = &self.groove {
+            return Ok(groove.place(self, contact, axis, cancel)?.ok());
+        }
         let Ok((placed, _, _)) = self.seat(contact, axis, cancel)? else {
             return Ok(None);
         };
@@ -408,6 +425,36 @@ impl Placer {
             MAX_TESTS,
             cancel,
         )
+    }
+    /// The straight move that cuts, or comes and goes, between two contacts,
+    /// the tool set on each: `check`, or for a groove its own proof, which
+    /// lets the cutter into the surface there and nowhere else.
+    pub(crate) fn between(
+        &self,
+        from: (&Contact, (Vec3, Vec3)),
+        to: (&Contact, (Vec3, Vec3)),
+        cancel: &impl CancelSignal,
+    ) -> Result<Result<(), Blocked>, String> {
+        if let Some(groove) = &self.groove {
+            return groove.check(self, from, to, cancel);
+        }
+        Ok(match self.check(from.1, to.1, cancel)? {
+            PoseClearance::Clear => Ok(()),
+            PoseClearance::Gouge { .. } => Err(Blocked::Assembly),
+            PoseClearance::Unproven { reason, .. } => Err(Blocked::Unproven(reason)),
+        })
+    }
+    /// Whether `between` proves the move.
+    pub(crate) fn between_clear(
+        &self,
+        from: (&Contact, (Vec3, Vec3)),
+        to: (&Contact, (Vec3, Vec3)),
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        if self.groove.is_some() {
+            return Ok(self.between(from, to, cancel)?.is_ok());
+        }
+        self.clear(from.1, to.1, cancel)
     }
     /// The tool set on `contact` along `base`, or turned from it by the least
     /// angle, within `limit` (radians), at which it stands clear.

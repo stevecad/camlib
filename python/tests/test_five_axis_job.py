@@ -508,6 +508,24 @@ class FiveAxisJob(unittest.TestCase):
                 self.assertLess(min(sides), -0.9)
                 self.assertGreater(max(sides), 0.9)
 
+    def test_a_ring_engraved_in_a_dome_reads_back_at_its_depth(self):
+        # The program's own words: the point 39.6 mm from the sphere's middle, 5 / 40 of it out from the dome's axis,
+        # the tool along the radius there, all the way round.
+        groove = parts.groove_job().setups[0].operations[0].operation
+        stock = camlib.DexelStockSpec((-7, -7, 0), (7, 7, 14.25), cell_size_mm=0.5)
+        job = five_axis_job("groove", groove, stock, (0, 0, 40), None, (0, 0, 0))
+        kinematics = job.setups[0].rotary.kinematics
+        turned = set()
+        for m in self.decoded(job, control(job)):
+            for tip, axis in poses(kinematics, m, 4):
+                from_middle = (tip[0], tip[1], tip[2] - parts.CENTRE)
+                far = math.hypot(*from_middle)
+                self.assertAlmostEqual(far, parts.SPHERE - parts.GROOVE_DEPTH, delta=0.015)
+                self.assertAlmostEqual(math.hypot(tip[0], tip[1]), far * parts.RING / parts.SPHERE, delta=0.015)
+                self.assertGreater(dot(axis, from_middle) / far, math.cos(math.radians(1.2)))
+                turned.add(round(math.degrees(math.atan2(tip[1], tip[0])) / 45))
+        self.assertGreaterEqual(len(turned), 8)
+
     def test_a_curve_three_times_round_on_a_head_that_leans(self):
         # The tool leans away from the dome's middle all the way, so the joint that turns makes three turns.
         ring = [(3.5 * math.cos(math.tau * k / 72), 3.5 * math.sin(math.tau * k / 72)) for k in range(3 * 72 + 1)]

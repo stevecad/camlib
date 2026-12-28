@@ -877,23 +877,36 @@ fn stock_mesh_check(vertices: &[u8], indices: &[u8]) -> PyResult<([f64; 3], [f64
     let [lo, hi] = mesh.bounds();
     Ok((lo, hi, mesh.volume_mm3()))
 }
-/// The closed mesh of a height buffer's upper bounds on the grid given as
-/// JSON: vertex bytes, index bytes, bounds, enclosed volume and what the
-/// mesh approximates.
-#[pyfunction]
-#[allow(clippy::type_complexity)]
-fn stock_mesh<'py>(
-    py: Python<'py>,
-    heights: &Bound<'py, PyAny>,
-    grid_json: &str,
-) -> PyResult<(
+/// A checked stock mesh: vertex bytes, index bytes, bounds and enclosed volume.
+type MeshParts<'py> = (
     Bound<'py, PyBytes>,
     Bound<'py, PyBytes>,
     [f64; 3],
     [f64; 3],
     f64,
-    &'static str,
-)> {
+);
+fn mesh_parts<'py>(py: Python<'py>, mesh: &camlib::stock_mesh::StockMesh) -> MeshParts<'py> {
+    let (vertices, indices) = camlib::stock_mesh::mesh_to_bytes(mesh);
+    let [lo, hi] = mesh.bounds();
+    (
+        PyBytes::new(py, &vertices),
+        PyBytes::new(py, &indices),
+        lo,
+        hi,
+        mesh.volume_mm3(),
+    )
+}
+/// The closed mesh of a height buffer's upper bounds on the grid given as
+/// JSON, that of its lower bounds (None when nothing is certain), and what the
+/// first approximates. `within_mm`: how closely the stock's bottom and a cut
+/// face are known.
+#[pyfunction]
+fn stock_mesh<'py>(
+    py: Python<'py>,
+    heights: &Bound<'py, PyAny>,
+    grid_json: &str,
+    within_mm: [f64; 2],
+) -> PyResult<(MeshParts<'py>, Option<MeshParts<'py>>, &'static str)> {
     let lease = PyBuffer::<f64>::get(heights)?;
     if lease.dimensions() != 1 {
         return Err(PyValueError::new_err(
@@ -903,16 +916,12 @@ fn stock_mesh<'py>(
     let cells = lease
         .as_slice(py)
         .ok_or_else(|| PyValueError::new_err("height buffer must be contiguous f64"))?;
-    let mesh = camlib::stock_mesh::buffer_mesh(&Readable(cells), grid_json, &|| false)
+    let mesh = camlib::stock_mesh::buffer_mesh(&Readable(cells), grid_json, within_mm, &|| false)
         .map_err(PyValueError::new_err)?;
-    let (vertices, indices) = camlib::stock_mesh::mesh_to_bytes(&mesh);
-    let [lo, hi] = mesh.bounds();
+    let certain = mesh.certain().and_then(|(solid, _)| solid);
     Ok((
-        PyBytes::new(py, &vertices),
-        PyBytes::new(py, &indices),
-        lo,
-        hi,
-        mesh.volume_mm3(),
+        mesh_parts(py, &mesh),
+        certain.map(|solid| mesh_parts(py, &solid)),
         camlib::stock_mesh::HEIGHT_FIELD_APPROXIMATION,
     ))
 }

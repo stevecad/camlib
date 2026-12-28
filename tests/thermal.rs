@@ -540,6 +540,51 @@ fn a_crop_cut_is_the_last_cut_and_frees_the_offcut() {
     assert!(point.err().unwrap().contains("crop needs two points"));
 }
 
+#[test]
+fn the_remnant_gives_up_where_a_controller_pierces_its_crop_cut() {
+    use camlib::nesting::remnant::{RemnantRequest, remnant};
+    let (up, down) = ([[135., 0.], [135., 120.]], [[135., 120.], [135., 0.]]);
+    // A controller that offsets the crop cut to the left of travel (to the
+    // right, reversed) has it pierced half a kerf to the other side: going
+    // up that is beyond X135, going down before it.
+    for (points, reverse, beyond) in
+        [(up, false, true), (down, false, false), (up, true, false), (down, true, true)]
+    {
+        for (compensation, half) in [("computer", 0.), ("control", KERF / 2.)] {
+            let request: RemnantRequest = serde_json::from_value(serde_json::json!({
+                "sheet": PlanarRegion {
+                    version: 1, units: "mm".into(), name: "sheet".into(), boundary_error_mm: 0.,
+                    components: vec![Component { outer: rect(0., 0., 200., 120.), holes: vec![] }],
+                    source: serde_json::Value::Null,
+                },
+                "parts": parts(), "kerf_mm": KERF,
+                "lead_in": {"length_mm": 2., "radius_mm": 3.}, "lead_out": {"length_mm": 1., "radius_mm": 2.},
+                "tolerance_mm": 1e-5, "remnant_margin_mm": 1., "crop": {"points_mm": points},
+                "compensation": compensation, "reverse": reverse
+            }))
+            .unwrap();
+            let left = remnant(&request).unwrap();
+            let xs: Vec<f64> = left
+                .region
+                .components
+                .iter()
+                .flat_map(|c| &c.outer.vertices)
+                .map(|v| v[0])
+                .collect();
+            // How far the pieces either side stand from the line.
+            let after = xs.iter().filter(|x| **x > 135.).fold(f64::INFINITY, |a, x| a.min(x - 135.));
+            let before = xs.iter().filter(|x| **x < 135.).fold(f64::INFINITY, |a, x| a.min(135. - x));
+            let reach = KERF / 2. + KERF + 1.;
+            let (more_after, more_before) = if beyond { (half, 0.) } else { (0., half) };
+            let what = format!("{compensation} {points:?} reverse {reverse}: {before} {after}");
+            assert!((0. ..=0.1).contains(&(after - reach - more_after)), "{what}");
+            assert!((0. ..=0.1).contains(&(before - reach - more_before)), "{what}");
+            let (_, nearest, required) = left.check.crop.unwrap();
+            assert!(nearest >= required && required == reach, "{what}");
+        }
+    }
+}
+
 /// Even-odd test against a boundary's vertices (straight-edged outlines).
 fn inside(b: &Boundary, p: [f64; 2]) -> bool {
     let v = &b.vertices;

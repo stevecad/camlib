@@ -32,6 +32,7 @@ use super::{
     contact::{Contact, DriveSurface, stepover_for},
     distance, dot,
     field::{AxisField, Blocked, Placed, Placer, law},
+    groove::{Groove, GrooveReport, GrooveSpec},
     lerp,
     passes::{ContactPattern, Stroke, contacts, order, strokes},
     round,
@@ -298,6 +299,9 @@ pub struct MultiaxisReport {
     pub path_error_mm: f64,
     pub stock_to_leave_mm: f64,
     pub surface_error_mm: f64,
+    /// The grooves cut, for a pointed cutter led under the surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groove: Option<GrooveReport>,
     pub clearance_proof: &'static str,
 }
 
@@ -327,6 +331,10 @@ struct Sample {
 impl Sample {
     fn pose(&self) -> Pose {
         (self.placed.tip, self.placed.axis)
+    }
+    /// The contact with the tool on it.
+    fn stand(&self) -> (&Contact, Pose) {
+        (&self.contact, self.pose())
     }
 }
 
@@ -398,6 +406,7 @@ struct Pass {
     drift: f64,
     over: usize,
     rewinds: usize,
+    groove: Option<GrooveReport>,
 }
 
 impl Planner {
@@ -498,22 +507,34 @@ impl Planner {
             }
         }
         self.bridge(&mut out.cuts, cancel)?;
-        // Nothing is cut that the tool cannot come to and leave.
+        // Nothing is cut that the tool cannot come to and leave, and no
+        // groove that would not be all there.
         for cut in std::mem::take(&mut out.cuts) {
             let (first, last) = (cut[0], cut[cut.len() - 1]);
-            if self.way(first.pose(), cancel)? && self.way(last.pose(), cancel)? {
+            let mut why = None;
+            if !(self.way(&first, cancel)? && self.way(&last, cancel)?) {
+                why = Some(Blocked::Unproven(
+                    "there is no way in or out along the tool's axis that clears the part".into(),
+                ));
+            } else if let Some(groove) = &self.placer.groove {
+                let stands: Vec<(Contact, Pose)> =
+                    cut.iter().map(|s| (s.contact, s.pose())).collect();
+                match groove.whole(&self.placer.tool, &stands, cancel)? {
+                    Ok(found) => out.groove.get_or_insert(found).join(&found),
+                    Err(short) => why = Some(short),
+                }
+            }
+            let Some(why) = why else {
                 out.cuts.push(cut);
                 continue;
-            }
+            };
             out.left.push(Left {
                 point: first.contact.point,
                 length: cut
                     .windows(2)
                     .map(|w| distance(w[0].contact.point, w[1].contact.point))
                     .sum(),
-                why: Blocked::Unproven(
-                    "there is no way in or out along the tool's axis that clears the part".into(),
-                ),
+                why,
             });
         }
         Ok(out)
@@ -919,7 +940,7 @@ impl Planner {
                 && run[i + 1..j]
                     .iter()
                     .all(|m| m.link == b.link && self.follows(a, b, m, THINNING))
-                && self.placer.clear(a.pose(), b.pose(), cancel)?;
+                && self.placer.between_clear(a.stand(), b.stand(), cancel)?;
             if holds {
                 cut.push(*b);
             } else if j - i > 1 {
@@ -957,11 +978,8 @@ impl Planner {
         depth: usize,
         cancel: &impl CancelSignal,
     ) -> Result<Result<Vec<Sample>, Blocked>, String> {
-        use crate::surface::oblique::PoseClearance;
-        let why = match self.placer.check(a.pose(), b.pose(), cancel)? {
-            PoseClearance::Clear => return Ok(Ok(vec![b])),
-            PoseClearance::Gouge { .. } => Blocked::Assembly,
-            PoseClearance::Unproven { reason, .. } => Blocked::Unproven(reason),
+        let Err(why) = self.placer.between(a.stand(), b.stand(), cancel)? else {
+            return Ok(Ok(vec![b]));
         };
         if depth >= 8 {
             return Ok(Err(why));
@@ -987,6 +1005,10 @@ impl Planner {
         cuts: &mut Vec<Vec<Sample>>,
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
+        if self.placer.groove.is_some() {
+            // A groove is cut along its curve and nowhere across.
+            return Ok(());
+        }
         let mut joined: Vec<Vec<Sample>> = vec![];
         for mut cut in cuts.drain(..) {
             if let Some(before) = joined.last_mut() {
@@ -1035,9 +1057,10 @@ impl Planner {
         }
         steps
     }
-    /// Whether the tool can come to `pose` straight along its axis from
+    /// Whether the tool can come to a contact straight along its axis from
     /// outside, and leave the same way, without touching the part.
-    fn way(&self, pose: Pose, cancel: &impl CancelSignal) -> Result<bool, String> {
+    fn way(&self, to: &Sample, cancel: &impl CancelSignal) -> Result<bool, String> {
+        let (contact, pose) = to.stand();
         let mut at = pose;
         let mut ends: Vec<Pose> = self
             .steps_out(pose)
@@ -1046,7 +1069,11 @@ impl Planner {
             .collect();
         ends.push(self.out_of_the_way(pose));
         for next in ends {
-            if next.0 != at.0 && !self.placer.clear(at, next, cancel)? {
+            if next.0 != at.0
+                && !self
+                    .placer
+                    .between_clear((contact, at), (contact, next), cancel)?
+            {
                 return Ok(false);
             }
             at = next;
@@ -1200,6 +1227,7 @@ impl MultiaxisPlan {
         Self::plan(
             op,
             "multiaxis_finish",
+            None,
             assembly,
             stock.spec(),
             Some(stock),
@@ -1219,6 +1247,7 @@ impl MultiaxisPlan {
         Self::plan(
             op,
             "multiaxis_finish",
+            None,
             assembly,
             spec,
             None,
@@ -1228,10 +1257,13 @@ impl MultiaxisPlan {
         )
     }
 
+    /// `groove`: the pattern's curves are cut into the surface as grooves,
+    /// instead of the surface being finished along them.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan(
         op: MultiaxisFinishOperation,
         strategy: &'static str,
+        groove: Option<GrooveSpec>,
         assembly: &ToolAssembly,
         spec: &StockSpec,
         stock: Option<&Stock>,
@@ -1245,7 +1277,16 @@ impl MultiaxisPlan {
         spec.grid()?;
         let tool = assembly.prepare()?;
         let cutter = tool.cutter().definition().clone();
-        validate(&op, strategy, assembly, spec, stock, initial, first_id)?;
+        validate(
+            &op,
+            strategy,
+            groove.is_some(),
+            assembly,
+            spec,
+            stock,
+            initial,
+            first_id,
+        )?;
         let surface = DriveSurface::new(&op.surface, cancel)?;
         let mut whole = op.surface.clone();
         if let Some(part) = &op.part {
@@ -1273,6 +1314,22 @@ impl MultiaxisPlan {
                 op.clearance_z_mm, high[2]
             ));
         }
+        let groove = groove
+            .map(|spec| {
+                Groove::new(
+                    spec,
+                    op.axis.clone(),
+                    &tool,
+                    &op.surface,
+                    op.part.as_ref(),
+                    op.path_error_mm,
+                    whole.surface_error_mm,
+                    op.clearance_mm,
+                    cancel,
+                )
+                .map_err(|e| format!("invalid {strategy} parameters: {e}"))
+            })
+            .transpose()?;
         let machine = op.machine.as_ref().map(|m| m.prepare()).transpose()?;
         let endless = machine.as_ref().map(TurningRoom::endless).transpose()?;
         let (room, stand, start_rad) = match op.machine.as_ref().map(|m| m.room()).transpose()? {
@@ -1307,6 +1364,7 @@ impl MultiaxisPlan {
                 path_error_mm: op.path_error_mm,
                 surface_error_mm: whole.surface_error_mm,
                 clearance_mm: op.clearance_mm,
+                groove,
             },
             surface,
             field: op.axis.clone(),
@@ -1351,7 +1409,12 @@ impl MultiaxisPlan {
             path_error_mm: op.path_error_mm,
             stock_to_leave_mm: op.stock_to_leave_mm,
             surface_error_mm: whole.surface_error_mm,
-            clearance_proof: "every cutting, plunge and retract move proven against the part for the whole tool; links proven against the part and the stock's height view, or made outside the box that holds both",
+            groove: None,
+            clearance_proof: if planner.placer.groove.is_some() {
+                "every cutting, plunge and retract move proven to go through the groove's own opening in the surface and to keep the whole tool off the rest of the part; links proven against the part and the stock's height view, or made outside the box that holds both"
+            } else {
+                "every cutting, plunge and retract move proven against the part for the whole tool; links proven against the part and the stock's height view, or made outside the box that holds both"
+            },
         };
         let found = Self::lay_out(&op, &planner, &mut report, radius, cancel)?;
         report.passes = found.len();
@@ -1384,6 +1447,9 @@ impl MultiaxisPlan {
             report.max_deviation_deg = report.max_deviation_deg.max(pass.drift.to_degrees());
             report.steps_left_to_the_feed += pass.over;
             report.rewinds += pass.rewinds;
+            if let Some(found) = pass.groove {
+                report.groove.get_or_insert(found).join(&found);
+            }
             left.extend(pass.left);
             cuts.extend(pass.cuts);
         }
@@ -1719,9 +1785,12 @@ impl MultiaxisPlan {
         for h in [self.op.retract_mm, 4. * self.op.retract_mm] {
             let up = (along(self.at.0, self.at.1, h), self.at.1);
             let over = (along(to.0, to.1, h), to.1);
+            // Out of a groove and into one along the axis is what `way` proved
+            // of both ends of every cut.
+            let placer = &self.planner.placer;
             if self.planner.rapid(up, over, stock, cancel)?
-                && self.planner.placer.clear(self.at, up, cancel)?
-                && self.planner.placer.clear(over, to, cancel)?
+                && (placer.groove.is_some()
+                    || (placer.clear(self.at, up, cancel)? && placer.clear(over, to, cancel)?))
             {
                 self.push(MoveKind::Retract, up, Some(self.op.feed_mm_min));
                 self.push(MoveKind::Rapid, over, None);
@@ -1789,7 +1858,7 @@ impl MultiaxisPlan {
             let past: Vec<Vec3> = (last..=n).map(axis_of).collect();
             let on = self.route(axis_of(last), Some(stand), &past, false)?;
             if on.is_some_and(|on| on.follows == past.len())
-                && self.planner.way(cut[last].pose(), cancel)?
+                && self.planner.way(&cut[last], cancel)?
             {
                 let mut rest = cut[last..].to_vec();
                 rest[0].link = false;
@@ -1808,7 +1877,7 @@ impl MultiaxisPlan {
             return Ok(None);
         };
         start.link = false;
-        if !(self.planner.way(end.pose(), cancel)? && self.planner.way(start.pose(), cancel)?) {
+        if !(self.planner.way(&end, cancel)? && self.planner.way(&start, cancel)?) {
             return Ok(None);
         }
         // Where they run out at the last pose itself the cut ends with that.
@@ -1998,9 +2067,11 @@ fn cut_feed(feed: f64, tip: f64, contact: f64) -> f64 {
     if slower > 0. { slower } else { feed * share }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate(
     op: &MultiaxisFinishOperation,
     strategy: &'static str,
+    groove: bool,
     assembly: &ToolAssembly,
     spec: &StockSpec,
     stock: Option<&Stock>,
@@ -2037,17 +2108,24 @@ fn validate(
                 ),
             ),
             (
-                !matches!(
-                    cutter.shape,
-                    CutterShape::Beam { .. }
-                        | CutterShape::Probe
-                        | CutterShape::Drill { .. }
-                        | CutterShape::Chamfer { .. }
-                        | CutterShape::Dovetail { .. }
-                        | CutterShape::Indexable { .. }
+                groove
+                    || !matches!(
+                        cutter.shape,
+                        CutterShape::Beam { .. }
+                            | CutterShape::Probe
+                            | CutterShape::Drill { .. }
+                            | CutterShape::Chamfer { .. }
+                            | CutterShape::Dovetail { .. }
+                            | CutterShape::Indexable { .. }
+                    ),
+                format!(
+                    "a surface is finished with a ball, bull-nose, flat, barrel, tapered ball or lollipop cutter: the others have no round or rim to set on it{}",
+                    if matches!(cutter.shape, CutterShape::Chamfer { .. }) {
+                        "; a pointed one cuts a groove along a curve in a MultiaxisContour with depth_mm"
+                    } else {
+                        ""
+                    }
                 ),
-                "a surface is finished with a ball, bull-nose, flat, barrel, tapered ball or lollipop cutter: the others have no round or rim to set on it"
-                    .into(),
             ),
             (
                 values.iter().all(|v| v.is_finite() && v.abs() <= 1e6),

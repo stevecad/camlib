@@ -172,3 +172,32 @@ def cavity_job(cell_mm=0.25):
     )
     stock = camlib.DexelStockSpec((0, -10, -2), (16, 9, 3), cell_size_mm=cell_mm)
     return job("cavity", operation, stock, (0, 0, 60))
+
+
+RING, GROOVE_DEPTH, GROOVE_ANGLE = 5.0, 0.4, 60.0
+
+
+def groove_job(cell_mm=0.1):
+    """A ring of radius 5 engraved 0.4 mm deep into the finished dome with a 60 degree V-bit square to it."""
+    tool = assembly(
+        camlib.ChamferMill("v60", angle=GROOVE_ANGLE, tip_diameter=0, diameter=6, flute_length=6, overall_length=75)
+    )
+    # Chords of 2.5 degrees leave a ring of 5 mm by 5 (1 - cos 1.25 degrees) = 0.0012 mm.
+    turns = [math.tau * (k % 144) / 144 for k in range(145)]
+    ring = [(RING * math.cos(a), RING * math.sin(a)) for a in turns]
+    operation = camlib.MultiaxisContour(
+        "engrave",
+        tool,
+        dome_surface(),
+        [[(x, y, dome_z(x, y)) for x, y in ring]],
+        camlib.SurfaceAxis(),
+        clearance_z_mm=30,
+        depth_mm=GROOVE_DEPTH,
+        width_error_mm=0.03,
+        **CUT,
+    )
+    triangles = dome_solid().triangles
+    places = {p: i for i, p in enumerate(dict.fromkeys(p for t in triangles for p in t))}
+    dome = camlib.StockMesh(places, [tuple(places[p] for p in t) for t in triangles])
+    stock = camlib.DexelStockSpec((-HALF, -HALF, 0), (HALF, HALF, 14.25), cell_size_mm=cell_mm, blank=dome)
+    return job("groove", operation, stock, (0, 0, 40))

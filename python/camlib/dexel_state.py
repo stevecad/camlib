@@ -213,6 +213,25 @@ class DexelStockState(DexelView):
         except ValueError as error:
             raise ProtocolError(str(error)) from error
 
+    def stock_mesh(self):
+        """The stock's height view as a closed ``StockMesh`` with its certain
+        solid (``StockState.stock_mesh``), in the stock's coordinates: every
+        column solid from the stock's bottom up to the highest material that may
+        remain over it, so what was cut under standing material is filled. It is
+        conservative stock for a later setup; a job whose setups share one stock
+        carries the rays themselves (``carried``). Refused when no material is
+        left."""
+        from array import array
+        import sys
+
+        from .simulation import _bounded_mesh
+
+        heights = array("d")
+        heights.frombytes(self.heights)
+        if sys.byteorder != "little":
+            heights.byteswap()
+        return _bounded_mesh(heights, self._manifest, self.view_spec)
+
     @property
     def controls(self):
         return None

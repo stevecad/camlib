@@ -40,6 +40,7 @@ cut = dataclasses.replace(cut, parts=result.region)   # cut the nest
 | `parts` | `NestPart(region, quantity, rotations_deg, mirror=False, priority=0, fill=False)`: a `PlanarRegion` of one outline with holes, the number of copies, the allowed rotations (degrees counter-clockwise; `(0,)` keeps the part as drawn), and whether it may also be turned over. Parts of a higher `priority` are placed first (nearest the start corner). `fill=True` makes a filler: placed after every other part, as many copies as fit up to `quantity`, with no refusal for the rest (the result's `filled` lists `(part, copies)`). `kit="name"` keeps parts together: parts with the same kit are placed one after another, all of them or none (a kit that does not fit whole is left out whole: a refusal, or listed as unplaced with `allow_unplaced`, so on several sheets it moves to the next one whole). Kits take their place among the other parts by their highest priority, then their largest part. The result's `order` lists the copies as placed, and `kits` each kit's parts, whether it was placed and the box round its copies |
 | `kerf_mm`, `lead_in`, `lead_out`, `pierce_clearance_mm` | What the cut will use. `Nest.for_cut(cut, ...)` reads them, and the tolerances, from a `ThermalCut` |
 | `chain` | The cut's `ChainCutting`, if it has one (`Nest.for_cut` reads it). The layout is the same with or without it; `Nest.remnant` gives up half of `max_link_mm` more round every part, since a link cuts through the scrap between two parts' leads |
+| `compensation`, `reverse` | The cut's (`Nest.for_cut` reads them). The layout is the same whatever they are; `Nest.remnant` gives up half a kerf more on one side of a crop cut that the controller offsets |
 | `corner_loops` | The cut's `CornerLoops`, if it has them (`Nest.for_cut` reads it): room is kept for the loops as for the leads, `overshoot / tan(min angle / 4)` beyond the kerf path's corner |
 | `part_spacing_mm` | Material left between what is cut for two parts |
 | `edge_margin_mm` | Material left between what is cut for a part and the sheet's outline or holes |
@@ -306,9 +307,15 @@ any `ThermalCut` (a hand layout). Parts held by micro-joints count as removed.
 With the cut's crop cut ([operations](operations.md), `ThermalCut(crop=...)`),
 `Nest.remnant(result, remnant_margin_mm=..., crop=cut.crop)` also removes the
 crop cut's kerf, its pierce clearance and the margin to both sides of it, so
-the offcut it frees is one of the `pieces`, apart from the skeleton. The
-crop cut is checked like the parts: points along it lie that far outside the
-remnant (`check["crop"]`).
+the offcut it frees is one of the `pieces`, apart from the skeleton. On a cut
+with `compensation="control"` the controller offsets the crop cut too, and it
+is pierced and ends half a kerf beside its line
+([operations](operations.md), "Crop and skeleton cuts"): on that side, the
+right of travel (the left with `reverse=True`), half a kerf more is removed
+all along it. `Nest.for_cut` reads both from the cut; a `Nest` built by hand
+states them. The crop cut is checked like the parts: points along it, and its
+pierce and end where they are beside it, lie that far outside the remnant
+(`check["crop"]`).
 
 With the cut's skeleton cut-up (`ThermalCut(skeleton=...)`),
 `Nest.remnant(result, remnant_margin_mm=..., skeleton=cut.skeleton)` removes

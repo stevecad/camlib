@@ -164,7 +164,9 @@ Key settings:
   inch", FANUC Series 0i-MODEL F for Lathe System Operator's Manual,
   B-64604EN-1/01, 3.2, Table 3.2 (a), p. 25), so a 1/2-13 UNC lead (1/13
   inch) is `F0.076923`; the FANUC lathe example post declares them for 3
-  decimal millimetre and 4 decimal inch output. Between `decimals` and 9.
+  decimal millimetre and 4 decimal inch output. A Haas lathe reads every `F`
+  to 6 decimals (Haas Lathe Programming Workbook, 2015, p. 24), which its
+  example post declares. Between `decimals` and 9.
 - **Curves**: `arcs`, `helices`, `planes` and `max_sweep_rad` declare which
   G2/G3 moves the controller takes.
 - `dialect`: the G/M codes. `GCodeDialect.linuxcnc()` is LinuxCNC 2.9; the
@@ -867,6 +869,11 @@ on the spot.
 | Arcs of a tilted cut | short lines | `G02`/`G03` |
 | Must be declared | the kinematics words, the pivot length and its pin, W at 0, the `G64` blend | which way a positive A leans, the travel C is 0 for, the pivot's place on the beam, the process blocks, the lift after `M08`, how far the nozzle may move along its beam |
 
+An EDGE Connect program has no offsets: it cuts the sheet from where the torch
+stands when it starts. It says so to the operator before anything moves, on the
+stop that control shows a comment on (`M00`, then the comment): the X and Y of
+the sheet the torch must stand over, which are the setup's `initial_position_mm`.
+
 EDGE Connect moves the head straight down from the pierce height to the cut
 height, so a tilted beam pierced higher than it cuts comes in from the side:
 `pierce_shift_mm` allows it, and that much more belongs in
@@ -933,6 +940,7 @@ them against your machine before use:
 | `lnc_mill_post.py` | LNC milling, LNC-M8000 (A-LNC programming manual V01.02) | [setup notes](lnc-mill-post.md); native G2/G3 in G17/G18/G19 checked against parameter 50048; canned cycles and M29 rigid tapping with the declared parameters |
 | `lnc_x7_post.py` | LNC M5800 on a SYIL X7 (shop layout over `lnc_mill_post.py`) | [setup notes](lnc-x7-post.md); `G00` rapids with a declared linear X/Y rapid premise, `%`/`O`, tool list, `M01`, `G53`/`G28` at the top, modal words; same decoded checks as the reference |
 | `siemens808d_post.py` | SINUMERIK 808D native | [setup notes](siemens808d-post.md); CYCLE84 rigid tapping in both hands with the declared spindle premises |
+| `siemens828d_post.py` | SINUMERIK 828D, 840D sl, ONE, three axes | [setup notes](siemens828d-post.md); the 808D's native subset by these controls' manuals: `RTLION`, each control's own words for the 5th and 6th work offset, `COMPOF` where the control has it, `CYCLE84` with its pitch in millimetres |
 | `siemens808d_iso_post.py` | SINUMERIK 808D ISO mode | [setup notes](siemens808d-iso-post.md); G84/G74 rigid tapping with the declared GUD settings |
 | `centroid_post.py` | Centroid CNC12 mill (Acorn, Oak, ...) | [setup notes](centroid-post.md) |
 | `fanuc_30i_rotary_post.py` | FANUC 30i/31i/32i-B, 0i-F, rotary axes | [setup notes](fanuc-rotary-post.md); explicit positions, `G68.2`+`G53.1`, `G43.4`, `G7.1`, `G12.1` |
@@ -947,6 +955,7 @@ them against your machine before use:
 | `wincnc_plasma_post.py` | WinCNC 3.x plasma (WinCNC THC) | [setup notes](wincnc-plasma-post.md) |
 | `centroid_lathe_post.py` | Centroid CNC12 lathe (diameter X, T0101, G96/G50, G99, G32) | [setup notes](centroid-lathe-post.md) |
 | `fanuc_lathe_post.py` | FANUC lathe, G-code system A (%, O number, decimal points, T0101, G50/G96, G99, G32) | [setup notes](fanuc-lathe-post.md) |
+| `haas_lathe_post.py` | Haas lathe, Next Generation Control (%, O number, decimal points, T0101, G50/G96, G99, G32, G61) | [setup notes](haas-lathe-post.md) |
 
 Add `examples` to `PYTHONPATH`, or copy the file next to your code. The
 controller examples write curves as checked line segments by default.
