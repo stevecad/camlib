@@ -865,6 +865,11 @@ on the spot.
 | Arcs of a tilted cut | short lines | `G02`/`G03` |
 | Must be declared | the kinematics words, the pivot length and its pin, W at 0, the `G64` blend | which way a positive A leans, the travel C is 0 for, the pivot's place on the beam, the process blocks, the lift after `M08`, how far the nozzle may move along its beam |
 
+An EDGE Connect program has no offsets: it cuts the sheet from where the torch
+stands when it starts. It says so to the operator before anything moves, on the
+stop that control shows a comment on (`M00`, then the comment): the X and Y of
+the sheet the torch must stand over, which are the setup's `initial_position_mm`.
+
 EDGE Connect moves the head straight down from the pierce height to the cut
 height, so a tilted beam pierced higher than it cuts comes in from the side:
 `pierce_shift_mm` allows it, and that much more belongs in

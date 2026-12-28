@@ -2,6 +2,7 @@
 moves measured from their own tips and axes and the sheet from its rays, and its programs for two controls, read here
 again by a reader of the test's own."""
 
+from dataclasses import replace
 from functools import lru_cache
 import math
 from pathlib import Path
@@ -13,7 +14,7 @@ import camlib
 from camlib import Bevel, BevelCut, BevelOn
 from camlib.motion import AxisJoints, Motion
 from camlib.planar import Boundary, Component, PlanarRegion
-from camlib.post import ToolSetting
+from camlib.post import RotarySetup, ToolSetting
 from camlib.simulation import (
     OperationUpdate,
     ProtocolError,
@@ -711,8 +712,12 @@ class EdgeConnectBevel(unittest.TestCase):
         done = heads.post_edge_connect(large_programs(), edge_connect(rotator()))
         lines = done.lines
         self.assertEqual(
-            lines[:10],
-            ["G21", "G91", "G40", "M50", "M28", "M75", "M76", "M36 T1", "M37 T1", "G59 V509 F11956"],
+            lines[:12],
+            [
+                "M00",
+                "(THE TORCH MUST START OVER X0 Y0 OF THE SHEET. IF IT DOES NOT, CANCEL.)",
+                *("G21", "G91", "G40", "M50", "M28", "M75", "M76", "M36 T1", "M37 T1", "G59 V509 F11956"),
+            ],
         )
         self.assertEqual(lines[-3:], ["M75", "M76", "M02"])
         fire = next(k for k, line in enumerate(lines) if line.startswith("M07"))
@@ -753,6 +758,10 @@ class EdgeConnectBevel(unittest.TestCase):
             ("^G03", "G02", "circle|meets the plate|at once"),
             ("^F", "F1", "mm/min"),
             ("^G91$", "G90", "absolute program"),
+            # Where the operator is told to put the torch: elsewhere, never, and where the control does not show it.
+            ("OVER X0 Y0", "OVER X5 Y0", "tells the operator to start over"),
+            ("^\\(THE TORCH", None, "without telling the operator"),
+            ("^M00$", None, "only after a program stop"),
         ):
             edit = once(pattern, new)
             with self.subTest(pattern), self.assertRaisesRegex(ValueError, says):
@@ -873,6 +882,79 @@ class EdgeConnectBevel(unittest.TestCase):
             )
         ]
         self.assertAlmostEqual(lengths[0], lengths[1], delta=0.05)
+
+
+class WholeProgram(unittest.TestCase):
+    """``Job.post_program``, as an application releases a program: planned, written, read back and run on the sheet."""
+
+    def posted(self, operation, kinematics, machine, post, decoder, box, start, index):
+        checks = camlib.StreamChecks(stock_contact=camlib.StockContactOptions())
+        j = shared(operation, kinematics, box, start, cell=1, verification=checks)
+        j = replace(j, setups=(replace(j.setups[0], index_position_mm=index),))
+        shown = []
+
+        def show(step):
+            if isinstance(step.update, Update):
+                shown.append((step.line, step.update.motion))
+            self.sheet = step.state
+
+        done = j.post_program(machine=machine, post=post, decoder=decoder, accept={"unchecked_machine"}, on_replay=show)
+        # No rapid, plunge or cut of the torch touches the sheet but with its beam.
+        self.assertEqual(done.findings, ())
+        self.assertEqual(done.accepted, ("unchecked_machine",))
+        self.assertEqual(done.motions, len(shown))
+        return done, shown
+
+    def edges(self, state, box, y):
+        """The sides along X of the plate ``box`` stand (10 - z) tan 30 outside the drawing, on the sheet as the program
+        leaves it."""
+        x0, _, x1, _ = box
+        grid = state.grid
+        cells, spec = grid["cells"], grid["spec"]
+        row = int((y - spec["min_mm"][1]) / ((spec["max_mm"][1] - spec["min_mm"][1]) / cells[1]))
+        middle = (x0 + x1) / 2
+        for k in range(cells[2]):
+            z = (k + 0.5) * THICKNESS / cells[2]
+            o = (THICKNESS - z) * TAN30 + 0.005 / COS30
+            possible, certain = state.ray("x", k * cells[1] + row)
+            (most,) = [s for s in possible if s[0] < middle < s[1]]
+            (least,) = [s for s in certain if s[0] < middle < s[1]]
+            for end, edge, sign in ((0, x0 - o, -1), (1, x1 + o, 1)):
+                # The program is within 0.01 mm of the plan; the rays are 1 mm apart.
+                self.assertGreaterEqual((most[end] - edge) * sign, -0.012)
+                self.assertLessEqual((least[end] - edge) * sign, 0.012)
+                self.assertLess(abs(most[end] - edge), 1)
+                self.assertLess(abs(least[end] - edge), 1)
+
+    def test_linuxcnc_from_where_the_torch_stands_over_its_start(self):
+        # The index position is the torch at the setup's start: the program goes there first.
+        kinematics, start = bridge_mill(), (0, 0, 35)
+        index = kinematics.linear(start, (0, 0), torch().gauge_length_mm)
+        posts = heads.LinuxCNCBevelPost, heads.LinuxCNCBevelDecoder
+        self.posted(cut(), kinematics, linuxcnc(kinematics), *posts, SMALL, start, index)
+        self.edges(self.sheet, (16, 16, 46, 40), 28)
+
+    def test_edge_connect_from_where_the_torch_stands(self):
+        # No index position: the control's program has none, and its head stands upright at 0 as it starts.
+        kinematics = rotator()
+        machine = replace(edge_connect(kinematics), rotary_setup=RotarySetup(start_rotary_deg=(0.0, 0.0)))
+        posts = heads.EdgeConnectPost, heads.EdgeConnectDecoder
+        done, shown = self.posted(following(), kinematics, machine, *posts, LARGE, (0, 0, 35), None)
+        self.edges(self.sheet, WIDE, 65)
+        # An arc is read as many chords, more than one checked record holds: each is the arc's own line.
+        lines = done.text.splitlines()
+        turning = 0
+        for line, motion in shown:
+            code = lines[line - 1].split()[0]
+            if motion["feed_mm_min"] is None:
+                continue
+            axis = motion["axis"]
+            if abs(axis["from_rad"][0] - axis["to_rad"][0]) > 1e-9:
+                self.assertIn(code, ("G02", "G03"))
+                turning += 1
+            else:
+                self.assertEqual(code, "G01")
+        self.assertGreater(turning, 64)
 
 
 def as_dict(event):
