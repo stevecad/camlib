@@ -1023,8 +1023,7 @@ fn goes_first<C: CancelSignal>(
         let motion = plan.next_motion_with_stock(producer.stock().ok()?, cancel);
         let motion = motion.ok()??;
         let straight = matches!(motion.curve, crate::motion::Curve::Line { .. });
-        (motion.kind.is_rapid() && motion.axis.is_fixed() && straight)
-            .then(|| motion.curve.end())
+        (motion.kind.is_rapid() && motion.axis.is_fixed() && straight).then(|| motion.curve.end())
     };
     let down = first(from)?;
     if down[..2] != from[..2] || down[2] >= from[2] {
