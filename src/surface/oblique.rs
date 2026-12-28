@@ -50,6 +50,8 @@ use crate::{
 use robust::{Coord, orient2d};
 use std::sync::OnceLock;
 
+pub(crate) mod opening;
+
 /// The most facets in a leaf of the index.
 const LEAF: usize = 4;
 /// A traversal holds at most one waiting node a level, and the index halves
@@ -898,35 +900,13 @@ impl PartPiece<'_> {
                 definition.id
             ));
         }
-        let (parts, around) = tool.noncutting_solids();
-        let blunt = |name, solid: &Solid| Body {
-            name,
-            real: *solid,
-            proven: *solid,
-            need: clearance_mm + error,
-            tolerance: None,
-            exact: true,
-        };
-        // Usually one cylinder around all of it is far enough away. It has a
-        // small share of the work, so that a close one costs little.
-        let spent = check.tests;
-        check.max_tests = max_tests.min(spent.saturating_add(256));
-        let whole = surface
-            .prove(&blunt("holder", around), &mut check)?
-            .is_none();
-        (check.tests, check.max_tests) = (spent, max_tests);
-        if !whole {
-            for part in parts {
-                let body = blunt(part.name, &part.solid);
-                if let Some(stop) = surface.prove(&body, &mut check)? {
-                    return if explain {
-                        Ok(Apart::Stopped(surface.explain(&body, stop, &check)?))
-                    } else {
-                        cancelled(check.cancel)?;
-                        Ok(Apart::NotClear)
-                    };
-                }
-            }
+        if let Some((body, stop)) = surface.assembly_stops(tool, clearance_mm, &mut check)? {
+            return if explain {
+                Ok(Apart::Stopped(surface.explain(&body, stop, &check)?))
+            } else {
+                cancelled(check.cancel)?;
+                Ok(Apart::NotClear)
+            };
         }
         Ok(Apart::Proven(core.heights()))
     }
@@ -1217,6 +1197,40 @@ impl ObliqueSurface {
             (None, Some(heights)) => Ok((self.outside(tool, pose, heights)?, "part")),
             (None, None) => Err("a part in pieces needs at least one".into()),
         }
+    }
+
+    /// Prove the neck, shank and holder `clearance_mm` and the mesh's error
+    /// off every facet over the whole move, or say which of them stops where.
+    fn assembly_stops<C: CancelSignal>(
+        &self,
+        tool: &PreparedAssembly,
+        clearance_mm: f64,
+        check: &mut Check<C>,
+    ) -> Result<Option<(Body<'static>, Stop)>, String> {
+        let (parts, around) = tool.noncutting_solids();
+        let blunt = |name: &'static str, solid: &Solid| Body {
+            name,
+            real: *solid,
+            proven: *solid,
+            need: clearance_mm + self.surface_error,
+            tolerance: None,
+            exact: true,
+        };
+        // Usually one cylinder around all of it is far enough away. It has a
+        // small share of the work, so that a close one costs little.
+        let (spent, most) = (check.tests, check.max_tests);
+        check.max_tests = most.min(spent.saturating_add(256));
+        let whole = self.prove(&blunt("holder", around), check)?.is_none();
+        (check.tests, check.max_tests) = (spent, most);
+        if !whole {
+            for part in parts {
+                let body = blunt(part.name, &part.solid);
+                if let Some(stop) = self.prove(&body, check)? {
+                    return Ok(Some((body, stop)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn outside_clear(

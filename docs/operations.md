@@ -4241,7 +4241,8 @@ passes run into a corner) a leading tool turns half round it.
   thinner than a cell's rise on a slope is not seen.
 
 A drill, a chamfer mill, a dovetail and an indexable cutter have no round or
-rim to set on a surface and are refused. A cutter that does not cut at its
+rim to set on a surface and are refused; a chamfer mill or V-bit cuts
+[grooves](#engraving-and-v-grooves-depth_mm) instead. A cutter that does not cut at its
 centre is refused where its centre would come down in stock.
 
 ### Along an edge: `MultiaxisContour`
@@ -4252,6 +4253,64 @@ normal is that face's. On a sharp edge to be broken there is none between the
 two faces, so give it: `ContactCurve(points, normals)` with the direction
 halfway between them. With `rest_threshold_mm` it cleans the inside corners a
 larger cutter left.
+
+### Engraving and V grooves: `depth_mm`
+
+```python
+line = MultiaxisContour(
+    "scale", ChamferMill("v60", angle=60, tip_diameter=0.1, diameter=6, ...), surface,
+    curves=[points_on_the_surface],
+    axis=SurfaceAxis(),            # square to the surface all along
+    depth_mm=0.3, width_error_mm=0.03,
+    clearance_z_mm=60, part=rest_of_the_part, clearance_mm=1, retract_mm=2, ...
+)
+```
+
+With `depth_mm` the curves are cut into the surface as grooves, with a pointed
+cutter (`ChamferMill`: a V-bit, an engraving or a chamfer mill, sharp or with a
+small flat). Its lowest point runs `depth_mm` under the surface, measured square
+to it. `axis` leans it as it leans any other tool; `SurfaceAxis()` stands it
+square to the surface.
+
+The groove meant is the one that cutter leaves in a flat face at that depth and
+lean: `tip_diameter + 2 depth tan(angle / 2)` wide when it stands square. What is
+proven of the one cut (the mathematics is [8.7](multi-axis.md#87-multi-axis-contouring)):
+
+- **Depth**: within `path_error_mm`, and the mesh's own `surface_error_mm`, all along,
+  between the contacts too.
+- **Width**: each edge within `width_error_mm` of where it is in the flat face, measured
+  from the line the tool follows (within `path_error_mm` of the curve), and
+  all of the surface between them gone. You have to give it: where a surface bends
+  across the groove its edges come nearer (over a round) or farther (in a hollow),
+  by about `x^2 tan(angle / 2) / 2R` at `x` from the middle, and only you know what
+  the engraving can bear. A place that needs more is refused with the number it
+  needs. It must be less than half the groove's width.
+- **Nothing else**: the cutter goes through that opening of the surface and stays
+  off the rest of the surface and `part`; neck, shank and holder keep `clearance_mm`.
+  A groove may run out through the side of the part. It may not come out at the
+  far side of a thin one or through the underside of a wedge, or run into a wall beside
+  it. `part`'s facets too are counterclockwise seen from outside: that tells its sides
+  from its far side.
+
+At the ends of a curve, and on the outside of a corner in it, the groove has the
+round of the cutter. A tool that leads or trails opens it to its full width a
+little beside its point, so its ends are narrower by that much.
+
+Refused by name: a cutter without a point; a groove deeper than the cone
+reaches; a tool leaning so far that the side of its point lies on the surface or
+one side of the groove would lean under it; a surface hollow along the curve as
+tightly as the groove is deep; `stock_to_leave_mm`, `rest_threshold_mm`,
+`link_within_mm` and normals of the curves' own, which say nothing of a groove.
+With `avoid_tilt_deg` or smoothing the tool turns only as far as the edges stay
+within `width_error_mm`. `unreachable="leave"` cuts the rest and reports what it
+left, as ever.
+
+The groove is cut in one pass; for a deep one give the operation more than once,
+deeper each time. The report's `groove` has the width (least and greatest, as the
+tool leans) and the most the depth and the edges are off. A finished part
+(`SolidCheck`) that the stock is compared with needs the groove in it: against one
+without, the groove is a gouge.
+
 ## Round a rotary axis: `Wrap`, `RotaryRoughing`, `RotaryFinishing`
 
 The part turns about a line of it while the tool, along the line's radius,

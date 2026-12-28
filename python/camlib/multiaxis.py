@@ -240,7 +240,10 @@ def flow_curves(face, *, stepover_mm, along="u", sample_mm=0.25):
 
     ``sample_mm`` is the most the points of a line are apart: fine enough that the lines between them stay within the
     operation's ``path_error_mm`` seen square to the face. The face must be whole between its parameter bounds (not
-    trimmed inside them): a line over a hole is not on the surface, and the operation refuses it."""
+    trimmed inside them): a line over a hole is not on the surface, and the operation refuses it.
+
+    On a face that closes on itself (a full cylinder, cone or tube) lines that run lengthwise go all the way round it,
+    the one on its seam once."""
     if along not in ("u", "v"):
         raise ValueError('along must be "u" or "v"')
     if not (math.isfinite(stepover_mm) and stepover_mm > 0 and math.isfinite(sample_mm) and sample_mm > 0):
@@ -272,7 +275,10 @@ def flow_curves(face, *, stepover_mm, along="u", sample_mm=0.25):
     lines, t = [line(v0, n)], v0
     last = line(v1, n)
     while t < v1:
-        if gap(lines[-1], last) <= stepover_mm:
+        # Near the last line means near everything on the way to it: on a face that goes round, the line beside the
+        # last one across the seam is the first, with the whole face still between them.
+        way = [line(t + (v1 - t) * k / 4, n) for k in (1, 2, 3)] + [last]
+        if all(gap(lines[-1], other) <= stepover_mm for other in way):
             lines.append(last)
             break
         low, high = t, v1
@@ -286,6 +292,9 @@ def flow_curves(face, *, stepover_mm, along="u", sample_mm=0.25):
             raise ValueError("the face's lines cannot be laid out at this stepover (a degenerate parameter)")
         t = low
         lines.append(line(t, n))
+    if gap(lines[0], last) <= 1e-6 and gap(lines[0], line((v0 + v1) / 2, n)) > 1e-6:
+        # The face closes: its last line is its first. One line alone would leave the far side out.
+        lines = lines[:-1] if len(lines) > 2 else [lines[0], line((v0 + v1) / 2, n)]
     # A line shrunk to a point (a pole) is no pass.
     return tuple(ContactCurve(points) for points in lines if math.fsum(map(math.dist, points, points[1:])) > 1e-6)
 
@@ -453,7 +462,14 @@ class MultiaxisContour:
     """Lead a cutter along ``curves`` (``ContactCurve`` or lists of points) on ``surface``, the face being cut, with the
     tool's axis from ``axis``: an edge broken or a line followed with a tilted ball, an inside corner cleaned with
     ``rest_threshold_mm``. The other parameters are ``MultiaxisFinish``'s; ``reverse`` follows the curves from their
-    last points."""
+    last points.
+
+    With ``depth_mm`` the curves are cut into the surface as grooves, by a pointed cutter (``ChamferMill``: a V-bit, an
+    engraving or a chamfer mill, sharp or with a small flat). Its lowest point runs that far under the surface, measured
+    square to it, and it leans as ``axis`` says: ``SurfaceAxis()`` stands it square. Each edge of the groove is proven
+    within ``width_error_mm``, which has to be given, of where that cutter puts it in a flat face; where the surface
+    bends across the groove more than that, the refusal says how much it takes. Nothing else of the surface or ``part``
+    is cut."""
 
     id: str
     tool: object
@@ -462,6 +478,9 @@ class MultiaxisContour:
     axis: object
     clearance_z_mm: float
     part: object | None = None
+    # A groove instead of a cut along the surface: how deep, and how far either of its edges may be off.
+    depth_mm: float | None = field(default=None, kw_only=True)
+    width_error_mm: float | None = field(default=None, kw_only=True)
     path_error_mm: float = field(default=0.005, kw_only=True)
     stock_to_leave_mm: float = field(default=0, kw_only=True)
     clearance_mm: float = field(kw_only=True)
@@ -486,8 +505,15 @@ class MultiaxisContour:
 
     def __post_init__(self):
         object.__setattr__(self, "curves", _curves(self.curves))
+        if (self.depth_mm is None) != (self.width_error_mm is None):
+            raise ValueError(
+                "a groove needs both depth_mm and width_error_mm, how far each of its edges may be from where it is in "
+                "a flat face"
+            )
 
     def to_dict(self):
         out = _operation(self, "multiaxis_contour")
         out["curves"] = [c.to_dict() for c in self.curves]
+        if self.depth_mm is not None:
+            out.update(depth_mm=self.depth_mm, width_error_mm=self.width_error_mm)
         return out
