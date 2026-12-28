@@ -420,7 +420,7 @@ All three Python examples stay available. Remaining controller
 subclasses require Python. Rust job replay does not yet support lathe setups.
 
 Python controller posts (examples): GRBL 1.1h (laser mode `M4 S`), Haas NGC, Makera Carvera,
-FANUC 0i-MB, FANUC lathe (G-code system A), LNC milling (LNC-M8000), Siemens 808D (native and ISO),
+FANUC 0i-MB, FANUC lathe (G-code system A), LNC milling (LNC-M8000), Siemens 808D (native and ISO), Siemens 828D and 840D sl,
 Centroid CNC12 (mill, lathe and plasma), LinuxCNC QtPlasmaC, WinCNC plasma.
 With rotary axes: LinuxCNC, Haas NGC, FANUC 30i/31i/32i-B, SINUMERIK 840D sl and
 Centroid CNC12 ([modes and checks](posts.md#machines-with-rotary-axes)).

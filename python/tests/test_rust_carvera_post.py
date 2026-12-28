@@ -157,6 +157,44 @@ class RustCarveraPostTest(unittest.TestCase):
                     self.assertEqual(plain(source), json.loads(path.with_suffix('.json').read_text()))
                     self.assertEqual(py, path.with_suffix('.nc').read_text())
 
+    def test_two_tools_changed_where_the_spindle_stands(self):
+        """M6 at machine Z -3 comes back to the X, Y and Z it was called at (ATCHandler.cpp, on_main_loop): the old
+        tool is lifted there as a planned move, and the longer tool's tip is lower by the difference of their lengths."""
+        from camlib import ToolChangeInPlace
+        from camlib.simulation import EndPosition
+        from test_tool_change_pose import gauge_tools, in_place_job
+
+        # The 75 mm tool starts with its tip at work Z 70: the gauge line, at
+        # work Z 145, is machine Z -3.
+        lengths = {t.id: t.gauge_length_mm for t in gauge_tools(130)}
+        self.assertEqual((lengths['short'], lengths['long']), (75, 130))
+        order = ('short', 'long')
+        j = in_place_job(order, 12, ToolChangeInPlace(retract_gauge_z_mm=145), long=130)
+        setup = j.setups[0]
+        nodes = tuple(replace(n, operation=replace(n.operation, coolant='mist')) for n in setup.operations)
+        j = replace(j, setups=(replace(setup, operations=nodes, end_position=EndPosition(gauge_z_mm=145)),))
+        by_id = {t.id: t for t in gauge_tools(130)}
+        tools = tuple(ToolSetting.for_tool(by_id[t], number=k, length_register=k) for k, t in enumerate(order, 1))
+        m = replace(
+            machine_for(drill_job()),
+            tools=tools,
+            tool_change_position_mode='preserve_spindle',
+            initial_gauge_length_mm=75,
+            work_to_machine=WorkFrame(origin_mm=(0, 0, -148)),
+        )
+        result, _ = self.assert_job(j, machine=m)
+        lines = result['program'].splitlines()
+        self.assertEqual([line for line in lines if 'M6' in line], ['T1 M6', 'T2 M6'])
+        self.assertEqual(lines.count('G53 G0 Z-3'), 3)
+        # Up to the gauge line's Z 145 less 75, and the 130 mm tool down from 15.
+        self.assertIn('G0 X20 Y8 Z70', lines[: lines.index('T2 M6')])
+        self.assertEqual(lines[lines.index('T2 M6') - 1], 'G53 G0 Z-3')
+        self.assertNotIn('Z70', ' '.join(lines[lines.index('T2 M6') :]))
+        # Any other claim about where M6 leaves it is refused, by both.
+        for change in (dict(tool_change_position_mode='z_home', tool_change_home_z_mm=-3),):
+            with self.assertRaisesRegex(ValueError, 'preserve_spindle'):
+                replace(m, **change)
+
     def test_reference_limits(self):
         import math
 

@@ -67,8 +67,14 @@ class ReferenceMachine(Machine):
         f = self.work_to_machine
         if (tuple(f.x), tuple(f.y), tuple(f.z)) != ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
             raise ValueError('Carvera work offsets require Cartesian translation only')
-        if self.tool_change_position_mode != 'table' or self.flood:
-            raise ValueError('Carvera requires declared table poses after M6 and no flood coolant')
+        # M6 lifts Z to machine -3, exchanges and measures the tool, lifts to
+        # -3 again and returns to the X and Y it was called at (Makera's
+        # ATCHandler.cpp, on_main_loop: clearance_z, then last_pos): called at
+        # -3, as this post writes it, the spindle ends where it stood.
+        if self.tool_change_position_mode not in ('table', 'preserve_spindle') or self.flood:
+            raise ValueError(
+                'Carvera requires declared table poses after M6, or preserve_spindle, and no flood coolant'
+            )
         if self.planes != ('xy', 'xz', 'yz') or not self.arcs or not self.helices or self.max_sweep_rad > math.pi:
             raise ValueError('Carvera requires native XYZ-plane arcs and helices of at most 180 degrees')
 
@@ -96,6 +102,10 @@ def define_machine(
     """Declare actual limits/offsets/tool table; mist=True explicitly means AIR.
 
     Initial and final poses must already have gauge-line machine Z=-3.
+    ``tool_change_position_mode``: ``'preserve_spindle'``, what M6 does when
+    called there (plan with ToolChangeInPlace(retract_gauge_z_mm=...)), or
+    ``'table'``. ``initial_gauge_length_mm`` is the length the start position is
+    given for: a program planned in place starts at its first tool's tip.
     Plan the retracts in the setup; the post never adds unverified travel.
     ``dwell_max_s`` has no default: declare it to write G4 dwells.
     """
