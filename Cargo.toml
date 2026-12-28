@@ -58,6 +58,15 @@ inherits = "release"
 lto = false
 codegen-units = 16
 
+# The offset kernel's own debug check of a slice takes any end within 1e-5 mm of
+# a corner for one on it, whatever tolerance the kernel was given. camlib gives
+# it a 32nd of that, so a slice may rightly end there, and a debug build stopped
+# (`planar::offset::tests`). What the kernel does get wrong it says nothing of in
+# a release build: camlib measures every offset itself, in every build
+# (`src/planar/offset/check.rs`).
+[profile.dev.package.cavalier_contours]
+debug-assertions = false
+
 [profile.iteration]
 inherits = "release"
 opt-level = 2

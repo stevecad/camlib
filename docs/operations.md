@@ -4287,8 +4287,11 @@ proven of the one cut (the mathematics is [8.7](multi-axis.md#87-multi-axis-cont
   needs. It must be less than half the groove's width.
 - **Nothing else**: the cutter goes through that opening of the surface and stays
   off the rest of the surface and `part`; neck, shank and holder keep `clearance_mm`.
-  A groove may run out through the side of the part. It may not come out at the
-  far side of a thin one or through the underside of a wedge, or run into a wall beside
+  A groove may run out through the side of the part. Where that side leans under the
+  surface farther than the cutter's point leans out, lead the curve out to the edge and
+  square to it: the groove is cut where all of it goes out over the edge, and refused where
+  it would come out through the side and leave some of the edge standing. It may not come
+  out at the far side of a thin part, cut what stands under such a side, or run into a wall beside
   it. `part`'s facets too are counterclockwise seen from outside: that tells its sides
   from its far side.
 

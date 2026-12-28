@@ -436,7 +436,25 @@ impl Planner {
     }
 
     /// The pass through `contacts`: cut where it can be, in pieces.
+    ///
+    /// Whether a groove may come out through a side that leans far under the
+    /// surface shows only once all of it is known. Where one may not, it is
+    /// laid again so that it comes out through none.
     fn pass(
+        &self,
+        contacts: &[Contact],
+        given: bool,
+        cancel: &impl CancelSignal,
+    ) -> Result<Pass, String> {
+        let pass = self.pieces(contacts, given, cancel)?;
+        if !pass.left.iter().any(|l| matches!(l.why, Blocked::Edge(_))) {
+            return Ok(pass);
+        }
+        let closed = |c: &Contact| Contact { closed: true, ..*c };
+        let contacts: Vec<Contact> = contacts.iter().map(closed).collect();
+        self.pieces(&contacts, given, cancel)
+    }
+    fn pieces(
         &self,
         contacts: &[Contact],
         given: bool,
@@ -519,7 +537,7 @@ impl Planner {
             } else if let Some(groove) = &self.placer.groove {
                 let stands: Vec<(Contact, Pose)> =
                     cut.iter().map(|s| (s.contact, s.pose())).collect();
-                match groove.whole(&self.placer.tool, &stands, cancel)? {
+                match groove.whole(&self.placer, &stands, cancel)? {
                     Ok(found) => out.groove.get_or_insert(found).join(&found),
                     Err(short) => why = Some(short),
                 }
@@ -772,6 +790,7 @@ impl Planner {
             point: foot.point,
             normal,
             feed,
+            closed: a.contact.closed || b.contact.closed,
         };
         let partway = turned(a.placed.axis, b.placed.axis, share);
         let wanted = if b.link {

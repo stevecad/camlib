@@ -469,7 +469,9 @@ class MultiaxisContour:
     square to it, and it leans as ``axis`` says: ``SurfaceAxis()`` stands it square. Each edge of the groove is proven
     within ``width_error_mm``, which has to be given, of where that cutter puts it in a flat face; where the surface
     bends across the groove more than that, the refusal says how much it takes. Nothing else of the surface or ``part``
-    is cut."""
+    is cut. A groove may run out over an edge of the part, over a side that leans under the surface too: lead the curve
+    out to that edge and square to it. One that would come out through such a side and leave the edge standing is
+    refused."""
 
     id: str
     tool: object

@@ -1015,7 +1015,7 @@ fn circumscribed_polygon(center: [f64; 2], radius: f64, n: usize) -> Vec<[f64; 2
 /// space), by the half-space n·p <= c (n a unit normal): each face is
 /// clipped as a polygon, and the points on the plane close the cut with a
 /// new face. A point within `eps` of the plane is on it.
-fn clip_polyhedron(faces: &mut Vec<Vec<[f64; 3]>>, n: [f64; 3], c: f64, eps: f64) {
+pub(crate) fn clip_polyhedron(faces: &mut Vec<Vec<[f64; 3]>>, n: [f64; 3], c: f64, eps: f64) {
     let dist = |p: &[f64; 3]| n[0] * p[0] + n[1] * p[1] + n[2] * p[2] - c;
     let mut cap: Vec<[f64; 3]> = vec![];
     let mut cut = false;

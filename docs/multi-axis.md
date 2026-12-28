@@ -1892,7 +1892,7 @@ from the axis, and the support of the flat's rim there is `t cos h`.) Upright it
 `t + d tan h`. `θ` within 0 to 90 degrees on both sides is the condition that the
 tool lies on neither side of its groove and undercuts none.
 
-Three things are proven of the groove cut, against the mesh:
+Four things are proven of the groove cut, against the mesh:
 
 1. *Nothing else is cut.* For each move take the box on the surface that is the
    declared groove and the stated error (less the mesh's own) wide on either side,
@@ -1904,10 +1904,9 @@ Three things are proven of the groove cut, against the mesh:
    stands up in the box counts as outside from where it is higher than the surface
    may be there, and so does the far side of a thin part. Faces that go down from
    the surface's edge may be cut, where a groove runs out; of those that lean under
-   the surface, only such as lean by less than `h - κ`. From a point of such a face
+   the surface, such as lean by less than `h - κ`. From a point of such a face
    inside the cone the way up the face, at most `h` from the tool's axis, stays inside
-   it, so the face is open up to the surface; the cutter cannot come out through the
-   underside of a wedge and leave its edge standing.
+   it, so the face is open up to the surface. One that leans farther is held to 4.
 2. *The depth.* The tip's line is straight and the facets are flat: the height of
    the one over the other is linear between the edges it crosses, so its ends give
    the greatest error, held to `path_error_mm` and the mesh's error.
@@ -1916,6 +1915,28 @@ Three things are proven of the groove cut, against the mesh:
    corners are inside the cutter by the mesh's error. The cutter is convex, so the cell is; so the
    surface there is gone. Where the tool leads, its cone is widest beside its point,
    and the place is taken from the move that has it there.
+4. *No edge is left standing.* Through a face that leans under by more than `h - κ`
+   the point comes out before the edge over it is cut. Say the face `F` rises along `w`,
+   its steepest way, one up for each `w_s` across the cut and `w_f` along it.
+   The groove may run out through `F` where, on the whole cut,
+
+   - `w` stays between the flanks, `- cot θ_right <= w_s <= cot θ_left`, and
+   - every cell of `F` within the declared section less the stated error has a place of
+     the cut at which it is inside the cutter, as in 3.
+
+   **Proven**: a point of `F` in the section, on the side `s` at the height `z` over the
+   tip's centre, is within `edge(z) = (t cos h + z cos θ) / sin θ` of the cut's line, and
+   `edge` grows by `cot θ` for each mm up; so the way up from it along `w` stays in the
+   section, and by the second it is cut all the way to the surface. The opening
+   in `F` is therefore the groove's own section and has no edge over it. Behind it nothing
+   is gone but what lies straight under the opening in the surface: with `κ < h` the cone holds
+   all that is straight above a point of it, so of what the sweep takes every column goes up
+   through the groove. Under `F` there is air; a facet farther down, that has air between it
+   and `F`, is another part of the work and counts as outside. A cut that ends short of the
+   edge fails the second at the edge's own cells, one along the edge the first, one
+   that crosses it askew the second at the corner the round of the cone does not reach.
+   A face within 37 degrees of lying along the surface is no side but the far side of a
+   thin part, and is not cut at all.
 
 Where the surface has the curvature `1/R` across the cut the edge at `x` is off by
 about `x² cot θ / 2R` (**Checked**): nearer on a round, farther in a hollow. That is
@@ -1928,7 +1949,7 @@ why the error is the caller's to state.
 | Surface finishing with an axis field (parallel, scallop, flow, morph passes) | part mesh, cutter, pattern, field, scallop or stepover, feed | existing passes give contact points and normals; stepover by (8.6); axis by 8.5; tip by (8.3) | every move by 8.4; stock against the part by `compare_solid`; decoded replay | a contact whose axis no solution reaches (geometry); a move 8.4 cannot prove after the field's full deviation (would gouge) |
 | Swarf | ruled wall (two guide curves, or a face tested as ruled within tolerance), cylinder or cone, tolerance | 8.6: placement, exact deviation (8.9), stations by 3.4 | (8.9) stated and within tolerance; every move by 8.4 with the wall's allowance set to the stated deviation; replay | stated deviation above tolerance (geometry: that cutter cannot make that wall); wall not ruled within tolerance |
 | Multi-axis contour and rest | curve, face, cutter, field | 8.7 | as finishing | as finishing |
-| Groove along a curve | curve, face, pointed cutter, field, depth, width error | 8.7 | the move through its own opening alone; depth and width (8.7) | an edge off by more than the width error; a lean that undercuts or lies down; anything else in the way |
+| Groove along a curve | curve, face, pointed cutter, field, depth, width error | 8.7 | the move through its own opening alone; depth and width (8.7) | an edge off by more than the width error; a lean that undercuts or lies down; an edge left standing over a side it comes out through; anything else in the way |
 | Rotary (section 7) | as 7.5 | 7.1-7.5 | as finishing | 7.6 |
 
 ---

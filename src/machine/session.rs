@@ -257,7 +257,12 @@ impl Session {
                     .iter()
                     .find(|s| s.tool.id == t.id)
                     .ok_or("turning tool missing")?;
-                shapes = super::lathe::turning_shapes(&setting.tool, turning.controlled_point)?;
+                shapes = super::lathe::turning_shapes(
+                    &setting.tool,
+                    turning.controlled_point,
+                    model.options.spatial_resolution_mm,
+                    cancel,
+                )?;
             } else {
                 if c.gauge_offset_min_mm[0] != 0.
                     || c.gauge_offset_max_mm[0] != 0.
@@ -629,10 +634,37 @@ impl Session {
         path: &Path,
         work: &mut Budget<'_, impl CancelSignal>,
     ) -> Result<Contact, String> {
-        let pair = Pair::new(sa, sb, work)?;
         let c = sub(b.coefficients, a.coefficients);
-        let map = |q: Vec3| std::array::from_fn(|k| q[k] * c[k]);
         let e = self.error(a, b, path)?;
+        // The boxes round the two first, which is three directions instead of
+        // hundreds: a turning tool's solids have many faces, and most moves
+        // are nowhere near.
+        if self.prepared.model.process == Process::Turning
+            && sa.normals.len() + sb.normals.len() > 6
+        {
+            let pair = Pair::new(
+                &Shape::around(&sa.vertices),
+                &Shape::around(&sb.vertices),
+                work,
+            )?;
+            let hit = self.over(&pair, c, e, path, work)?;
+            if hit.status == Status::Clear {
+                return Ok(hit);
+            }
+        }
+        self.over(&Pair::new(sa, sb, work)?, c, e, path, work)
+    }
+    /// One pair of solids over a path, `c` being how far the axes take the one
+    /// against the other and `e` the error of their places.
+    fn over(
+        &self,
+        pair: &Pair,
+        c: Vec3,
+        e: [Vec3; 2],
+        path: &Path,
+        work: &mut Budget<'_, impl CancelSignal>,
+    ) -> Result<Contact, String> {
+        let map = |q: Vec3| std::array::from_fn(|k| q[k] * c[k]);
         let o = &self.prepared.model.options;
         if path.dogleg {
             let lo = std::array::from_fn(|k| (c[k] * path.from[k]).min(c[k] * path.to[k]));
@@ -1018,8 +1050,13 @@ impl Session {
                     work.tick()?;
                     let [z0, z1] = stock.bin(i);
                     let r = c.outer.upper_mm;
-                    if r > c.inner.lower_mm {
-                        cells.push(([-r, -r, z0], [r, r, z1], None));
+                    if r <= c.inner.lower_mm {
+                        continue;
+                    }
+                    // Bins of one radius side by side are one bar.
+                    match cells.last_mut() {
+                        Some((_, hi, _)) if hi[0] == r && (hi[2] - z0).abs() < 1e-9 => hi[2] = z1,
+                        _ => cells.push(([-r, -r, z0], [r, r, z1], None)),
                     }
                 }
             }
@@ -1031,6 +1068,20 @@ impl Session {
                 let mut hit = self.contact(body, &b, shape, &b.shapes[0], path, work)?;
                 if hit.status == Status::Clear {
                     continue;
+                }
+                if lower.is_none() {
+                    // The box's corners are no part of a turned bar.
+                    let bar = Shape::cylinder(
+                        hi[0],
+                        [lo[2], hi[2]],
+                        m.options.spatial_resolution_mm,
+                        work,
+                    )?;
+                    let bar = stock_body(bar);
+                    hit = self.contact(body, &bar, shape, &bar.shapes[0], path, work)?;
+                    if hit.status == Status::Clear {
+                        continue;
+                    }
                 }
                 hit.status = Status::Uncertain;
                 if !body.enclosure_only
@@ -1047,7 +1098,9 @@ impl Session {
                     result = Some(hit);
                 }
             }
-            if result.is_some_and(|c| c.status == Status::Violation) {
+            // Nothing about a turned bar is certain, so its first contact is
+            // the finding.
+            if result.is_some_and(|c| lower.is_none() || c.status == Status::Violation) {
                 break;
             }
         }

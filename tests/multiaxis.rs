@@ -1131,6 +1131,7 @@ fn cut_groove(op: MultiaxisContourOperation, tool: &ToolAssembly, stock: &Stock)
         .unwrap();
     drain(plan, stock)
 }
+#[track_caller]
 fn no_groove(op: MultiaxisContourOperation, tool: &ToolAssembly, stock: &Stock) -> String {
     op.plan(tool, stock.spec(), Some(stock), START, 1, &NEVER)
         .err()
@@ -1432,6 +1433,127 @@ fn a_groove_cuts_the_surface_and_nothing_else_of_the_part() {
     out.part = Some(mesh(sides, 0.));
     let run = cut_groove(out, &bit, &stock);
     assert_eq!(cuts(&run).count(), 1);
+}
+
+/// The two ends of a bar whose top is 20 long and `z = 0`, leaning under it:
+/// `back` in for each mm down, 5 mm down.
+fn leaning_ends(back: f64) -> Vec<[Vec3; 3]> {
+    let mut ends = vec![];
+    for x in [10., -10.] {
+        // Counterclockwise from outside: from below, beyond the end.
+        let (y, low) = (5. * f64::signum(x), x - 5. * back * f64::signum(x));
+        let [a, b, c, d] = [[low, -y, -5.], [low, y, -5.], [x, y, 0.], [x, -y, 0.]];
+        ends.extend([[a, b, c], [a, c, d]]);
+    }
+    ends
+}
+
+#[test]
+fn a_groove_runs_out_over_a_side_that_leans_under_farther_than_its_point() {
+    // 60 degrees, 0.4 deep, out at both ends over sides that lean 45 degrees
+    // under: the point is through them 0.4 before the edge.
+    let stock = block([-10., -5., -5.], [10., 5., 0.]);
+    let bit = point(60., 0.);
+    let half = 30f64.to_radians();
+    let op = |line: Vec<Vec3>, side: Vec<[Vec3; 3]>| {
+        let mut op = groove(plate(10., [-5., 5.]), line, 0.4, 0.05);
+        op.part = Some(mesh(side, 0.));
+        op
+    };
+    let out = |x: f64| vec![[-10., 0., 0.], [x, 0., 0.]];
+    for leading in [0., 10., -10.] {
+        let mut led = op(out(10.), leaning_ends(1.));
+        led.axis = lead(leading, 0.);
+        let run = cut_groove(led, &bit, &stock);
+        assert_eq!((cuts(&run).count(), &run.report["unreached"]), (1, &0.into()));
+        // The opening in each side is the groove's own section: at every
+        // height all of it is gone but for the width's error, nothing beside
+        // it is, and so none of the edge is left over what is open.
+        let poses = every_place(&run);
+        let wide = run.report["groove"]["width_mm"][0].as_f64().unwrap() / 2.;
+        for end in [1., -1.] {
+            for k in 0..=40 {
+                let z = -0.01 * f64::from(k);
+                let there = wide * (1. + z / 0.4);
+                for j in 0..=60 {
+                    let y = 0.005 * f64::from(j);
+                    for side in [1., -1.] {
+                        let p = [end * (10. + z), side * y, z];
+                        let gone = cut_away(p, &poses, half, 0.);
+                        if y < there - 0.05 {
+                            assert!(gone, "{leading}: {p:?} stands");
+                        } else if y > there + 0.003 {
+                            assert!(!gone, "{leading}: {p:?} is cut");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The same out of a bend of radius 30 that comes to the edge square, in
+    // short moves: the side is come through by several of them.
+    let bend = (0..=50).map(|k| {
+        let x = 0.2 * f64::from(k) - 10.;
+        [10. + x, 30. - (900. - x * x).sqrt(), 0.]
+    });
+    let run = cut_groove(op(bend.collect(), leaning_ends(1.)), &bit, &stock);
+    assert!(cuts(&run).count() > 5);
+    let poses = every_place(&run);
+    for k in 0..=40 {
+        let z = -0.01 * f64::from(k);
+        let there = (0.4 + z) * half.tan();
+        for y in (-60..=60).map(|j| 0.005 * f64::from(j)) {
+            let gone = cut_away([10. + z, y, z], &poses, half, 0.);
+            if y.abs() < there - 0.05 {
+                assert!(gone, "{y} at {z} stands");
+            } else if y.abs() > there + 0.015 {
+                assert!(!gone, "{y} at {z} is cut");
+            }
+        }
+    }
+
+    // As far from the edge as the point is through nothing.
+    cut_groove(op(out(9.), leaning_ends(1.)), &bit, &stock);
+
+    // Short of the edge it would leave it standing over the hole.
+    // (From 9.77 on the middle of the edge goes, and its corners stand.)
+    for x in [9.6, 9.75, 9.85] {
+        let e = no_groove(op(out(x), leaning_ends(1.)), &bit, &stock);
+        assert!(e.contains("with the edge over that place left standing"), "{x}: {e}");
+        // Left out, the groove ends before the side is come through.
+        let line = (0..=80).map(|k| [-4. + (x + 4.) * f64::from(k) / 80., 0., 0.]);
+        let mut some = op(line.collect(), leaning_ends(1.));
+        some.unreachable = Unreachable::Leave;
+        let run = cut_groove(some, &bit, &stock);
+        assert!(run.report["unreached"].as_u64().unwrap() > 0);
+        let poses = every_place(&run);
+        let far = poses.iter().map(|(tip, _)| tip[0]).fold(-4., f64::max);
+        assert!(far > 0., "cut only to {far} of {x}");
+        for k in 0..=40 {
+            let z = -0.01 * f64::from(k);
+            assert!(!cut_away([10. + z, 0., z], &poses, half, 0.), "{x}: {z}");
+        }
+    }
+    // Askew to it one corner of the groove would stand.
+    let askew = vec![[0., -4., 0.], [10., 4., 0.]];
+    let e = no_groove(op(askew, leaning_ends(1.)), &bit, &stock);
+    assert!(e.contains("left standing"), "{e}");
+    // A side all but lying down is the far side of a thin part.
+    let e = no_groove(op(out(10.), leaning_ends(2.)), &bit, &stock);
+    assert!(e.contains("into the part beside the groove") && !e.contains("standing"), "{e}");
+
+    // What stands under the side is not the groove's: a web that comes up to
+    // it 0.3 deep, where the point is 0.4.
+    let mut web = leaning_ends(1.);
+    for (x, y) in [(9.7, 1.), (9.6, -1.)] {
+        let top = x - 10.;
+        web.extend([
+            [[x, -y, -5.], [x, y, -5.], [x, y, top]],
+            [[x, -y, -5.], [x, y, top], [x, -y, top]],
+        ]);
+    }
+    let e = no_groove(op(out(10.), web), &bit, &stock);
+    assert!(e.contains("into the part beside the groove") && !e.contains("standing"), "{e}");
 }
 
 #[test]
