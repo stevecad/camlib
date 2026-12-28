@@ -19,13 +19,14 @@ use crate::{
 const STRETCHES: usize = 16;
 
 /// The torch as a flat cutter whose cutting length is its beam, `length_mm`
-/// long from the nozzle down.
-pub(super) fn cylinder(torch: &ToolAssembly, length_mm: f64) -> ToolAssembly {
+/// long from the nozzle down and `kerf_mm` wide.
+fn cylinder(torch: &ToolAssembly, length_mm: f64, kerf_mm: f64) -> ToolAssembly {
     let cutter = &torch.cutter;
     ToolAssembly {
         id: torch.id.clone(),
         cutter: Cutter {
             shape: CutterShape::Flat,
+            diameter_mm: kerf_mm,
             cutting_length_mm: length_mm,
             overall_length_mm: length_mm + cutter.overall_length_mm,
             center_cutting: true,
@@ -60,10 +61,9 @@ pub fn beam_sweep(
     cancel: &impl CancelSignal,
 ) -> Result<DexelDelta, String> {
     let definition = torch.definition();
-    if definition.cutter.shape != CutterShape::Beam {
+    if !matches!(definition.cutter.shape, CutterShape::Beam { .. }) {
         return Err("a beam's sweep needs a beam tool (camlib.tools.Torch or LaserHead)".into());
     }
-    let radius = definition.cutter.diameter_mm / 2.;
     if !motion.kind.cuts() {
         if motion.kind == MoveKind::Mark {
             stock
@@ -83,7 +83,7 @@ pub fn beam_sweep(
             axis: AxisLaw::Fixed,
             ..motion.clone()
         };
-        let flat = cylinder(definition, 1.).prepare()?;
+        let flat = cylinder(definition, 1., definition.cutter.diameter_mm).prepare()?;
         return stock.preview_sweep(&flat, &still, fraction, options, cancel);
     }
     // The beam's length: to beyond the bottom of the stock from the highest
@@ -106,9 +106,16 @@ pub fn beam_sweep(
             motion.id, motion.operation
         ));
     }
+    // Where it leans it may have a kerf of its own.
+    let kerf = if definition.cutter.shape.leaning_kerfs().is_empty() {
+        definition.cutter.diameter_mm
+    } else {
+        definition.cutter.kerf_mm(pose.lean_deg(fraction)?)
+    };
+    let radius = kerf / 2.;
     let bottom = stock.spec().min_mm[2];
     let length = ((top - bottom).max(0.) + radius) / upright + 2. * radius;
-    let flat = cylinder(definition, length).prepare()?;
+    let flat = cylinder(definition, length, kerf).prepare()?;
     let ends = [pose.pose(0.)?, pose.pose(0.5)?, pose.pose(1.)?];
     let drop = |p: Vec3| [p[0], p[1], p[2] - length];
     // A straight-down beam in the program's own coordinates is a flat cutter

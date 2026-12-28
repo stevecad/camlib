@@ -451,12 +451,28 @@ def BoringBar(
     )
 
 
-def _beam(id, kerf_width, nozzle_diameter, nozzle_length, body_diameter, body_length, name):
+def _leaning(kerfs, nozzle_diameter):
+    """The kerfs of a leaning beam as the engine takes them: by angle, rising."""
+    pairs = sorted(kerfs.items() if hasattr(kerfs, "items") else (tuple(k) for k in kerfs))
+    under = 0
+    for angle, width in pairs:
+        # A machine's angles are read back a little off the plan's: none lies in another's reach.
+        if not under + 1 <= angle < 90 or not 0 < width < nozzle_diameter:
+            raise ValueError(
+                "leaning_kerfs maps an angle from the vertical (1 to under 90 degrees, each a degree or more from the "
+                f"others) to the kerf there, narrower than the nozzle, not {angle!r}: {width!r}"
+            )
+        under = angle
+    return [{"angle_deg": float(angle), "kerf_width_mm": float(width)} for angle, width in pairs]
+
+
+def _beam(id, kerf_width, nozzle_diameter, nozzle_length, body_diameter, body_length, name, leaning_kerfs=()):
     if not 0 < kerf_width < nozzle_diameter <= body_diameter:
         raise ValueError("kerf_width < nozzle_diameter <= body_diameter")
+    leaning = _leaning(leaning_kerfs, nozzle_diameter)
     cutter = _cutter(
         id,
-        {"kind": "beam"},
+        {"kind": "beam", "leaning": leaning} if leaning else {"kind": "beam"},
         diameter=kerf_width,
         flute_length=nozzle_length / 2,
         overall_length=nozzle_length,
@@ -473,11 +489,23 @@ def _beam(id, kerf_width, nozzle_diameter, nozzle_length, body_diameter, body_le
     return ToolAssembly(id, cutter, nozzle_length * 0.75, nozzle_length * 0.75 + body_length, holder)
 
 
-def Torch(id, *, kerf_width, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150, name=None):
+def Torch(
+    id,
+    *,
+    kerf_width,
+    nozzle_diameter=6,
+    nozzle_length=20,
+    body_diameter=30,
+    body_length=150,
+    name=None,
+    leaning_kerfs=(),
+):
     """Plasma torch: the arc cuts a kerf of ``kerf_width`` through the whole
     sheet below the nozzle tip. The nozzle and torch body are collision
-    geometry. Returns a ToolAssembly ready for ThermalCut."""
-    return _beam(id, kerf_width, nozzle_diameter, nozzle_length, body_diameter, body_length, name)
+    geometry. Returns a ToolAssembly ready for ThermalCut.
+
+    ``leaning_kerfs``, for a ``BevelCut``: as :func:`LaserHead`'s."""
+    return _beam(id, kerf_width, nozzle_diameter, nozzle_length, body_diameter, body_length, name, leaning_kerfs)
 
 
 def LaserHead(
@@ -491,18 +519,29 @@ def LaserHead(
     name=None,
     power_range_percent=None,
     feed_range_mm_min=None,
+    leaning_kerfs=(),
 ):
     """Laser cutting head: the beam cuts a kerf of ``kerf_width`` through the
     sheet below the nozzle (focus) tip. Returns a ToolAssembly.
 
+    ``leaning_kerfs``, for a ``BevelCut``: the kerf of a beam that leans,
+    square to itself, by its angle from the vertical in degrees
+    (``{30: 0.32, 45: 0.41}``), from the head's cutting data for the plate
+    the beam then goes through (``Bevel.beam_through_mm``). Each pass is
+    offset by its own, and the simulated sheet cut by it; with any given, the
+    kerf at the angle of every tilted pass is needed. In a move that changes
+    the tilt the beam has the kerf of the last angle it has reached, the
+    widest of them counting for clearance. None given: ``kerf_width`` at every
+    angle.
+
     ``power_range_percent`` and ``feed_range_mm_min`` are what this head is
     run at, (least, most), as its owner declares them (the least power its
     source stays lit at, the feed its table follows): give both or neither;
-    camlib knows no value for them. Every power and feed of a ``ThermalCut``
-    or ``ThermalMark`` with this head is then held to them, and a cut that
+    camlib knows no value for them. Every power and feed of a ``ThermalCut``,
+    ``BevelCut`` or ``ThermalMark`` with this head is then held to them, and a cut that
     sets power per feature, ramps it at corners or cuts on the fly needs them
     declared."""
-    head = _beam(id, kerf_width, nozzle_diameter, nozzle_length, body_diameter, body_length, name)
+    head = _beam(id, kerf_width, nozzle_diameter, nozzle_length, body_diameter, body_length, name, leaning_kerfs)
     if power_range_percent is None and feed_range_mm_min is None:
         return head
     if power_range_percent is None or feed_range_mm_min is None:

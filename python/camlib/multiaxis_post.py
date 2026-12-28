@@ -31,6 +31,8 @@ from .motion import (
     Arc,
     AxisJoints,
     AxisTurn,
+    Beam,
+    BeamPower,
     Coolant,
     CutterCompensation,
     Cycle,
@@ -3989,6 +3991,11 @@ def _same_control(planned, read, machine):
     elif isinstance(planned, Dwell):
         step = max(machine.dialect.dwell_resolution_s, 0.001)
         same = planned.seconds - 1e-9 <= last.seconds <= planned.seconds + step + 1e-9
+    elif isinstance(planned, (Beam, BeamPower)):
+        # A power word has the control's resolution: the tolerance of the three-axis check (src/post_intent.rs,
+        # same_power). Off is off.
+        a, b = planned.power_percent, last.power_percent
+        same = abs(a - b) <= min(0.5, 0.05 * a) and (a == 0) == (b == 0)
     else:
         same = _close(last.to_dict(), planned.to_dict())
     if not same:

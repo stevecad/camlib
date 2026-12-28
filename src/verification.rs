@@ -115,7 +115,7 @@ impl MachineLimits {
                 gauge: None,
             });
         }
-        if tool.cutter.shape == CutterShape::Beam {
+        if matches!(tool.cutter.shape, CutterShape::Beam { .. }) {
             return Err(format!(
                 "gauge-line machine travel gives a spindle tool's tip travel from its gauge length; beam tool {} has none: declare the head's tip travel (min_tip_mm and max_tip_mm)",
                 tool.id
@@ -1056,7 +1056,7 @@ pub(crate) fn build_parts(tool: &PreparedAssembly) -> Result<Vec<Part>, String> 
     let r = c.diameter_mm / 2.;
     let radius = match c.shape {
         CutterShape::Indexable { .. } => unreachable!("indexable parts handled above"),
-        CutterShape::Flat | CutterShape::Beam => Radius::Constant(r),
+        CutterShape::Flat | CutterShape::Beam { .. } => Radius::Constant(r),
         CutterShape::Ball | CutterShape::Probe => Radius::Ball(r),
         CutterShape::Lollipop => Radius::Sphere(r),
         CutterShape::Dovetail { flank_angle_rad } => Radius::Linear {

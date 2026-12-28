@@ -21,6 +21,14 @@
 //! makes one angle with it), so the axis sweeps a cone of the same angle and
 //! the offset at both faces is exact, not a chord's.
 //!
+//! **One kerf or several.** The kerf is the head's. A beam that leans goes
+//! through more plate, and a laser's kerf there is not the upright one's:
+//! where the head declares a kerf for a leaning beam (`Cutter::kerf_mm`),
+//! each pass is offset by its own, every move is proven clear with the widest
+//! it has on the way, and the stock is cut by the same. Power likewise is each
+//! pass's own (`Bevel::power_percent`, `features`), changed on the move with
+//! `Event::BeamPower` where one firing goes from one to another.
+//!
 //! **Corners.** The head cannot change its tilt or its direction on the part.
 //! At an outside corner, and where a face steps back, the cut runs on past
 //! the end of the edge, turns in the scrap and comes back before the next
@@ -43,7 +51,11 @@
 //! the pierce clearance and stands on plate no earlier kerf has opened. The
 //! scrap a pass leaves is taken to be still lying there: the torch is held
 //! above the whole sheet wherever it goes.
-use super::{Lead, add, cross, lead_arcs, leads};
+use super::{
+    CutFeature, HeadLimits, Lead, add, cross,
+    features::{Setting, Settings},
+    lead_arcs, leads,
+};
 use crate::{
     kinematics::{PoseMove, turn_between},
     limits::PreparedLimits,
@@ -51,7 +63,7 @@ use crate::{
     planar::{Component, ConstructionOptions, PlanarRegion, PreparedRegion},
     pocket::{ResidualStatus, Stroke},
     stock::{CancelSignal, Stock, StockSpec},
-    tool::{CutterShape, ToolAssembly, valid_id},
+    tool::{Cutter, CutterShape, ToolAssembly, valid_id},
 };
 pub(crate) use proof::apart_along;
 use proof::{Kerfs, Near, Parts};
@@ -133,6 +145,38 @@ pub struct Bevel {
     /// tilted beam goes through more plate than a straight one (the report's
     /// `beam_through_mm`), so it is never taken from the straight cut's.
     pub feed_mm_min: f64,
+    /// A laser's power on its tilted passes. Default: that of the straight
+    /// cuts of the same loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_percent: Option<f64>,
+    /// The bottom face's own feed and power, where a bevel has two tilted
+    /// faces and their angles or their cutting data differ. Default: the top
+    /// face's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom_feed_mm_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom_power_percent: Option<f64>,
+}
+impl Bevel {
+    /// The feed and power its tilted `face` is cut at; `loop_power` is the
+    /// loop's own.
+    fn setting(&self, face: CutFace, loop_power: f64) -> Setting {
+        let power = self.power_percent.unwrap_or(loop_power);
+        if face == CutFace::Bottom {
+            return Setting {
+                power_percent: self.bottom_power_percent.unwrap_or(power),
+                feed_mm_min: self.bottom_feed_mm_min.unwrap_or(self.feed_mm_min),
+            };
+        }
+        Setting {
+            power_percent: power,
+            feed_mm_min: self.feed_mm_min,
+        }
+    }
+    /// Whether it has a tilted face at the top and one at the bottom.
+    fn both_faces(&self) -> bool {
+        matches!(self.shape, BevelShape::X { .. } | BevelShape::K { .. })
+    }
 }
 
 /// The edges a bevel is put on.
@@ -251,6 +295,14 @@ pub struct BevelCutOperation {
     pub pierce_delay_s: f64,
     #[serde(default = "full_power")]
     pub power_percent: f64,
+    /// Loops whose straight cuts have their own power and feed, as
+    /// `ThermalCut`'s. A bevel on such a loop keeps its own feed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<CutFeature>,
+    /// What the head's owner declares it is run at: every power and feed is
+    /// held to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_limits: Option<Box<HeadLimits>>,
     pub lead_in: Lead,
     pub lead_out: Lead,
     /// Keep cutting this far past the start of a loop that is started on an
@@ -305,6 +357,8 @@ pub struct FaceReport {
     /// The plate the beam goes through: the thickness over the cosine of
     /// the angle.
     pub beam_through_mm: f64,
+    /// The kerf of this pass, square to the beam.
+    pub kerf_mm: f64,
     /// The kerf's width across the edge, at the sheet's top and bottom.
     pub kerf_across_mm: f64,
     /// The beam's axis from the drawn edge, toward the scrap, at the
@@ -312,6 +366,7 @@ pub struct FaceReport {
     pub path_offset_top_mm: f64,
     pub path_offset_bottom_mm: f64,
     pub feed_mm_min: f64,
+    pub power_percent: f64,
 }
 
 /// A change of the beam's direction at a corner.
@@ -345,6 +400,7 @@ pub enum CornerKind {
 pub struct BevelCutReport {
     pub strategy: &'static str,
     pub geometric_residual_status: ResidualStatus,
+    /// The upright beam's kerf; each pass's own is in `faces`.
     pub kerf_mm: f64,
     /// What the beam keeps from the finished face beyond half a kerf,
     /// square to it.
@@ -412,6 +468,9 @@ struct Leg {
     curve: Curve,
     axis: AxisLaw,
     feed: f64,
+    /// The beam's power: that of the pass it belongs to, set as a chain is
+    /// put together (`powered`).
+    power: f64,
     part: Part,
     /// The vertical part of the beam's direction where it leans most.
     upright: f64,
@@ -439,9 +498,18 @@ struct Pass {
     /// across the edge.
     shift: f64,
     half: f64,
+    /// Half the kerf square to the beam.
+    square: f64,
     feed: f64,
+    power: f64,
 }
 impl Pass {
+    fn setting(&self) -> Setting {
+        Setting {
+            power_percent: self.power,
+            feed_mm_min: self.feed,
+        }
+    }
     /// The beam's axis from the drawn edge at height `z`.
     fn axis(&self, z: f64) -> f64 {
         self.plane.at(z) + self.shift
@@ -560,13 +628,15 @@ struct Aside {
 
 struct Planner<'a, C: CancelSignal> {
     op: &'a BevelCutOperation,
+    /// The beam, for its kerf where it leans.
+    cutter: &'a Cutter,
     limits: Option<PreparedLimits>,
     parts: Parts,
     kerfs: Kerfs,
     top: f64,
     bottom: f64,
     thickness: f64,
-    /// Half the kerf.
+    /// Half the upright beam's kerf.
     half: f64,
     /// What the beam keeps from a finished face beyond that, square to it,
     /// and what of it the proof asks for.
@@ -590,6 +660,27 @@ fn unit(v: P2) -> Option<P2> {
 }
 fn dot(a: P2, b: P2) -> f64 {
     a[0] * b[0] + a[1] * b[1]
+}
+/// Moves at one power.
+fn powered(legs: &[Leg], power: f64) -> impl Iterator<Item = Leg> {
+    legs.iter().map(move |leg| Leg {
+        power,
+        ..leg.clone()
+    })
+}
+/// The setting the beam crosses the scrap at between two edges: the slower
+/// one's, which cuts through what either does; of two as slow, the stronger.
+fn between(a: Setting, b: Setting) -> Setting {
+    let slower = b.feed_mm_min < a.feed_mm_min
+        || b.feed_mm_min == a.feed_mm_min && b.power_percent > a.power_percent;
+    if slower { b } else { a }
+}
+/// Half the kerf of a beam over a move.
+fn half_kerf(cutter: &Cutter, pose: &PoseMove) -> Result<f64, String> {
+    if cutter.shape.leaning_kerfs().is_empty() {
+        return Ok(cutter.diameter_mm / 2.);
+    }
+    Ok(cutter.kerf_mm(pose.lean_deg(1.)?) / 2.)
 }
 /// `p` turned about `center`, counter-clockwise.
 fn turned(p: P2, center: P2, angle: f64) -> P2 {
@@ -654,6 +745,7 @@ impl<C: CancelSignal> Planner<'_, C> {
             },
             axis: self.law(start, end)?,
             feed,
+            power: self.op.power_percent,
             part,
             upright: start[2].min(end[2]),
         }))
@@ -707,6 +799,7 @@ impl<C: CancelSignal> Planner<'_, C> {
                     },
                     axis: AxisLaw::Fixed,
                     feed: pass.feed,
+                    power: pass.power,
                     part: Part::Edge,
                     upright: 1.,
                 })
@@ -753,6 +846,7 @@ impl<C: CancelSignal> Planner<'_, C> {
                         angle_rad: way * (q1 - q0) / count as f64,
                     },
                     feed,
+                    power: pass.power,
                     part: Part::Edge,
                     upright: axis[2],
                 })
@@ -772,13 +866,31 @@ impl<C: CancelSignal> Planner<'_, C> {
         };
         PoseMove::of(&motion, &WorkFrame::identity(), self.op.tolerance_mm, None)
     }
+    /// What a beam with this much of a kerf on either side keeps from every
+    /// finished face, for the proof.
+    fn needed(&self, half: f64) -> f64 {
+        if half == self.half {
+            return self.needed;
+        }
+        half + (self.needed - self.half)
+    }
+    /// Half the kerf of a beam that stands along `axis`.
+    fn half_at(&self, axis: Vec3) -> f64 {
+        if self.cutter.shape.leaning_kerfs().is_empty() {
+            return self.half;
+        }
+        let lean = metallic::acos(axis[2].clamp(-1., 1.)).to_degrees();
+        self.cutter.kerf_mm([lean, lean]) / 2.
+    }
     /// The beam of a move keeps half a kerf, and the parts' own error, from
     /// every finished face.
     fn clear(&self, leg: &Leg) -> Result<Result<(), Near>, String> {
+        let pose = self.pose(leg)?;
+        let half = half_kerf(self.cutter, &pose)?;
         self.parts.clear(
-            &self.pose(leg)?,
-            self.bottom - self.half,
-            self.needed,
+            &pose,
+            self.bottom - half,
+            self.needed(half),
             self.margin / 32.,
             self.cancel,
         )
@@ -787,6 +899,7 @@ impl<C: CancelSignal> Planner<'_, C> {
     /// place at the sheet's top or bottom; none where it is on the sheet.
     fn off(&self, leg: &Leg) -> Result<Option<(P2, f64)>, String> {
         let pose = self.pose(leg)?;
+        let half = half_kerf(self.cutter, &pose)?;
         let count = match leg.curve {
             Curve::Line { .. } if pose.fixed_axis() => 1,
             Curve::Line { .. } => 32,
@@ -813,7 +926,7 @@ impl<C: CancelSignal> Planner<'_, C> {
                     for (axis, along) in [(0, p.axis[0]), (1, p.axis[1])] {
                         let at = p.tip[axis] - l * along;
                         // The tilted cylinder's cut across the level z.
-                        let reach = self.half * metallic::hypot(1., along / p.axis[2]) + stray;
+                        let reach = half * metallic::hypot(1., along / p.axis[2]) + stray;
                         let past = (self.sheet[0][axis] - (at - reach))
                             .max(at + reach - self.sheet[1][axis]);
                         if past > self.op.tolerance_mm && worst.is_none_or(|w| past > w.1) {
@@ -829,13 +942,16 @@ impl<C: CancelSignal> Planner<'_, C> {
     /// The kerf of a move keeps the machining limits.
     fn allowed(&self, leg: &Leg) -> Result<bool, String> {
         match &self.limits {
-            Some(limits) => kept(
-                limits,
-                &self.pose(leg)?,
-                [self.bottom, self.top],
-                self.half,
-                self.cancel,
-            ),
+            Some(limits) => {
+                let pose = self.pose(leg)?;
+                kept(
+                    limits,
+                    &pose,
+                    [self.bottom, self.top],
+                    [self.half, half_kerf(self.cutter, &pose)?],
+                    self.cancel,
+                )
+            }
             None => Ok(true),
         }
     }
@@ -855,9 +971,10 @@ impl<C: CancelSignal> Planner<'_, C> {
         let pose = self.pose(leg)?;
         for k in [4, 2, 6, 1, 3, 5, 7] {
             let at = pose.pose(f64::from(k) / 8.)?;
-            let l = (at.tip[2] - self.bottom + self.half) / at.axis[2];
+            let half = self.half_at(at.axis);
+            let l = (at.tip[2] - self.bottom + half) / at.axis[2];
             let foot: Vec3 = std::array::from_fn(|c| at.tip[c] - l * at.axis[c]);
-            if self.parts.still(at.tip, foot, self.needed).is_err() {
+            if self.parts.still(at.tip, foot, self.needed(half)).is_err() {
                 return Ok(false);
             }
         }
@@ -887,9 +1004,13 @@ impl<C: CancelSignal> Planner<'_, C> {
                 at[0], at[1]
             )));
         }
-        Ok(self.clear(leg)?.err().map(|n| self.touches(what, &n)))
+        let Err(near) = self.clear(leg)? else {
+            return Ok(None);
+        };
+        let needed = self.needed(half_kerf(self.cutter, &self.pose(leg)?)?);
+        Ok(Some(self.touches(what, &near, needed)))
     }
-    fn touches(&self, what: &str, near: &Near) -> String {
+    fn touches(&self, what: &str, near: &Near, needed: f64) -> String {
         let [x, y, z] = near.at;
         if near.decided {
             format!(
@@ -897,7 +1018,7 @@ impl<C: CancelSignal> Planner<'_, C> {
                 near.part,
                 (self.top - z).max(0.),
                 near.distance,
-                self.needed
+                needed
             )
         } else {
             format!(
@@ -1002,7 +1123,7 @@ impl<C: CancelSignal> Planner<'_, C> {
                     .speed(pass.axis(low))
                     .min(edge.speed(pass.axis(high)))
                     .max(1e-9);
-                (self.half + self.spare) / speed
+                (pass.square + self.spare) / speed
             };
             return Ok(Some(Joint {
                 at,
@@ -1390,6 +1511,7 @@ impl<C: CancelSignal> Planner<'_, C> {
                     curve,
                     axis,
                     feed,
+                    power: self.op.power_percent,
                     part,
                     upright,
                 }
@@ -1626,6 +1748,7 @@ impl<C: CancelSignal> Planner<'_, C> {
                             curve,
                             axis: AxisLaw::Fixed,
                             feed,
+                            power: self.op.power_percent,
                             part,
                             upright: 1.,
                         }),
@@ -1692,7 +1815,7 @@ impl<C: CancelSignal> Planner<'_, C> {
         ends: [&End; 2],
         given: [&Lead; 2],
         scrap: f64,
-        feeds: [f64; 2],
+        settings: [Setting; 2],
         open: bool,
     ) -> Result<Result<Leads, String>, String> {
         for (k, which) in ["lead-in", "lead-out"].into_iter().enumerate() {
@@ -1707,6 +1830,7 @@ impl<C: CancelSignal> Planner<'_, C> {
                 )));
             }
         }
+        let feeds = settings.map(|s| s.feed_mm_min);
         let leads = self
             .lead(ends[0], given[0], false, scrap, feeds[0])
             .and_then(|a| Ok((a, self.lead(ends[1], given[1], true, scrap, feeds[1])?)));
@@ -1714,6 +1838,8 @@ impl<C: CancelSignal> Planner<'_, C> {
             Ok(leads) => leads,
             Err(why) => return Ok(Err(why)),
         };
+        let lead_in: Vec<Leg> = powered(&lead_in, settings[0].power_percent).collect();
+        let lead_out: Vec<Leg> = powered(&lead_out, settings[1].power_percent).collect();
         let nozzle = self.nozzle(
             &pierce,
             if open {
@@ -1723,7 +1849,8 @@ impl<C: CancelSignal> Planner<'_, C> {
             },
         );
         let axis = self.axis(&pierce);
-        let crater = self.half + if open { 0. } else { self.pierce_clearance };
+        let half = self.half_at(axis);
+        let crater = half + if open { 0. } else { self.pierce_clearance };
         let below = self.bottom - crater;
         let l = (nozzle[2] - below) / axis[2];
         let foot = [
@@ -1750,7 +1877,7 @@ impl<C: CancelSignal> Planner<'_, C> {
         }
         for p in [pierce.top, pierce.bottom] {
             for (k, along) in [(0, axis[0]), (1, axis[1])] {
-                let reach = self.half * metallic::hypot(1., along / axis[2]);
+                let reach = half * metallic::hypot(1., along / axis[2]);
                 if p[k] - reach < self.sheet[0][k] - self.op.tolerance_mm
                     || p[k] + reach > self.sheet[1][k] + self.op.tolerance_mm
                 {
@@ -1763,11 +1890,11 @@ impl<C: CancelSignal> Planner<'_, C> {
         }
         // The beam within the sheet, and half a kerf beyond either face for
         // the slant of its ends: above that it is over plate it does not cut.
-        let within = [self.top + self.half, self.bottom - self.half].map(|z| -> Vec3 {
+        let within = [self.top + half, self.bottom - half].map(|z| -> Vec3 {
             let l = (nozzle[2] - z) / axis[2];
             std::array::from_fn(|k| nozzle[k] - l * axis[k])
         });
-        if !open && !self.kerfs.clear(within[0], within[1], 2. * self.half) {
+        if !open && !self.kerfs.clear(within[0], within[1], half) {
             return Ok(Err(format!(
                 "the pierce point ({:.3}, {:.3}) stands over a kerf already cut, where there is no whole plate to pierce",
                 pierce.top[0], pierce.top[1]
@@ -1782,7 +1909,8 @@ impl<C: CancelSignal> Planner<'_, C> {
         }
         // The lead-out against its own lead-in, as `ThermalCut`'s, at both
         // faces of the sheet: the kerf as wide as the tilt makes it there.
-        let across = 2. * self.half / axis[2].min(self.axis(&ends[1].stand)[2]);
+        let last = self.axis(&ends[1].stand);
+        let across = 2. * half.max(self.half_at(last)) / axis[2].min(last[2]);
         for face in 0..2 {
             let side = |s: &Stand| if face == 0 { s.top } else { s.bottom };
             let (first, last) = (
@@ -1891,7 +2019,7 @@ impl<C: CancelSignal> Planner<'_, C> {
                     ends[0] = Some(match through(before) {
                         Some((corner, leave)) => {
                             if let Some(t) = &before.through {
-                                legs.extend(t.away.iter().cloned());
+                                legs.extend(powered(&t.away, pass.power));
                             }
                             end(corner, q, Some(leave))
                         }
@@ -1921,16 +2049,21 @@ impl<C: CancelSignal> Planner<'_, C> {
                 ends[1] = Some(match (finish, through(after)) {
                     (None, Some((corner, leave))) => {
                         if let Some(t) = &after.through {
-                            legs.extend(t.into.iter().cloned());
+                            legs.extend(powered(&t.into, pass.power));
                         }
                         end(corner, q1, Some(leave))
                     }
                     _ => end(self.stand(edge, &pass, q1), q1, None),
                 });
-            } else if let Some(t) = &after.through {
-                legs.extend(t.into.iter().chain(&t.away).cloned());
             } else {
-                legs.extend(loops[k].iter().flatten().cloned());
+                let next = lp.pass((k + 1) % n, p).ok_or_else(gap)?;
+                if let Some(t) = &after.through {
+                    legs.extend(powered(&t.into, pass.power));
+                    legs.extend(powered(&t.away, next.power));
+                } else if let Some(turn) = &loops[k] {
+                    let power = between(pass.setting(), next.setting()).power_percent;
+                    legs.extend(powered(turn, power));
+                }
             }
         }
         let [Some(a), Some(b)] = ends else {
@@ -2151,7 +2284,8 @@ impl<C: CancelSignal> Planner<'_, C> {
         self.crossings += self.kerfs.crossings(&track);
         for leg in &chain.legs {
             let pose = self.pose(leg)?;
-            self.kerfs.add(&pose, sheet, fine)?;
+            let half = half_kerf(self.cutter, &pose)?;
+            self.kerfs.add(&pose, sheet, fine, half)?;
         }
         self.kerfs.keep(track);
         Ok(())
@@ -2178,6 +2312,13 @@ impl<C: CancelSignal> Planner<'_, C> {
         Ok(track)
     }
 
+    /// What the cut's straight passes run at.
+    fn straight(&self) -> Setting {
+        Setting {
+            power_percent: self.op.power_percent,
+            feed_mm_min: self.op.feed_mm_min,
+        }
+    }
     /// How much longer than given a lead-in is tried, up to the sheet's size.
     fn lengths(&self) -> Vec<f64> {
         let [low, high] = self.sheet;
@@ -2245,8 +2386,8 @@ impl<C: CancelSignal> Planner<'_, C> {
             After(usize),
         }
         let n = lp.edges.len();
-        let straight = self.op.feed_mm_min;
-        let feed = |k: usize| lp.pass(k, p).map_or(straight, |f| f.feed);
+        let straight = self.straight();
+        let setting = |k: usize| lp.pass(k, p).map_or(straight, |f| f.setting());
         // What of each edge is cut between its corners, and how long that is.
         let mut usable: Vec<(usize, f64, f64, f64)> = vec![];
         for k in 0..n {
@@ -2328,7 +2469,7 @@ impl<C: CancelSignal> Planner<'_, C> {
                     [&ends[0], &ends[1]],
                     [&leads[0], &leads[1]],
                     lp.edges[0].scrap,
-                    [feed(edges[0]), feed(edges[1])],
+                    [setting(edges[0]), setting(edges[1])],
                     open,
                 )?;
                 match fitted {
@@ -2361,7 +2502,7 @@ impl<C: CancelSignal> Planner<'_, C> {
                                 [&ends[0], &ends[1]],
                                 [&lead_in, &lead_out],
                                 lp.edges[0].scrap,
-                                [feed(edges[0]), feed(edges[1])],
+                                [setting(edges[0]), setting(edges[1])],
                                 open,
                             )?;
                             if let Ok(fitted) = fitted {
@@ -2404,9 +2545,9 @@ impl<C: CancelSignal> Planner<'_, C> {
         open: bool,
     ) -> Result<Chain, String> {
         let (ends, legs) = self.trace(lp, p, joints, loops, first, count, None, None)?;
-        let straight = self.op.feed_mm_min;
-        let feed = |k: usize| lp.pass(k, p).map_or(straight, |f| f.feed);
-        let feeds = [feed(first), feed((first + count - 1) % lp.edges.len())];
+        let straight = self.straight();
+        let settings = [first, (first + count - 1) % lp.edges.len()]
+            .map(|k| lp.pass(k, p).map_or(straight, |f| f.setting()));
         // As given, then longer, in line with the edge or square to it, as
         // long as it takes for the pierce to stand on whole plate.
         let mut into = vec![self.op.lead_in];
@@ -2427,7 +2568,7 @@ impl<C: CancelSignal> Planner<'_, C> {
                     [&ends[0], &ends[1]],
                     [lead_in, lead_out],
                     lp.edges[0].scrap,
-                    feeds,
+                    settings,
                     open,
                 )? {
                     Ok(fitted) => {
@@ -2671,7 +2812,7 @@ impl BevelCutPlan {
                     format!("tool {:?} does not match the assembly {:?}", op.tool, assembly.id),
                 ),
                 (
-                    matches!(cutter.shape, CutterShape::Beam),
+                    matches!(cutter.shape, CutterShape::Beam { .. }),
                     "bevel cutting needs a beam tool (camlib.tools.Torch or LaserHead): its diameter is the kerf".into(),
                 ),
                 (
@@ -2689,8 +2830,26 @@ impl BevelCutPlan {
                     "feed_mm_min and plunge_mm_min must be positive".into(),
                 ),
                 (
-                    op.bevels.iter().flat_map(|b| &b.bevel).all(|b| positive(b.feed_mm_min)),
+                    op.bevels.iter().flat_map(|b| &b.bevel).all(|b| {
+                        positive(b.feed_mm_min) && b.bottom_feed_mm_min.is_none_or(positive)
+                    }),
                     "every bevel needs its own positive feed_mm_min: the tilted beam goes through more plate than a straight one, and its cutting data must be for that".into(),
+                ),
+                (
+                    op.bevels.iter().flat_map(|b| &b.bevel).all(|b| {
+                        [b.power_percent, b.bottom_power_percent]
+                            .into_iter()
+                            .flatten()
+                            .all(|p| positive(p) && p <= 100.)
+                    }),
+                    "a bevel's power_percent and bottom_power_percent must be in (0, 100]".into(),
+                ),
+                (
+                    op.bevels.iter().flat_map(|b| &b.bevel).all(|b| {
+                        b.both_faces()
+                            || b.bottom_feed_mm_min.is_none() && b.bottom_power_percent.is_none()
+                    }),
+                    "bottom_feed_mm_min and bottom_power_percent are the second tilted face's of an X or K bevel; the others have one, whose are feed_mm_min and power_percent".into(),
                 ),
                 (
                     positive(op.cut_height_mm)
@@ -2786,6 +2945,7 @@ impl BevelCutPlan {
             }
         }
         let chosen = assign(&op, &drawn)?;
+        let settings = settings(&op, &definition)?;
         let half = kerf / 2.;
         let spare = error + margin;
         let mut loops: Vec<Loop> = vec![];
@@ -2793,6 +2953,7 @@ impl BevelCutPlan {
             definition.components.iter().map(|_| vec![]).collect();
         let mut faces: Vec<FaceReport> = vec![];
         for ((part, hole, mut edges), bevels) in drawn.into_iter().zip(chosen) {
+            let straight = settings.of(part, hole);
             let mut passes = vec![];
             for (edge, bevel) in edges.iter_mut().zip(&bevels) {
                 if let Some(bevel) = bevel {
@@ -2823,19 +2984,24 @@ impl BevelCutPlan {
                     }
                     order
                 };
-                let cuts: Vec<Pass> = order
-                    .into_iter()
-                    .filter_map(|f| edge.profile.plane(f))
-                    .map(|plane| Pass {
+                let mut cuts: Vec<Pass> = vec![];
+                for plane in order.into_iter().filter_map(|f| edge.profile.plane(f)) {
+                    let half = pass_kerf(cutter, &plane)? / 2.;
+                    let setting = match bevel {
+                        Some(b) if plane.slope != 0. => {
+                            b.setting(plane.face, straight.power_percent)
+                        }
+                        _ => straight,
+                    };
+                    cuts.push(Pass {
                         plane,
                         shift: (half + spare) / plane.cos(),
                         half: half / plane.cos(),
-                        feed: match bevel {
-                            Some(b) if plane.slope != 0. => b.feed_mm_min,
-                            _ => op.feed_mm_min,
-                        },
-                    })
-                    .collect();
+                        square: half,
+                        feed: setting.feed_mm_min,
+                        power: setting.power_percent,
+                    });
+                }
                 for (pass, cut) in cuts.iter().enumerate() {
                     let row = FaceReport {
                         part,
@@ -2845,10 +3011,12 @@ impl BevelCutPlan {
                         angle_deg: metallic::atan(cut.plane.slope.abs()).to_degrees(),
                         edges: 1,
                         beam_through_mm: thickness / cut.plane.cos(),
+                        kerf_mm: 2. * cut.square,
                         kerf_across_mm: 2. * cut.half,
                         path_offset_top_mm: cut.axis(thickness),
                         path_offset_bottom_mm: cut.axis(0.),
                         feed_mm_min: cut.feed,
+                        power_percent: cut.power,
                     };
                     let twin = |f: &&mut FaceReport| {
                         (f.part, f.hole, f.pass, f.face) == (part, hole, pass, row.face)
@@ -2856,6 +3024,7 @@ impl BevelCutPlan {
                             && f.path_offset_top_mm == row.path_offset_top_mm
                             && f.path_offset_bottom_mm == row.path_offset_bottom_mm
                             && f.feed_mm_min == row.feed_mm_min
+                            && f.power_percent == row.power_percent
                     };
                     match faces.iter_mut().find(twin) {
                         Some(f) => f.edges += 1,
@@ -2912,6 +3081,7 @@ impl BevelCutPlan {
                 crossings: 0,
                 diagnostics: vec![],
                 op: &op,
+                cutter,
                 cancel,
             };
         let order = cut_order(&definition, &loops, options, [initial[0], initial[1]])?;
@@ -2966,15 +3136,17 @@ impl BevelCutPlan {
                     );
                     program.rapid([fire[0], fire[1], level], axis)?;
                     program.rapid(fire, axis)?;
+                    // The plate is pierced at the power it is then cut at.
+                    let mut power = chain.legs.first().map_or(op.power_percent, |l| l.power);
                     if chain.open {
                         open_starts += 1;
                         program.event(Event::BeamStart {
-                            power_percent: op.power_percent,
+                            power_percent: power,
                         });
                     } else {
                         pierces += 1;
                         program.event(Event::Beam {
-                            power_percent: op.power_percent,
+                            power_percent: power,
                         });
                         if op.pierce_delay_s > 0. {
                             program.event(Event::Dwell {
@@ -3009,6 +3181,12 @@ impl BevelCutPlan {
                         if wanted != controlled {
                             program.event(Event::HeightControl { on: wanted });
                             controlled = wanted;
+                        }
+                        if leg.power != power {
+                            program.event(Event::BeamPower {
+                                power_percent: leg.power,
+                            });
+                            power = leg.power;
                         }
                         let curve = joined(&leg.curve, program.at)?;
                         program.at = curve.end();
@@ -3049,7 +3227,7 @@ impl BevelCutPlan {
                 straight,
             )?;
         }
-        within_limits(&op, &program.steps, spec, half, cancel)?;
+        within_limits(&op, &program.steps, spec, cutter, cancel)?;
         let mut cut_length = 0_f64;
         let mut feed_seconds = 0_f64;
         let mut dwell_seconds = 0_f64;
@@ -3330,14 +3508,71 @@ fn cut_order(
     Ok(order)
 }
 
+/// The power and feed of every loop's straight cuts, and every setting of the
+/// cut held to what the head's owner declares.
+fn settings(op: &BevelCutOperation, parts: &PlanarRegion) -> Result<Settings, String> {
+    let limits = op.head_limits.as_deref();
+    let holes: Vec<usize> = parts.components.iter().map(|c| c.holes.len()).collect();
+    let cut = Setting {
+        power_percent: op.power_percent,
+        feed_mm_min: op.feed_mm_min,
+    };
+    if let Some(head) = limits {
+        head.validate()?;
+    }
+    let settings = Settings::new(cut, &op.features, &holes, limits)?;
+    if let Some(head) = limits {
+        for (what, s) in settings.all() {
+            head.power(&format!("{what}:"), s.power_percent)?;
+            head.feed(&format!("{what}:"), s.feed_mm_min)?;
+        }
+        for (k, bevel) in op.bevels.iter().enumerate() {
+            let Some(bevel) = &bevel.bevel else { continue };
+            for face in [CutFace::Top, CutFace::Bottom] {
+                let s = bevel.setting(face, op.power_percent);
+                head.power(&format!("bevels[{k}]:"), s.power_percent)?;
+                head.feed(&format!("bevels[{k}]:"), s.feed_mm_min)?;
+            }
+        }
+    }
+    Ok(settings)
+}
+
+/// The kerf a face is cut with, square to the beam: the upright one, or the
+/// one the head declares at the beam's angle there. A head that declares any
+/// declares every one it is used at: between two angles nothing says what a
+/// beam cuts.
+fn pass_kerf(cutter: &Cutter, plane: &Plane) -> Result<f64, String> {
+    let kerfs = cutter.shape.leaning_kerfs();
+    if plane.slope == 0. || kerfs.is_empty() {
+        return Ok(cutter.diameter_mm);
+    }
+    let angle = metallic::atan(plane.slope.abs()).to_degrees();
+    kerfs
+        .iter()
+        .find(|k| (k.angle_deg - angle).abs() <= 0.01)
+        .map(|k| k.kerf_width_mm)
+        .ok_or_else(|| {
+            format!(
+                "a pass leans {angle:.3} degrees, and the head declares the kerf of a leaning beam at {} degrees only: give the one at this angle too, from its cutting data for the plate the beam goes through there",
+                kerfs
+                    .iter()
+                    .map(|k| k.angle_deg.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+}
+
 /// Whether the kerf of a fed move, at every height of the sheet (`sheet`: its
 /// bottom and top), is proven inside the containment and out of the avoid
-/// areas.
+/// areas. The two halves are of the kerf the limits were prepared for, and of
+/// the move's own.
 fn kept(
     limits: &PreparedLimits,
     pose: &PoseMove,
     sheet: [f64; 2],
-    half: f64,
+    [prepared, half]: [f64; 2],
     cancel: &impl CancelSignal,
 ) -> Result<bool, String> {
     let bottom = sheet[0];
@@ -3375,7 +3610,7 @@ fn kept(
             .iter()
             .map(|p| metallic::hypot(p[0] - mid[0], p[1] - mid[1]))
             .fold(0., f64::max);
-        let room = limits.margin(mid, bottom, true)? + half - half / upright;
+        let room = limits.margin(mid, bottom, true)? + prepared - half / upright;
         if room >= spread + stray {
             continue;
         }
@@ -3404,12 +3639,13 @@ fn within_limits(
     op: &BevelCutOperation,
     steps: &VecDeque<Step>,
     spec: &StockSpec,
-    half: f64,
+    cutter: &Cutter,
     cancel: &impl CancelSignal,
 ) -> Result<(), String> {
     let Some(limits) = op.limits.as_ref().filter(|l| !l.is_empty()) else {
         return Ok(());
     };
+    let half = cutter.diameter_mm / 2.;
     let straight = PreparedLimits::new(limits, half, op.tolerance_mm)?;
     for step in steps {
         let Step::Move {
@@ -3438,7 +3674,7 @@ fn within_limits(
                 &straight,
                 &pose,
                 [spec.min_mm[2], spec.max_mm[2]],
-                half,
+                [half, half_kerf(cutter, &pose)?],
                 cancel,
             )?
         };

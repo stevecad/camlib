@@ -313,7 +313,7 @@ impl<'a> Profile<'a> {
     pub(super) fn new(tool: &'a PreparedAssembly) -> Result<Self, String> {
         let def = tool.definition();
         let c = &def.cutter;
-        if matches!(c.shape, CutterShape::Beam) {
+        if matches!(c.shape, CutterShape::Beam { .. }) {
             return Err(
                 "a beam has no cutter profile: tri-dexel stock sweeps it as a cylinder below its nozzle (thermal::bevel::beam_sweep)"
                     .into(),
@@ -748,7 +748,7 @@ impl DexelStock {
                     .indexable_ramp;
             }
         }
-        if matches!(tool.cutter().definition().shape, CutterShape::Beam) {
+        if matches!(tool.cutter().definition().shape, CutterShape::Beam { .. }) {
             // A beam cuts below its nozzle, which a cutter's profile does not
             // describe: it is swept as the cylinder it is (#19).
             if axis != Axis::PosZ {

@@ -388,7 +388,7 @@ fn exact_rests() {
         let e = e.err().unwrap();
         assert!(e.contains(words), "{e}");
     };
-    let beam = cutter(CutterShape::Beam, 1., 5.).prepare().unwrap();
+    let beam = cutter(CutterShape::BEAM, 1., 5.).prepare().unwrap();
     refused(plane.drop(&beam, base, up, 0.), "use a flat, ball");
     refused(plane.drop(&ball, base, up, -0.1), "not negative");
     refused(plane.drop(&ball, base, [0., 0., 1.1], 0.), "unit vector");
@@ -878,6 +878,6 @@ fn is_clear_matches_check_move_across_verdicts_and_errors() {
     );
 
     // Beam tool refused identically.
-    let beam = assembly(cutter(CutterShape::Beam, 2., 10.));
+    let beam = assembly(cutter(CutterShape::BEAM, 2., 10.));
     assert_same(&surface, &beam, &across(5.), 0.02, 0., 1000);
 }

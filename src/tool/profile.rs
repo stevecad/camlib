@@ -658,7 +658,7 @@ pub(super) fn cutting_solid(
         }
     };
     Some(match cutter.shape {
-        CutterShape::Beam | CutterShape::Indexable { .. } => return None,
+        CutterShape::Beam { .. } | CutterShape::Indexable { .. } => return None,
         CutterShape::Flat => Solid::new(&[Round::sharp([radius, 0.], DOWN, OUT), rim]),
         CutterShape::Ball | CutterShape::Probe => {
             Solid::new(&[round([0., radius], radius, DOWN, OUT), rim])

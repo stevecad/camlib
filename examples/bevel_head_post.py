@@ -1,5 +1,6 @@
-"""Bevel programs (``BevelCut``) for a torch on a rotator and a tilt: LinuxCNC 2.9 with ``5axiskins``, and Hypertherm
-EDGE Connect with a tilt-rotator. See docs/multi-axis-controllers.md, sections 4 and 6, and docs/operations.md.
+"""Bevel programs (``BevelCut``) for a beam on a rotator and a tilt: LinuxCNC 2.9 with ``5axiskins``, for a plasma torch
+or a laser head, and Hypertherm EDGE Connect with a tilt-rotator. See docs/multi-axis-controllers.md, sections 4 and 6,
+and docs/operations.md. A laser on a SINUMERIK 840D sl is ``siemens840d_bevel_laser_post.py``.
 
 Both are lowered by the engine (``native.lower_pose_motions``) and written, read back and compared by the rotary posting
 path (``camlib.multiaxis_post``). What a beam adds to it is in :class:`BevelEngine`: the joints of a whole cut are
@@ -7,9 +8,11 @@ chosen before it is fired, the head turns with the beam off, and the rotator is 
 along the upright cuts before it, never over one place with the beam on.
 
 LinuxCNC (source and documentation at commit 401819e): X Y Z are the nozzle on its line, B and C linear with it, ``M3``
-fires and ``M5`` stops the torch. EDGE Connect (Programmer Reference 809550 rev. 6.1, [HYP]): X Y are the head's pivot
-point, the rotator follows the path (``M29``), the tilt is ``A``, ``M07`` and ``M08`` cut on and off, and the height is
-the control's. Its ``G93`` is a pivot length and its ``G43`` a kerf: neither is written, and both are refused when read.
+fires and ``M5`` stops the torch. A laser takes its power from an analog output in step with the motion and its assist
+gas from the program (:class:`LinuxCNCLaserBevelPost`). EDGE Connect (Programmer Reference 809550 rev. 6.1, [HYP]): X Y
+are the head's pivot point, the rotator follows the path (``M29``), the tilt is ``A``, ``M07`` and ``M08`` cut on and
+off, and the height is the control's. Its ``G93`` is a pivot length and its ``G43`` a kerf: neither is written, and both
+are refused when read.
 
 What a machine must say about itself is asked for by name; nothing is assumed. No controller connection or machine
 qualification: verify on the machine before cutting.
@@ -46,9 +49,11 @@ from camlib.multiaxis_post import (
     _axis_end,
     _between,
     _combine,
+    _linear_bound,
     _mix,
     _on_curve,
     _Row,
+    _same_control,
     post_setups,
 )
 from camlib.post import GCodeDecoder, GCodeDialect, GCodePost, Machine, RotaryWords, _event_data
@@ -146,10 +151,16 @@ class BevelEngine(RotaryPostEngine):
     def _block(self, motion, first, last, seconds=None):
         """A move with its joints at both ends (degrees)."""
         gauge, origin = self.decoder._gauge(), self.program.frame.origin_mm
-        joints = tuple(
-            (self.kin.linear(_add(origin, self._to_part(p)), r, gauge), tuple(r))
-            for p, r in ((motion.curve.start, first), (motion.curve.end, last))
-        )
+        places = [_add(origin, self._to_part(p)) for p in (motion.curve.start, motion.curve.end)]
+        joints = tuple((self.kin.linear(p, r, gauge), tuple(r)) for p, r in zip(places, (first, last)))
+        if seconds is None and motion.feed_mm_min is None and not self._rapid_runs_straight():
+            # Written as a feed move, with the time the axes need for it.
+            run, _ = _linear_bound(self.kin, places[0], first, places[1], last, gauge)
+            turns = [abs(b - a) / j.max_rate_deg_min for j, a, b in zip(self.kin.joints, first, last)]
+            seconds = 60 * max(run / self._clear_feed(), *turns) * (1 + 1e-6)
+            if self.machine.max_normal_accel_mm_s2 is not None:
+                ends = [(q, r, tuple(p)) for (q, r), p in zip(joints, (motion.curve.start, motion.curve.end))]
+                seconds = max(seconds, self._bend_seconds(self._straight_block(*ends, 1.0)) * (1 + 1e-6))
         if seconds is None:
             speed = motion.feed_mm_min or self.machine.rapid_mm_min
             seconds = 60 * math.dist(motion.curve.start, motion.curve.end) / speed
@@ -455,11 +466,15 @@ def linuxcnc_words(
 
 def linuxcnc_machine(name, torch, kinematics, words, *, dwell_max_s, **settings):
     """``torch``: its ToolSetting; ``settings`` are ``camlib.post.Machine``'s."""
+    return _linuxcnc_machine(name, torch, kinematics, words, dict(dwell_max_s=dwell_max_s), settings)
+
+
+def _linuxcnc_machine(name, beam, kinematics, words, dialect, settings):
     if settings.get('output_units') != 'mm':
         raise ValueError('this post writes millimetres (G21), which the P of its G64 is in too: output_units="mm"')
-    dialect = GCodeDialect.linuxcnc(rotary_words=words, dwell_max_s=dwell_max_s, beam_s_max=1)
+    dialect = GCodeDialect.linuxcnc(rotary_words=words, beam_s_max=1, **dialect)
     dialect = dialect.with_commands(exact_stop='G64', flood=None, mist=None)
-    return Machine(name, (torch,), dialect=dialect, kinematics=kinematics, flood=False, mist=False, **settings)
+    return Machine(name, (beam,), dialect=dialect, kinematics=kinematics, flood=False, mist=False, **settings)
 
 
 def _number(value):
@@ -572,6 +587,229 @@ def post_linuxcnc_bevel(setups, machine, **options):
     """One program from ``(program, RotarySetup)`` pairs; the setups need an ``index_position_mm``, where the head turns
     before the first cut and back to zero after the last."""
     return post_setups(setups, machine, post=LinuxCNCBevelPost, decoder=LinuxCNCBevelDecoder, **options)
+
+
+# A laser.
+
+
+class LaserBevelEngine(BevelEngine):
+    """The bevel engine for a laser: it fires over an open kerf with the words it pierces with, since it needs no plate
+    to start on, and the height sensor is not asked for a tilt its owner does not say it reads the sheet at."""
+
+    def _cut_whole(self, waiting, run):
+        self._sensed(run)
+        yield from super()._cut_whole(waiting, run)
+
+    def _sensed(self, run):
+        on, most = False, self.rw.option('height_sensor_max_tilt_deg')
+        for e in run:
+            if isinstance(e, HeightControl):
+                on = e.on
+                if on and most is None:
+                    raise ValueError(
+                        f'{self._operation}: the cut has height control on, and this machine declares no height '
+                        'sensor: declare it with height_sensor_max_tilt_deg, the greatest tilt its maker says it reads '
+                        'the sheet at, or plan with height_control="off", which holds the planned height'
+                    )
+            elif on and isinstance(e, Motion):
+                lean = max(math.degrees(_between(_axis_end(e, self, s), (0.0, 0.0, 1.0))) for s in (0.0, 1.0))
+                if lean > most + self.rw.axis_tolerance_deg:
+                    raise ValueError(
+                        f'{e.operation}: height control is on over a cut tilted {lean:.1f} degrees, and the height '
+                        f'sensor reads the sheet up to {most:g} (height_sensor_max_tilt_deg): plan with '
+                        'height_control="straight" or "off"'
+                    )
+
+    def _control(self, event):
+        if not isinstance(event, BeamStart):
+            return super()._control(event)
+        fired = Beam(event.power_percent)
+        self.post._placed = (False, False, False)
+        lines = self.post._call('on_beam', fired)
+        # No word says what the beam stands over: that is the plan's.
+        _same_control(fired, self.decoder.read(lines, None), self.machine)
+        self.setups[-1]['events'].append(event)
+        self._rows.append(_Row(lines, effects=[event.to_dict()]))
+
+
+def laser_control(*, gas, gas_flow_s, height_sensor_max_tilt_deg):
+    """What every laser post needs said of the head, checked."""
+    if not (math.isfinite(gas_flow_s) and gas_flow_s >= 0) or gas is None and gas_flow_s:
+        raise ValueError('gas_flow_s is the time from the opening of the assist gas (gas) to its full flow, 0 or more')
+    most = height_sensor_max_tilt_deg
+    if most is not None and not (math.isfinite(most) and 0 <= most < 90):
+        raise ValueError('height_sensor_max_tilt_deg is a tilt from the vertical, 0 to under 90 degrees')
+    return dict(gas=gas, gas_flow_s=float(gas_flow_s), height_sensor_max_tilt_deg=most)
+
+
+_LINUXCNC_GAS = re.compile(r'M64 P([0-9]+)')
+
+
+def linuxcnc_laser_words(*, gas, gas_flow_s=0.0, height_output=None, height_sensor_max_tilt_deg=None, **configuration):
+    """What a laser's program needs from the configuration: ``configuration`` is :func:`linuxcnc_words`'s, without
+    ``arc_ok``.
+
+    ``gas``: the words that open and shut the assist gas, a digital output ``('M64 P1', 'M65 P1')`` ("turn on digital
+    output immediately", m-code.adoc, M62-M65) or a coolant output ``('M8', 'M9')`` ("M7 and M8 can be used to turn on
+    any output via G-code", the same, M7 M8 M9); None: the program does not work it. ``gas_flow_s``: how long it takes
+    to flow, waited for before the beam is fired. ``height_output``: the digital output that lets the head's own height
+    follower correct the programmed height (``M62`` and ``M63``, in step with the motion); needed for a plan with
+    ``height_control``, with ``height_sensor_max_tilt_deg``, the greatest tilt its maker says it reads the sheet at."""
+    if configuration.get('arc_ok') is not None:
+        raise ValueError('a laser has no arc to wait for: leave arc_ok out')
+    if gas is not None:
+        gas = tuple(gas)
+        output = _LINUXCNC_GAS.fullmatch(gas[0]) if len(gas) == 2 else None
+        if gas not in (('M7', 'M9'), ('M8', 'M9')) and (output is None or gas[1] != f'M65 P{output[1]}'):
+            raise ValueError("gas is the pair of words that open and shut it: ('M64 P1', 'M65 P1') or ('M8', 'M9')")
+    if height_output is not None and (type(height_output) is not int or height_output < 0):
+        raise ValueError('height_output is the number of a digital output')
+    if (height_output is None) != (height_sensor_max_tilt_deg is None):
+        raise ValueError('declare height_output and height_sensor_max_tilt_deg together')
+    if gas is not None and height_output is not None and gas[0] == f'M64 P{height_output}':
+        raise ValueError('the assist gas and the height follower are on one output')
+    words = linuxcnc_words(**configuration)
+    control = dict(words.control)
+    control.update(
+        laser_control(gas=gas, gas_flow_s=gas_flow_s, height_sensor_max_tilt_deg=height_sensor_max_tilt_deg),
+        height_output=height_output,
+    )
+    return replace(words, control=control)
+
+
+def linuxcnc_laser_machine(
+    name, head, kinematics, words, *, dwell_max_s, power_output, power_at_full, power_delay_s, **settings
+):
+    """``head``: the laser head's ToolSetting; ``settings`` are ``camlib.post.Machine``'s. ``power_output``: the analog
+    output the source takes its power from (``motion.analog-out-<nn>``), ``power_at_full``: its value at full power;
+    ``power_delay_s``: the servo period, the longest the output is behind its move."""
+    dialect = dict(
+        dwell_max_s=dwell_max_s,
+        beam_power_moving='analog_output',
+        beam_power_output=power_output,
+        beam_power_output_max=power_at_full,
+        beam_power_delay_s=power_delay_s,
+    )
+    return _linuxcnc_machine(name, head, kinematics, words, dialect, settings)
+
+
+class LinuxCNCLaserBevelPost(LinuxCNCBevelPost):
+    """The power is an analog output's, ``M68`` with the beam off and ``M67`` "synchronized with motion" where one
+    firing goes from one pass to another ("The actual change of the specified outputs will happen at the beginning of
+    the next motion command", m-code.adoc, M67). ``M3 S1`` lets the source fire at it and ``M5`` stops it, by the
+    machine's HAL."""
+
+    version = 'linuxcnc-bevel-laser-1'
+    engine_type = LaserBevelEngine
+
+    def premises(self):
+        d = self.machine.dialect
+        texts = (
+            *super().premises(),
+            f'motion.analog-out-{d.beam_power_output:02d} is the laser\'s power, {d.beam_power_output_max:g} at full '
+            'power, and M5 stops the beam whatever it says',
+            'the focus stays where the head holds it from its nozzle: along the beam, the same at every tilt',
+        )
+        if self.rw.option('gas') is None:
+            texts += ('the assist gas flows before the program starts: it does not work it',)
+        return texts
+
+    def on_begin(self, program):
+        super().on_begin(program)
+        self._sensing = False
+
+    def on_beam(self, event):
+        gas, flow = self.rw.option('gas'), self.rw.option('gas_flow_s')
+        if event.power_percent and gas is not None:
+            self.emit(gas[0])
+            if flow:
+                self.emit(f'G4 P{_number(flow)}')
+        # Not the torch's: a laser takes its power from the program.
+        super(LinuxCNCBevelPost, self).on_beam(event)
+        if event.power_percent:
+            return
+        if gas is not None:
+            self.emit(gas[1])
+        if self._sensing:
+            # M63 waits for a move, and the next is the way up.
+            self.emit(f'M65 P{self.rw.option("height_output")}')
+            self._sensing = False
+
+    def on_height_control(self, event):
+        """In step with the motion: an output changed at once "will break blending" (M62-M65), a stop with the beam
+        on."""
+        self.emit(f'{"M62" if event.on else "M63"} P{self.rw.option("height_output")}')
+        self._sensing = True
+
+
+class LinuxCNCLaserBevelDecoder(LinuxCNCBevelDecoder):
+    version = 'linuxcnc-bevel-laser-1'
+
+    def __init__(self, machine, program):
+        super().__init__(machine, program)
+        self.gas = False
+        # The wait for the gas, still to be read.
+        self._flow = None
+        # The height follower: None off, True on, False going off with the next
+        # move (M63).
+        self.sensing = None
+
+    def _commit(self, *block, **named):
+        if block[4] and self.sensing is not None:
+            raise ValueError('NC rapid with the height follower on: M65 first')
+        return super()._commit(*block, **named)
+
+    def read_line(self, line, context=None):
+        text, gas = line.strip(), self.rw.option('gas')
+        if self._flow is not None:
+            want, self._flow = self._flow, None
+            if text != want:
+                raise ValueError(f'the assist gas is opened and not waited for: {want!r} is missing')
+            return []
+        if gas is not None and text == gas[0]:
+            if self.rpm or self.gas:
+                raise ValueError('NC opens the assist gas twice, or with the beam on')
+            self.gas = True
+            flow = self.rw.option('gas_flow_s')
+            self._flow = f'G4 P{_number(flow)}' if flow else None
+            return []
+        if self.gas and text == gas[1]:
+            if self.rpm:
+                raise ValueError('the assist gas is shut with the beam on: M5 first')
+            self.gas = False
+            return []
+        follower = re.fullmatch(r'M6([235]) P([0-9]+)', text)
+        if follower is not None and int(follower[2]) == self.rw.option('height_output'):
+            return self._follower(follower[1])
+        events = super().read_line(line, context)
+        for e in events:
+            if isinstance(e, Beam) and e.power_percent and gas is not None and not self.gas:
+                raise ValueError(f'the beam is fired without its assist gas: {gas[0]} first')
+            if isinstance(e, Beam) and not e.power_percent and self.sensing:
+                raise ValueError('the beam is stopped with the height follower on')
+        return events
+
+    def _follower(self, code):
+        if code == '5':
+            if self.rpm or self.sensing is not False:
+                raise ValueError('NC stops the height follower at once (M65) with the beam on, or before M63')
+            self.sensing = None
+            return []
+        on = code == '2'
+        if not self.rpm or self.sensing is on or self.sensing is None and not on:
+            raise ValueError('NC changes the height follower with the beam off, or to what it is')
+        self.sensing = on
+        return [HeightControl(on)]
+
+    def check_end(self):
+        super().check_end()
+        if self.gas or self._flow is not None or self.sensing is not None:
+            raise ValueError('the program ends with the assist gas open or the height follower on')
+
+
+def post_linuxcnc_laser_bevel(setups, machine, **options):
+    """As :func:`post_linuxcnc_bevel`, for a machine of :func:`linuxcnc_laser_machine`."""
+    return post_setups(setups, machine, post=LinuxCNCLaserBevelPost, decoder=LinuxCNCLaserBevelDecoder, **options)
 
 
 # Hypertherm EDGE Connect.

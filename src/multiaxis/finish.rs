@@ -2039,7 +2039,7 @@ fn validate(
             (
                 !matches!(
                     cutter.shape,
-                    CutterShape::Beam
+                    CutterShape::Beam { .. }
                         | CutterShape::Probe
                         | CutterShape::Drill { .. }
                         | CutterShape::Chamfer { .. }

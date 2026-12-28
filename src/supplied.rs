@@ -154,7 +154,7 @@ impl SuppliedToolpathPlan {
                     ),
                 ),
                 (
-                    !matches!(cutter.shape, CutterShape::Beam),
+                    !matches!(cutter.shape, CutterShape::Beam { .. }),
                     "a supplied toolpath is three-axis milling: a plasma or laser beam needs its pierce, lead and beam events, which only ThermalCut plans".into(),
                 ),
                 (

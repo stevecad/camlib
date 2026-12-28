@@ -1058,7 +1058,7 @@ impl DefaultPost {
                 .as_deref()
                 .map_or(String::new(), |op| format!("{op}: "));
             return Err(format!(
-                "{prefix}the beam's power changes on the move (corner_ramp or fly_cut), and this controller's post writes no such change: its dialect declares no documented way (GCodeDialect.beam_power_moving: 'speed_word', GRBL laser mode; 'analog_output', LinuxCNC M67). Plan without them, or post for a control that documents one"
+                "{prefix}the beam's power changes on the move (corner_ramp, fly_cut, or a bevel and a straight edge of one cut at different powers), and this controller's post writes no such change: its dialect declares no documented way (GCodeDialect.beam_power_moving: 'speed_word', GRBL laser mode; 'analog_output', LinuxCNC M67). Plan without them, or post for a control that documents one"
             ));
         };
         if !self.beam_on {

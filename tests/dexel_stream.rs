@@ -343,7 +343,7 @@ fn partial_moves_preview_from_the_receiver() {
 #[test]
 fn manifests_refuse_what_dexel_stock_cannot_model() {
     let mut m = manifest();
-    m.tools[0].cutter.shape = CutterShape::Beam;
+    m.tools[0].cutter.shape = CutterShape::BEAM;
     assert!(
         StreamReceiver::new(m)
             .err()
