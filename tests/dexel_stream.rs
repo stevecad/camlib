@@ -362,3 +362,90 @@ fn manifests_refuse_what_dexel_stock_cannot_model() {
     let back: StreamManifest = serde_json::from_str(&json).unwrap();
     assert!(back.stock.dexel().is_some());
 }
+
+#[test]
+fn a_tool_changed_beside_the_work_goes_over_it_before_it_comes_down() {
+    // Two drills, each changed at a place of the machine's own, X-30 Y50 with
+    // the gauge line at Z 100: the 60 mm long tools' tips are at Z 40 there.
+    // Coming down to the clearance height 12 first, they would cross what
+    // stands beside the stock at that height.
+    let run = |xy_mm: Option<[f64; 2]>| {
+        let mut m: StreamManifest =
+            serde_json::from_str(include_str!("../fixtures/operations/holes.json")).unwrap();
+        let view = m.stock.height().unwrap().clone();
+        m.stock = RunStockSpec::Dexel(DexelStockSpec {
+            min_mm: view.min_mm,
+            max_mm: view.max_mm,
+            cell_size_mm: 0.5,
+            ..manifest().stock.dexel().unwrap().clone()
+        });
+        m.indexed = Some(
+            serde_json::from_value(serde_json::json!({
+                "frame": WorkFrame::identity(), "view": view
+            }))
+            .unwrap(),
+        );
+        m.initial_position_mm = [0., 0., 40.];
+        m.tools[1] = m.tools[0].clone();
+        m.tools[1].id = "again".into();
+        m.operations.truncate(1);
+        let mut second = m.operations[0].clone();
+        for (operation, id, tool, at) in [
+            (&mut m.operations[0], "pilot", "drill4", [10., 12.]),
+            (&mut second, "second", "again", [20., 6.]),
+        ] {
+            let camlib::pocket::Operation::Drilling(p) = operation else {
+                panic!("fixture")
+            };
+            (p.id, p.tool, p.centers_mm) = (id.into(), tool.into(), vec![at]);
+        }
+        if let camlib::pocket::Operation::Drilling(p) = &mut second {
+            (p.tool_number, p.length_register) = (2, 2);
+        }
+        m.operations.push(second);
+        m.tool_change = Some(ToolChangePose::Gauge(GaugePose {
+            gauge_z_mm: 100.,
+            xy_mm,
+        }));
+        m.validate().unwrap();
+        let mut producer = StreamProducer::new(m.clone()).unwrap();
+        let mut receiver = StreamReceiver::new(m).unwrap();
+        let mut motions = vec![];
+        camlib::regeneration::run_uncached(&mut producer, &AtomicBool::new(false), |frame| {
+            match u16::from_le_bytes([frame[10], frame[11]]) {
+                1 => motions.push(receiver.accept(frame, DEFAULT_FRAME_LIMIT)?),
+                4 => receiver.accept_end(frame, DEFAULT_FRAME_LIMIT)?,
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(receiver.is_finished());
+        motions
+    };
+    let beside = run(Some([-30., 50.]));
+    for (id, at) in [("pilot", [10., 12.]), ("second", [20., 6.])] {
+        let own: Vec<_> = beside.iter().filter(|m| m.operation == id).collect();
+        let ends: Vec<_> = (own[..2].iter())
+            .map(|m| (m.kind, m.curve.start(), m.curve.end()))
+            .collect();
+        let high = [at[0], at[1], 40.];
+        assert_eq!(
+            ends,
+            [
+                (MoveKind::Rapid, [-30., 50., 40.], high),
+                (MoveKind::Rapid, high, [at[0], at[1], 12.])
+            ]
+        );
+        // From there on it is as after a change that only lifts the tool.
+        let after = |motions: &[Motion]| {
+            let own = motions.iter().filter(|m| m.operation == id);
+            let ends = own.map(|m| (m.kind, m.curve.end())).collect::<Vec<_>>();
+            ends[2..].to_vec()
+        };
+        assert_eq!(after(&beside), after(&run(None)));
+    }
+    // A change over the place where it was called comes down there, as before.
+    let over = run(None);
+    assert_eq!(over[0].curve.end(), [0., 0., 12.]);
+}

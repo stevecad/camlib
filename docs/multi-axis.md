@@ -1166,6 +1166,13 @@ from there: down along the tool
 (`StreamProducer::over_the_work`). The move is proven clear of the stock
 as an index move is.
 
+A tool changer with a place of its own (`ToolChangePosition` with `xy_mm`)
+leaves the tool beside the work, where an operation that comes down to its
+clearance height before it goes over would cross what stands there: a rotary
+table's platter reaches higher than the stock's clearance. The run brings the
+tool over at the height the change left it, and the operation is planned from
+there (`StreamProducer::over_from_the_changer`).
+
 with `RotaryClamp { joint, on }` events where the machine declares clamps
 (Haas: "M10/M11 engages/disengages the fourth axis brake. M12/M13
 engages/disengages the fifth axis brake" [Haas mill, p. 245]).
