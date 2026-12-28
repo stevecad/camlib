@@ -4269,7 +4269,8 @@ tool square to it). Seen from outside with `direction` to the right, angles
 grow upward: a drawing with x along the axis and y round it reads on the part
 as drawn, and a cutter climbs where it climbs on a flat. Every operation
 starts with the tool along the setup's +Z, at or above its clearance, and ends
-so, over the axis. Rapids run at the clearance and approach along the radius;
+so, over the axis. One that starts higher goes along the axis to the work first,
+past whatever holds the part, and comes down there. Rapids run at the clearance and approach along the radius;
 a retract is straight out along the tool.
 
 A straight move of the drawing is a straight move of the machine's linear axes

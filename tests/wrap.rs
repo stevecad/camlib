@@ -325,6 +325,21 @@ fn engraving_keeps_its_depth_and_reads_the_right_way_round() {
 }
 
 #[test]
+fn a_tool_from_beside_the_part_comes_down_over_the_work() {
+    // It starts at x = 0, 40 out, where the platter that holds the part would
+    // be: it goes along at that height, and down only over the work.
+    let region = polygon(&[&[[5., -4.], [12., -4.], [12., 4.], [5., 4.]]]);
+    for (work, from) in [(trace(mark(0.), -0.2), 4.), (contour(region, -2.5), 5.)] {
+        let (moves, _) = plan(wrap(work, parallel()), &tool(CutterShape::Flat, 3.)).unwrap();
+        let down = places(&moves, |_| true, 0.2)
+            .into_iter()
+            .find(|p| p.tip[1].hypot(p.tip[2]) < 39.9)
+            .unwrap();
+        assert!(down.tip[0] >= from - 1e-9, "{:?}", down.tip);
+    }
+}
+
+#[test]
 fn a_letter_reads_forwards_from_outside() {
     // An F 8 high, engraved 0.2 deep: its stem from (4, 2) up to (4, 10), its
     // long arm at the top to (9, 10), its short one to (7.5, 6.5). Mirrored

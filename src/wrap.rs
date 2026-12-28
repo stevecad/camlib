@@ -951,6 +951,22 @@ impl WrapPlan {
             side: 0.,
             ..self.writer.at
         })?;
+        // A contour, a trace and a chamfer come down to the clearance before
+        // they travel. From where the machine starts, or changes the tool, that
+        // is beside the part, and the way along the axis at that height leads
+        // past the platter or the chuck that holds it, which reach farther out
+        // than the work: along at the tool's own height first.
+        let clear = self.op.radius_mm + self.op.work.common().clearance_z;
+        if matches!(
+            &*self.op.work,
+            WrapWork::Contour(_) | WrapWork::Trace(_) | WrapWork::Chamfer(_)
+        ) && self.writer.at.r > clear
+        {
+            self.writer.rapid(Station {
+                x: self.writer.at.x.clamp(e[0], e[2]),
+                ..self.writer.at
+            })?;
+        }
         let turns = if self.op.axis_room_rad.is_some() {
             let round = |out: f64| [(e[1] - out) / self.plane, (e[3] + out) / self.plane];
             // A pocket's cutter stays its radius inside the walls it holds
