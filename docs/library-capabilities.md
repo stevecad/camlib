@@ -284,7 +284,10 @@ is certain only where the column is solid from the box's bottom up, so an
 undercut or void counts as possible material. A box given as a mesh is the
 same stock as the box. `StockState.stock_mesh()` returns the stock as a closed
 mesh of each cell's upper bound; it contains all the material that may remain
-and says that it is approximate.
+and says that it is approximate. Its `certain` solid is the mesh of each cell's
+lower bound, and a stock made from the mesh takes its lower bounds from that.
+A tri-dexel run's `DexelStockState.stock_mesh()` gives the same of its height
+view, with undercuts filled.
 
 Milling setups can use tri-dexel stock instead (`DexelStockSpec`): three grids
 of rays along X, Y and Z, each holding its possible and certain material as
