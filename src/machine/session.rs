@@ -1491,7 +1491,7 @@ impl Session {
         let exact_rest: [Option<f64>; 3] =
             std::array::from_fn(|k| exact_start[k].filter(|_| !moved[k]));
         let goal = self.how.sent(moved, &[None; 3], Follows::Unknown);
-        let (command, apart) = Stands::over(&[self.how, goal]);
+        let (stands, apart) = Stands::over(&[self.how, goal]);
         if self.active.as_deref() != Some(&motion.tool) {
             return Err("decoded motion has no matching active machine tool".into());
         }
@@ -1574,7 +1574,7 @@ impl Session {
             frame: m.work_to_machine.clone(),
             gauge: g,
             dogleg,
-            command,
+            command: stands,
             error: add(coordinate_error, apart),
             exact_start,
             exact_rest,
