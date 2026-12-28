@@ -46,7 +46,7 @@ use crate::{
     multiaxis::swarf::{SwarfFit, SwarfOptions, place_on_rulings},
     planar::{ConstructionOptions, PlanarRegion},
     pocket::Stroke,
-    rotary::{Station, Writer},
+    rotary::{Aside, Station, Writer},
     stock::CancelSignal,
     tool::{CutterShape, PreparedCutter},
 };
@@ -330,10 +330,38 @@ pub(super) fn cut(
             .max_by(|a, b| a.stock_mm.total_cmp(&b.stock_mm)),
     };
     let lifts = lifts(op, &w, cutter);
+    let edges = outline(&w.region);
+    let aside = Aside::of(op);
+    let lead_mm = match op.walls {
+        Walls::Radial { lead_mm, .. } => lead_mm,
+        _ => 0.,
+    };
+    // Off the wall as at the start of a pass, or as far as there is room; in a
+    // corner with none, straight up.
+    let beside = |here: &Station| {
+        let away = contact(here, &edges, &w).away;
+        [1., 0.5, 0.25]
+            .iter()
+            .map(|part| Station {
+                x: here.x + part * lead_mm * away[0],
+                side: here.side + part * lead_mm * away[1],
+                ..*here
+            })
+            .find(|out| contact(out, &edges, &w).deep <= 0.)
+            .unwrap_or(*here)
+    };
     for pass in passes {
         if writer.at.r < clear {
             writer.radial(clear, MoveKind::Rapid, None)?;
         }
+        let work = pass
+            .round
+            .iter()
+            .chain([&pass.lead, &pass.start])
+            .fold([f64::INFINITY, f64::NEG_INFINITY], |[a, b], s| {
+                [a.min(s.turn), b.max(s.turn)]
+            });
+        writer.settle(work, pass.lead.turn);
         writer.rapid(Station {
             r: clear,
             ..pass.lead
@@ -343,7 +371,7 @@ pub(super) fn cut(
             writer.go(up(pass.lead), MoveKind::Plunge, plunge)?;
             writer.go(up(pass.start), MoveKind::Lead, feed)?;
             for place in &pass.round {
-                writer.go(up(*place), MoveKind::Cut, feed)?;
+                writer.go_on(up(*place), MoveKind::Cut, feed, work, &aside, beside)?;
             }
             writer.go(up(pass.lead), MoveKind::Lead, feed)?;
         }

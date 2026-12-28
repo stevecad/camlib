@@ -355,6 +355,115 @@ class RoundTheBar(unittest.TestCase):
         self.within(spans, -370, 10)
         self.assertGreater(spans["slot"][2] - spans["slot"][1], 0.98 * math.tau)
 
+    def left(self, op, tool, **travel):
+        """The stock an operation leaves of a bar on a table so made, the angles it turns to, and its report."""
+        joint = camlib.RotaryJoint("A", "work", (-1, 0, 0), (0, 0, 0), 5400, **travel)
+        kinematics, frame = camlib.Kinematics((joint,), gauge_mm=(0, 0, 400)), asdict(camlib.WorkFrame())
+        at = low = high = self.idle = 0.0
+        clear = getattr(op, "clearance_radius_mm", None) or op.radius_mm + op.work.clearance_z_mm
+        with Simulation(
+            stock=camlib.DexelStockSpec.round_bar(20, 0, 30, 0.8),
+            tools=(tool,),
+            operations=[on_machine(op.to_dict(), kinematics, frame, (0.0, 0.0))],
+            revision="1",
+            initial_position_mm=(-5, 0, 40),
+        ) as sim:
+            for update in sim.run_operations():
+                if not isinstance(update, Update):
+                    if getattr(update, "stage", None) == "end":
+                        report = update.report
+                    continue
+                motion = update.motion
+                turn = (motion.get("axis") or {}).get("angle_rad", 0.0)
+                at += turn
+                low, high = min(low, at), max(high, at)
+                if motion["kind"] == "plunge":
+                    self.assertAlmostEqual(turn, 0, 9)
+                if abs(turn) > 1e-9 and motion["kind"] == "rapid":
+                    # Turned at rapid only where nothing of the bar is.
+                    _, y, z = motion["curve"]["start"]
+                    self.assertGreaterEqual(math.hypot(y, z), min(clear, 20.5) - 0.01)
+                    self.idle += abs(turn)
+            self.assertAlmostEqual(at, round(at / math.tau) * math.tau if "wraps" in travel else 0, 9)
+            return rays(sim.state), (low, high), report
+
+    def test_work_across_the_end_of_an_axis_is_the_work_of_an_endless_one(self):
+        # Drawn over where the axis runs out: it is broken off there, or cut in two parts of the turn, and leaves the
+        # stock that a table without an end leaves.
+        tool, radius, size = end_mill(4), 20, 20 * math.radians(1)
+        fed = dict(CUT, clearance_z_mm=3)
+
+        def drawn(low, high, x=(8, 20)):
+            corners = [(x[0], low * size), (x[1], low * size), (x[1], high * size), (x[0], high * size)]
+            return PlanarRegion("slot", (Component(Boundary.polygon(corners)),))
+
+        def line(*points):
+            (x, turn), *rest = points
+            return camlib.TracePath((x, turn * size), tuple(camlib.TraceLine((x, t * size)) for x, t in rest))
+
+        def wrap(work, **given):
+            return camlib.Wrap(work, AXIS, radius, **given)
+
+        def lines(*paths):
+            return wrap(camlib.Trace("work", tool, paths, 0, -1, 0.5, **fed))
+
+        radial = camlib.RadialWalls(lead_mm=0.5, tolerance_mm=0.05)
+        cylinder = dict(CUT, tool=tool, surface=camlib.Wrap(pocket(tool), AXIS, 16).target((0, 30), 0.05), axis=AXIS)
+        cylinder |= dict(x_mm=(6, 24), floor_radius_mm=12, clearance_radius_mm=25)
+        rough = dict(cylinder, stock_radius_mm=20, stepdown_mm=2, stepover_mm=2)
+        across = (150, 215)
+        # The operation, and how often it is broken off on tables of -10 to 370 and of -180 to 180 degrees.
+        cases = {
+            "a line over the top": (lines(line((6, -50), (24, 50))), (2, 0)),
+            "a line underneath": (lines(line((6, 130), (24, 230))), (0, 2)),
+            "two lines, each on its own turn": (lines(line((6, -50), (9, -20)), line((14, 160), (18, 170))), (0, 0)),
+            "three turns": (lines(line((4, 0), (26, 1080))), (4, 6)),
+            "a ring": (lines(line((12, 0), (12, 360))), (0, 2)),
+            "a closed line": (lines(line((6, 100), (20, 150), (12, 260), (6, 100))), (0, 4)),
+            "a pocket": (wrap(camlib.Pocket("work", tool, drawn(*across), 0, -2, 1, 1.5, **fed)), None),
+            "radial walls": (
+                wrap(camlib.Pocket("work", tool, drawn(*across), 0, -2, 1, 1.5, **fed), walls=radial),
+                None,
+            ),
+            "a contour": (
+                wrap(
+                    camlib.Contour(
+                        "work", tool, drawn(*across), -2, 1, 3, boundaries="outer", lead_in_mm=1, lead_out_mm=1, **CUT
+                    )
+                ),
+                (0, 4),
+            ),
+            "roughing in rings": (camlib.RotaryRoughing("work", turn_deg=across, **rough), None),
+            "roughing along": (camlib.RotaryRoughing("work", turn_deg=across, rows="along", **rough), None),
+            "finishing in rings": (
+                camlib.RotaryFinishing(
+                    "work", turn_deg=across, pattern="rings", stepover=camlib.PassDistance(2), **cylinder
+                ),
+                (0, 1),
+            ),
+            "finishing along": (
+                camlib.RotaryFinishing(
+                    "work", turn_deg=across, pattern="along", stepover=camlib.PassDistance(2), **cylinder
+                ),
+                (0, 1),
+            ),
+        }
+        for name, (op, rewinds) in cases.items():
+            endless, _, whole = self.left(op, tool, wraps=True)
+            self.assertEqual(whole.get("rewinds", 0), 0)
+            for k, travel in enumerate(((-10, 370), (-180, 180), (-1100, 1100))):
+                with self.subTest(name, travel=travel):
+                    stock, (low, high), report = self.left(op, tool, travel_deg=travel)
+                    self.assertGreaterEqual(low, math.radians(-travel[1]) - 1e-7)
+                    self.assertLessEqual(high, math.radians(-travel[0]) + 1e-7)
+                    if k == 2:
+                        self.assertEqual(report.get("rewinds", 0), 0)
+                    elif rewinds:
+                        self.assertEqual(report["rewinds"], rewinds[k])
+                        # Off the part it turns to the work and home, and a turn back for every one of them, no more.
+                        self.assertLess(self.idle, (rewinds[k] + 4.01) * math.tau)
+                    DeeperThanTheFlutes.same_stock(self, stock, endless)
+
 
 class DeeperThanTheFlutes(unittest.TestCase):
     """Wrapped work 24 mm deep in a 90 mm bar, in levels of 8 (#739)."""

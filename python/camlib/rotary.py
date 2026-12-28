@@ -108,7 +108,8 @@ class Wrap:
     """Planar work wrapped onto a cylinder: ``work`` is a ``Pocket``, ``AdaptivePocket``, ``Contour``, ``Trace``,
     ``Chamfer`` or ``VCarve`` drawn in the unwrapped plane, x along the axis from its point, y round it as arc length at
     ``radius_mm``, z outward from that radius (so a depth of 0.2 mm is z -0.2). It keeps its own id, tool, feeds and
-    heights. y may run past a whole turn, and there is no seam.
+    heights. y may run past a whole turn, and there is no seam: where an axis with an end runs out, the tool lifts off,
+    the axis turns back and the cut goes on.
 
     ``stock_radius_mm`` is the stock's greatest distance from the axis (None: ``radius_mm``); ``stock_x_mm`` its two
     ends along the axis, where the work meets them."""

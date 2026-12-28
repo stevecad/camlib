@@ -44,8 +44,8 @@ use crate::{
     planar::{Boundary, Component, PlanarRegion},
     pocket::{Operation, PocketEntry, PocketOperation, ResidualStatus, Stroke},
     rotary::{
-        NO_LIMITS, RadialStock, RotaryAxis, RoundAxis, Station, Writer, clears, start_events,
-        starts_clear, stop_events,
+        Aside, NO_LIMITS, RadialStock, RotaryAxis, RoundAxis, Station, Writer, clears,
+        start_events, starts_clear, stop_events,
     },
     stock::{CancelSignal, HeightBounds, Stock, StockSpec, SweepOptions},
     tool::{CutterShape, PreparedAssembly, PreparedCutter, ToolAssembly},
@@ -213,6 +213,18 @@ impl WrapWork {
             Self::Contour(p) => Some(p.stepdown_mm),
             _ => self.pocket().map(|p| p.stepdown_mm),
         }
+    }
+    /// The z the tool comes down to at rapid.
+    fn feed_z(&self) -> f64 {
+        let (feed, retract, clearance) = match self {
+            Self::Pocket(p) => return p.feed_z(),
+            Self::AdaptivePocket(p) => return p.pocket.feed_z(),
+            Self::Contour(p) => (p.feed_z_mm, p.retract_z_mm, p.clearance_z_mm),
+            Self::Trace(p) => (p.feed_z_mm, p.retract_z_mm, p.clearance_z_mm),
+            Self::Chamfer(p) => (p.feed_z_mm, p.retract_z_mm, p.clearance_z_mm),
+            Self::VCarve(p) => (p.feed_z_mm, p.retract_z_mm, p.clearance_z_mm),
+        };
+        feed.or(retract).unwrap_or(clearance)
     }
     /// The z the work starts from; a contour starts from the stock's top.
     fn top(&self, stock: f64) -> f64 {
@@ -485,12 +497,17 @@ pub struct WrapReport {
     /// Where the depths of a pocket start, when that is above its drawn top:
     /// the highest the run's stock may reach over it.
     pub work_top_mm: Option<f64>,
+    /// How often a cut was broken off for an axis with an end to turn back.
+    pub rewinds: usize,
     pub moves: usize,
     pub machining_scope: &'static str,
     /// The planar plan's own report, in the unwrapped plane with y at the
     /// planning radius.
     pub work: serde_json::Value,
 }
+
+/// A straight joint move to a place, not yet written.
+type Step = (Station, MoveKind, Option<f64>);
 
 struct Inner {
     plan: Box<OperationPlan>,
@@ -522,10 +539,24 @@ pub struct WrapPlan {
     extent: [f64; 4],
     solid: Option<RadialStock>,
     inner: Option<Inner>,
+    /// What the tool does from one time it is clear of the part to the next, to
+    /// be cut on the turn of the axis that is nearest and has the room for it.
+    gathered: Vec<Step>,
     stage: Stage,
     report: WrapReport,
 }
 
+impl Aside {
+    fn of(op: &WrapOperation) -> Self {
+        let common = op.work.common();
+        Self {
+            clear: op.radius_mm + common.clearance_z,
+            near: op.radius_mm + op.work.feed_z(),
+            feed: common.feed,
+            plunge: common.plunge,
+        }
+    }
+}
 fn refuse<T>(id: &str, why: String) -> Result<T, String> {
     Err(format!("wrap {id}: {why}"))
 }
@@ -661,6 +692,7 @@ impl WrapPlan {
             turn_rad: [extent[1] / op.radius_mm, extent[3] / op.radius_mm],
             stock_read: false,
             work_top_mm: None,
+            rewinds: 0,
             moves: 0,
             machining_scope: "the work as drawn in the unwrapped plane, cut by a cutter on centre; its walls stand as `walls` states",
             work: serde_json::Value::Null,
@@ -677,6 +709,7 @@ impl WrapPlan {
             extent: [extent[0], extent[1] * scale, extent[2], extent[3] * scale],
             solid: None,
             inner: None,
+            gathered: vec![],
             stage: Stage::Start,
             report,
             op,
@@ -1020,6 +1053,7 @@ impl WrapPlan {
             inner.plan.finish_report(cancel)?;
             self.report.work =
                 serde_json::to_value(inner.plan.report()).map_err(|e| e.to_string())?;
+            self.cut_gathered()?;
             return Ok(false);
         };
         if let Some(guard) = &inner.guard {
@@ -1084,8 +1118,55 @@ impl WrapPlan {
         let count = (curve.chord_error(1.) / self.chord).sqrt().ceil().max(1.) as usize;
         for k in 1..=count {
             let place = self.station(curve.position(k as f64 / count as f64)?);
-            self.writer.go(place, kind, feed)?;
+            self.gathered.push((place, kind, feed));
         }
+        // Up at the clearance after a cut: what comes next may be cut on
+        // another turn of the axis.
+        let clear = self.op.radius_mm + common.clearance_z - 1e-9;
+        let up = |step: &Step| step.0.r >= clear;
+        if self.gathered.last().is_some_and(up) && !self.gathered.iter().all(up) {
+            self.cut_gathered()?;
+        }
+        Ok(())
+    }
+    /// Writes what was gathered, on the nearest turn of the axis that has the room
+    /// for it, or broken where the axis runs out.
+    fn cut_gathered(&mut self) -> Result<(), String> {
+        let steps = std::mem::take(&mut self.gathered);
+        let aside = Aside::of(&self.op);
+        let mut low = steps.iter().filter(|s| s.0.r < aside.clear - 1e-9);
+        if let Some((first, ..)) = low.next() {
+            let work = low.fold([first.turn; 2], |[a, b], s| {
+                [a.min(s.0.turn), b.max(s.0.turn)]
+            });
+            let begins = first.turn;
+            self.writer.settle(work, begins);
+            let mut down = false;
+            for (mut place, kind, feed) in steps {
+                if !down && place.r < aside.clear - 1e-9 {
+                    // Clear of the part to the turn it begins on, whatever way
+                    // the plan came to this place, and only then down.
+                    down = true;
+                    if self.writer.at.r < aside.clear {
+                        self.writer.radial(aside.clear, MoveKind::Rapid, None)?;
+                    }
+                    self.writer.rapid(Station {
+                        turn: begins,
+                        ..self.writer.at
+                    })?;
+                } else if !down && place.turn != begins {
+                    // On the way there the axis turns nowhere else first.
+                    place.turn = self.writer.at.turn;
+                }
+                self.writer
+                    .go_on(place, kind, feed, work, &aside, |here| *here)?;
+            }
+        } else {
+            for (place, kind, feed) in steps {
+                self.writer.go(place, kind, feed)?;
+            }
+        }
+        self.report.rewinds = self.writer.rewinds;
         Ok(())
     }
     pub fn next_motion_with_stock(
@@ -1124,6 +1205,7 @@ impl WrapPlan {
                         clear,
                         cancel,
                     )?;
+                    self.report.rewinds = self.writer.rewinds;
                     self.report.wall_corner_stock_mm = Some(left.corners);
                     // Round an inside arc the cutter is held off by the walls
                     // on either side, which are along other radii than it is.

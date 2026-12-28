@@ -4303,7 +4303,7 @@ op = camlib.Wrap(slot, axis, radius_mm=20)
 `VCarve` drawn in the unwrapped plane: x along the axis from its point, y round
 it as arc length at `radius_mm`, z outward from that radius (0.2 mm deep is
 z -0.2). It is planned by its own planner. y may cross any angle and run past a
-whole turn; there is no seam.
+whole turn; there is no seam, on an axis with an end neither (below).
 
 - `stock_radius_mm`: the stock's greatest distance from the axis (default
   `radius_mm`). On `DexelStockSpec` stock the plan starts from what the run
@@ -4403,7 +4403,18 @@ a choice; a whole turn begins where the room does, if there is none from the
 start; and every operation, a wrapped one too, leaves the axis where it found
 it. So an axis that has the room for one turn has it for every level and for the
 operations after. An axis without an end winds on and takes the short way every
-time. A finishing helix winds on, a turn for every step and one at each end. An
+time.
+
+Work that lies across the end of the axis is cut all the same. A wrapped one is
+broken off where the axis runs out: the tool leaves the cut along its own axis
+(a radial wall first off to the side, as it leads in), the axis turns back, and
+the cut goes on at the same place (`rewinds` in the report). What lies between
+two retracts to the clearance is cut on the nearest turn that has the room for
+all of it, if there is one.
+Rings over a part of the turn (`turn_deg`) that lies there are cut in two parts,
+which meet where the axis ends; passes along the axis beyond it a turn back.
+
+A finishing helix winds on, a turn for every step and one at each end. An
 axis with an end cuts it in stretches of as many whole turns as it has the room
 for: the tool lifts off, the axis turns back, and the helix goes on where it was
 left, the same way round (`rewinds` in the report counts them). With room for one
