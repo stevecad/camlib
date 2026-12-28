@@ -54,6 +54,7 @@ from camlib.multiaxis_post import (
     _on_curve,
     _Row,
     _same_control,
+    _share_of_feed,
     post_setups,
 )
 from camlib.post import GCodeDecoder, GCodeDialect, GCodePost, Machine, RotaryWords, _event_data
@@ -319,6 +320,22 @@ class BevelEngine(RotaryPostEngine):
                 self._own(row, post.block(post.on_straight, True, (0, 1, 2), list(place), words, None), rotary=target)
                 return
         super()._turn_in_tip_mode(row, target)
+
+    def _given_pose(self, block):
+        """A sheet no edge of which leans is posted in the joints mode, where an arc is one word of the control's (G2,
+        G3): it is written, read back and compared as any arc of an upright tool, from the plan's own curve. (In the
+        tool centre point mode the lowering has made chords of it.)"""
+        if not isinstance(block.motion.curve, Arc):
+            super()._given_pose(block)
+            return
+        plan = self._plan[block.motion.id]
+        if any(abs(a - b) > _SAME for a, b in zip(block.joints[0][1], block.joints[1][1])):
+            raise ValueError(
+                f'{plan.operation}: the rotator {self.letters[0]} would turn along the arc of move {plan.id}, which no '
+                "arc word says: post the setup in the 'tool_centre_point' mode"
+            )
+        self.report['lowest_feed_ratio'] = min(self.report['lowest_feed_ratio'], _share_of_feed(block))
+        self._fixed(replace(plan, feed_mm_min=block.motion.feed_mm_min))
 
     def _pose_block(self, out):
         # A block of less than one word is not written: nothing is read then.

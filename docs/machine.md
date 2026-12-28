@@ -115,6 +115,12 @@ but does not prove that the intermediate indexing mechanism stays inside the
 envelope. Camlib does not infer it from sampled rotary positions. The declared
 route must finish at the independently decoded tool-change tip/gauge pose.
 
+A waypoint puts its axis exactly there. An axis a route keeps, and every axis where
+the route begins, stands where the program's last words put it: off by the work
+offset's error, turned or not as 6.4 of [multi-axis.md](multi-axis.md) has it, and
+by the length of the tool that was at work. That length still counts once the next
+tool is in its place, until a block names the axis.
+
 Milling tool/holder outer enclosures come from the existing `ToolAssembly`;
 `body_solids` must be empty (a holder given as a model reaches the assembly as
 its swept envelope: `camlib.tools.holder_sections_from_mesh`). Native turning
@@ -297,19 +303,42 @@ with that run's last tool, and the stock is the one the program began with:
   stand there.
 - The change to the first tool runs over its declared route from there. Its index
   envelope is examined where it is changed. The envelope of the first change need
-  not hold the program's last tool: that one is examined itself, on its way there.
+  not hold the program's last tool: that one is examined itself, on its way there. On
+  a lathe it swings away with the turret, so the envelope of its own change is
+  examined there too.
 - Every opening block runs from where the machine stands to the axes it names. All
   body pairs are examined over it like a route between machine positions, in the
   whole box of its ends with `rapid_mode="axis_independent"`. The tool is held to
   the blank by its own profile, and to the scene's bodies and the first
   operation's avoid areas, which no crash model has.
 
+A lathe is followed the same way. Its turret stands where the last run put its last
+tool away, and turns there: the first tool's tip is off the start position by the
+difference of the two tools' offsets, and the program's first block takes it there
+([Operations](operations.md#the-first-tool-on-the-next-part)). The declared route
+and index envelope are examined from there, and over that rapid every body: the
+turret with its other tools, what the slide carries, the tailstock, a steady rest,
+guards. The planner has held the tool's own shape to the new bar, the part and the
+chuck. Here its enclosing boxes are held to the bar, as over any rapid of a lathe.
+What is found asks for a start further from the work, since a lathe setup ends
+where it starts.
+
 `program_end_route_mm` is what M30 moves: a control that sends Z home at the end
 of the program is clear by that. The work offset's error counts on an axis that
-stands at a machine position, until a block names it, and a tool's length where
+stands at a machine position, until a block names it, and both tools' lengths where
 another one's put the spindle. An axis the program's own words sent somewhere is
 beside the work as exactly as on the first run, so a clamp that run passed closely
 is passed as closely again.
+
+On a table that is turned the part is off by the offset's error turned with it. The
+axes are off by the error as it was measured where the offset stands still, so the
+tool is off the part by up to twice the error (nothing at zero, all of it at half a
+turn), and by the turned one where the control turns the offset (tool centre point,
+`G254`), so nothing is left. Which it is comes from the posted block
+([Multi-axis machining](multi-axis.md), 6.4); where that is not known either is
+allowed for. An axis that such a control placed before the table turned on keeps the
+error as it was turned then, until a block names it. The machine's bodies, the
+scene and the avoid areas are all held to the same bound.
 Findings are in the report with the route `second_run` and no motion ID. They are
 gated like the others: a violation where the machine certainly passes there, else
 `uncertain`.

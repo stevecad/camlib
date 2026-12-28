@@ -30,7 +30,7 @@ job = MillTurnJob(
     ),
     initial_position_mm=(80, 50), axes=axes, cell_size_mm=0.25, tolerance_mm=0.005,
     tool_change_position_mm=(120, 80),
-    crash_model=CrashModel(lathe, turret),   # the machine itself
+    crash_model=CrashModel(lathe, turret),   # the machine itself, with every tool's offset
 )
 plan = job.plan()                  # every move checked and cut from the stock
 program = plan.post(machine)       # written, read back and run again
@@ -189,6 +189,43 @@ A new tool's tip is not where the last one's was, since its offsets are its
 own. The program therefore says its X and Z in full after every tool change,
 and the decoder refuses one that does not.
 
+### Where a change finds the new tool
+
+That rapid sets out from wherever the change leaves the new tip. The job says where
+that is, for turning and live tools alike, as a lathe setup does
+([Lathe tool changes](operations.md#lathe-tool-changes)):
+
+| The machine at a tool change | `MillTurnJob(tool_change=...)` | Asked of each tool |
+|---|---|---|
+| The turret turns where it stands | `TurnToolChange.carriage_kept(tip_within_mm=(radius, z))`: no tool's tip is further than that from any other's | nothing |
+| The same, placed exactly | `TurnToolChange.carriage_kept()` | `carriage_to_tip_mm` of `TurnToolSetting` and `LiveTool` |
+| The control takes the turret to a place of its own first | `TurnToolChange.machine_position(radius_mm, z_mm)` | the same |
+
+The whole tool, its holder too, is then checked everywhere between there and where
+the program takes it, against the turned body, the chuck and every `RevolvedBody`.
+These are the same at every angle of the spindle, and the tool is held to them by
+its shape seen along Y, so a Y axis may be off by anything. What was milled off the
+bar counts as still there: a change position is clear of the bar all round. Where
+the control takes the turret to a place of its own, the tool that was at work is
+checked in the same way as it goes there.
+
+The program's first tool is checked too, as the program finds it when it is run
+again for the next part: the turret stands where the last tool was put away, at
+`initial_position_mm`, before a new bar. A `tool_change_position_mm` further out does
+not help there. Start further from the work, or begin and end with one tool.
+
+Without a `tool_change` the plan is made and says nothing of this. A program with
+more than one tool is then refused by `plan.post`, unless the job has a `crash_model`:
+that turns the turret where it stands with every tool at its calibrated place, on the
+second run as on the first, and asks nothing more. Where both state the tools'
+offsets they must agree.
+
+`HaasMillTurnMachine` knows that its turret turns where it stands (lathe manual,
+p. 172 and 385). With Settings 337 to 339 set the control goes to its Safe Tool
+Change Location "for every tool change" (p. 475): give `tool_change_in_place=False`
+and a `machine_position`. On LinuxCNC `TOOL_CHANGE_POSITION` and
+`TOOL_CHANGE_AT_G30` decide, and the job alone says it.
+
 ## The declared machine
 
 `crash_model=CrashModel(model, turret)` checks every move, index and tool
@@ -221,7 +258,8 @@ What is proven, by [Lemma 3](multi-axis.md#58-holder-head-table-and-fixtures):
   taken at every angle;
 - at a tool change the turret passes every angle on its way, whichever way it
   goes, where the machine stands, and the new tool then comes from where its
-  own offsets put it;
+  own offsets put it: the program's first change again where the last tool was put
+  away, before a new bar, as the next run finds it;
 - the axes stay inside the model's travel over the calibration interval.
 
 A refusal names the two and where: `rough (move 12): tool drill would hit the
@@ -297,8 +335,6 @@ lathe setup: [Haas lathe post](haas-lathe-post.md).
 
 ## Not covered
 
-- `TurnToolChange` modes of the turning setup: a mill-turn job has one place
-  for every change.
 - Cutter compensation in the control (`compensation="wear"`) for live tools;
   turning operations keep theirs.
 - A sub-spindle, and a second turret.

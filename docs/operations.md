@@ -5948,6 +5948,11 @@ A setup whose first tool is not clear there is refused, naming both tools and th
 start position. The replay of the posted program asks it again, from the start
 position as the program writes it.
 
+With a declared machine (`Machine.crash_model`) the turret, its other tools, the
+tailstock and the rest are followed over the same way ([the second
+run](machine.md#the-second-run)). Live tools have the same rule
+([Mill-turn](mill-turn.md#where-a-change-finds-the-new-tool)).
+
 Nothing is asked where nothing differs: a program that ends with the tool it began
 with, a tool change that brings every tool to the start position (`tip_kept`) or the
 carriage to its own (`machine_position`). The very first run begins wherever the

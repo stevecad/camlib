@@ -39,7 +39,7 @@
 //! the declared machine: the chuck, its jaws, the tailstock, and the turret
 //! with every tool on it, beside the part as it is then.
 use super::{
-    ops::{TurnOperation, TurnSession, TurningJob},
+    ops::{TurnOperation, TurnSession, TurnToolChange, TurningJob},
     stock::TurnStock,
 };
 use crate::{
@@ -98,6 +98,11 @@ pub struct LiveTool {
     pub number: u32,
     pub offset: u32,
     pub station: Station,
+    /// The tool's tip from the turret's reference point, [radius, z], as
+    /// `TurnToolSetting::carriage_to_tip_mm` is a lathe tool's. Read, and
+    /// asked for, only where the job's tool change places tools by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carriage_to_tip_mm: Option<[f64; 2]>,
 }
 
 /// The spindle as a rotary axis.
@@ -394,7 +399,11 @@ pub struct TargetPart {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MillTurnJob {
-    /// The lathe setup; its own `operations` stay empty.
+    /// The lathe setup; its own `operations` stay empty. Its `tool_change`
+    /// says what the machine does at each change of the job, live tools
+    /// included: the program always takes the new tool on to its place by
+    /// rapid, and the tool is checked from where the change finds it
+    /// (`Checker::found_clear`). `TipKept`: nothing is stated.
     pub turning: TurningJob,
     pub machine: LatheAxes,
     pub live_tools: Vec<LiveTool>,
@@ -434,9 +443,7 @@ impl MillTurnJob {
                     .into(),
             );
         }
-        if !self.turning.tool_change.is_tip_kept() {
-            return Err("a mill-turn job parks every tool at one position for its change (tool_change_position_mm): leave the turning setup's tool_change out".into());
-        }
+        self.validate_tool_change()?;
         if self
             .change_position()
             .iter()
@@ -479,6 +486,85 @@ impl MillTurnJob {
                 return Err(format!(
                     "tool {id:?}: turret station {number} already holds another tool"
                 ));
+            }
+        }
+        Ok(())
+    }
+    /// What a tool, turning or live, states of its place on the turret: its
+    /// offset, and what states it.
+    fn stated_offset(&self, tool: &str) -> Result<(Option<[f64; 2]>, &'static str), String> {
+        let turning = (self.turning.tools.iter())
+            .find(|t| t.tool.id == tool)
+            .map(|t| (t.carriage_to_tip_mm, "TurnToolSetting"));
+        let live = || {
+            (self.live_tools.iter())
+                .find(|t| t.tool.id == tool)
+                .map(|t| (t.carriage_to_tip_mm, "LiveTool"))
+        };
+        turning
+            .or_else(live)
+            .ok_or_else(|| format!("tool change to an undeclared tool {tool:?}"))
+    }
+    /// The offset the job's tool change places `tool` by.
+    fn offset(&self, tool: &str) -> Result<[f64; 2], String> {
+        let (stated, holder) = self.stated_offset(tool)?;
+        (self.turning.tool_change).stated_offset(tool, stated, holder)
+    }
+    /// The declared change is whole for every tool the job uses, and says
+    /// what the machine model does.
+    fn validate_tool_change(&self) -> Result<(), String> {
+        let change = &self.turning.tool_change;
+        change.validate_values()?;
+        if change.is_tip_kept() {
+            return Ok(());
+        }
+        let mut used: Vec<&str> = vec![];
+        for op in &self.operations {
+            if !used.contains(&op.tool()) {
+                used.push(op.tool());
+            }
+        }
+        let mut stated = vec![];
+        for tool in &used {
+            if let (Some(offset), _) = self.stated_offset(tool)? {
+                stated.push((*tool, offset));
+            }
+        }
+        change.validate_bound(&stated)?;
+        // The machine model measures the same tools the other way: from the
+        // tip to the turret's reference point.
+        let measured: Vec<_> = (self.crash_model.iter())
+            .flat_map(|m| &m.model.tools)
+            .filter(|t| used.contains(&t.tool.as_str()))
+            .map(|t| {
+                let (low, high) = (t.gauge_offset_min_mm, t.gauge_offset_max_mm);
+                let at = [0, 2].map(|k| -(low[k] + high[k]) / 2.);
+                (t.tool.as_str(), at, [0, 2].map(|k| (high[k] - low[k]) / 2.))
+            })
+            .collect();
+        if change.tip_within().is_some() {
+            let measured: Vec<_> = measured.iter().map(|m| (m.0, m.1)).collect();
+            return change.validate_bound(&measured);
+        }
+        for tool in &used {
+            self.offset(tool)?;
+        }
+        if let Some((first, rest)) = measured.split_first() {
+            // The turret's reference point may be another one in each.
+            let off = |m: &(&str, [f64; 2], [f64; 2])| -> Result<[f64; 2], String> {
+                let stated = self.offset(m.0)?;
+                Ok([0, 1].map(|k| stated[k] - m.1[k]))
+            };
+            let from = off(first)?;
+            for m in rest {
+                let at = off(m)?;
+                if (0..2).any(|k| (at[k] - from[k]).abs() > first.2[k] + m.2[k] + self.tolerance_mm)
+                {
+                    return Err(format!(
+                        "tools {:?} and {:?}: their carriage_to_tip_mm and the machine model's gauge offsets put them differently apart; one turret has one of them: state the same in both",
+                        first.0, m.0
+                    ));
+                }
             }
         }
         Ok(())
@@ -527,6 +613,9 @@ impl MillTurnJob {
             stock: spec,
             operations,
             initial_position_mm: self.change_position(),
+            // Each tool goes on from there. How it comes there is the
+            // job's own check, for live tools too.
+            tool_change: TurnToolChange::TipKept,
             ..self.turning.clone()
         })
     }

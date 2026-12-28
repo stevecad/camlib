@@ -1106,7 +1106,8 @@ def _bound(value):
 @dataclass(frozen=True)
 class TurnToolChange:
     """Where a lathe tool change leaves the new tool's controlled point
-    (``Setup(tool_change=...)`` of a lathe setup; ``None`` is ``tip_kept``).
+    (``Setup(tool_change=...)`` of a lathe setup; ``None`` is ``tip_kept``.
+    ``MillTurnJob(tool_change=...)`` of a mill-turn job, docs/mill-turn.md).
 
     The carriage carries one reference point; a mounted tool's controlled
     point is at that point plus its ``TurnToolSetting.carriage_to_tip_mm``.

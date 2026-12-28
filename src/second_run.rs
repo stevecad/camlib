@@ -1,6 +1,6 @@
-//! A mill's program run again for the next part.
+//! A program run again for the next part.
 //!
-//! The program finds the axes where the last run left them, with the last
+//! A mill's finds the axes where the last run left them, with the last
 //! run's last tool in the spindle and a new blank on the table. Its first
 //! blocks name X and Y at the height the tool stands at (`first_descent`), so
 //! the first tool goes level from there to the start: through the blank or a
@@ -21,7 +21,10 @@
 //!   lines, as by every check without a model), so what is found is part of
 //!   the `unchecked_machine` report and accepted with it.
 //!
-//! A lathe's first tool is checked by its planner (`TurningJob::run_again`).
+//! A lathe's first tool is checked by its planner (`TurningJob::run_again`)
+//! against the next bar, the part and the chuck. A declared machine follows
+//! the lathe's program too, for its own bodies: the turret with its other
+//! tools, the tailstock and what else stands there.
 //! A beam table is exempt: its head runs above the sheet between cuts, at a
 //! height that is its controller's, and finds the sheet anew at every pierce.
 use crate::{
@@ -92,6 +95,9 @@ pub(crate) struct Way {
     /// The machine positions it names (G53), which no work offset has a part
     /// in.
     pub placed: [Option<f64>; 3],
+    /// Whether the control turns the work offset with the table as it reads
+    /// the block (`Checked::offset_turns`); none where that is not known.
+    pub offset_turns: Option<bool>,
 }
 
 /// A program's opening blocks and where it ends, read from its checked
@@ -114,6 +120,8 @@ pub struct Opening {
     pub(crate) axes: Vec<AxisMove>,
     first: Option<(String, Vec3)>,
     pub(crate) ways: Vec<Way>,
+    /// A turning run, which moves X and Z.
+    turning: bool,
     named: [bool; 3],
     /// The tool went down in a cut before every axis was named.
     pub(crate) cut_down: bool,
@@ -132,16 +140,17 @@ pub struct Opening {
 }
 
 impl Opening {
-    /// None where there is nothing to follow: a lathe, a beam table, or a
-    /// definition that does not say how its blocks name an axis.
+    /// None where there is nothing to follow: a beam table, or a definition
+    /// that does not say how its blocks name an axis.
     pub fn new(definition: &Value, manifest: &StreamManifest) -> Option<Self> {
         let machine = definition.get("machine")?;
         let dialect = machine.get("dialect")?;
         let beam =
             (manifest.tools.iter()).any(|t| matches!(t.cutter.shape, CutterShape::Beam { .. }));
-        if manifest.turning.is_some() || beam || crate::first_descent::is_lathe(dialect) {
+        if beam {
             return None;
         }
+        let turning = manifest.turning.is_some();
         let axes = dialect.get("axes")?.as_array()?;
         let letter = |i: usize| -> Option<u8> {
             let name = axes.get(i)?.as_str()?.as_bytes();
@@ -177,7 +186,9 @@ impl Opening {
             axes: vec![],
             first: None,
             ways: vec![],
-            named: [false; 3],
+            turning,
+            // A turning move has no Y to name.
+            named: [false, turning, false],
             cut_down: false,
             settled: false,
             at: manifest.initial_position_mm,
@@ -318,8 +329,9 @@ impl Opening {
         self.settled = self.named == [true; 3];
         self.ways.push(way);
     }
-    /// Blocks that name axes where the program already is.
-    fn name(&mut self, lines: &[Line]) {
+    /// Blocks that name axes where the program already is, read with the
+    /// work offset turned as `offset_turns` says.
+    fn name(&mut self, lines: &[Line], offset_turns: Option<bool>) {
         if self.settled || self.first.is_none() {
             return;
         }
@@ -335,6 +347,7 @@ impl Opening {
                 joints: self.turns(line),
                 turned: None,
                 placed: [None; 3],
+                offset_turns,
             };
             self.push(way);
         }
@@ -353,14 +366,14 @@ impl Opening {
                 let from = next + rest.iter().take_while(|l| l.number < start).count();
                 let to = next + rest.iter().take_while(|l| l.number <= end).count();
                 self.stand(&lines[next..from]);
-                self.name(&lines[next..from]);
+                self.name(&lines[next..from], None);
                 own = &lines[from..to];
                 next = to;
             }
             self.record(check, own);
         }
         self.stand(&lines[next..]);
-        self.name(&lines[next..]);
+        self.name(&lines[next..], None);
     }
     fn record(&mut self, check: &Checked, own: &[Line]) {
         let effects = check.control_effects.as_deref().unwrap_or_default();
@@ -383,7 +396,7 @@ impl Opening {
                 self.settled = true;
             } else {
                 self.first = Some((tool, tip));
-                self.name(own);
+                self.name(own, check.offset_turns);
             }
             return;
         }
@@ -428,9 +441,9 @@ impl Opening {
             let over = (own.iter())
                 .take_while(|l| !self.names(l)[2] && self.has(l, &self.straight))
                 .count();
-            self.name(&own[..over]);
+            self.name(&own[..over], check.offset_turns);
         } else {
-            self.name(own);
+            self.name(own, check.offset_turns);
         }
     }
     fn motion(&mut self, check: &Checked, motion: &Motion, own: &[Line]) {
@@ -441,7 +454,7 @@ impl Opening {
         // A move's own block is its last.
         let (mut named, mut joints) = ([false; 3], [false; 2]);
         if let Some((block, before)) = own.split_last() {
-            self.name(before);
+            self.name(before, check.offset_turns);
             (named, joints) = (self.names(block), self.turns(block));
         }
         if let Some(words) = self.cycle.take() {
@@ -453,6 +466,7 @@ impl Opening {
                 joints: [false; 2],
                 turned: None,
                 placed: [None; 3],
+                offset_turns: check.offset_turns,
             });
         }
         let stood = self.stood.map_or(start[2], |z| z.max(start[2]));
@@ -470,7 +484,7 @@ impl Opening {
         let Some(turns) = turns.filter(|_| over) else {
             let dips = matches!(motion.curve,
                 Curve::Arc { plane, .. } | Curve::Helix { plane, .. } if plane != Plane::Xy);
-            self.cut_down = !self.settled && (dips || end[2] < stood - SAME_MM);
+            self.cut_down = !self.settled && (self.turning || dips || end[2] < stood - SAME_MM);
             self.settled = true;
             return;
         };
@@ -489,6 +503,7 @@ impl Opening {
             }),
             turned: turns.map(|[_, to]| to),
             placed,
+            offset_turns: check.offset_turns,
         });
     }
 }
@@ -852,6 +867,9 @@ pub(crate) const GOES_DOWN: &str = "The program goes down before it names X and 
 pub(crate) const NO_ROOM: &str =
     "The spindle's travel ends below the height that is clear of everything declared";
 
+/// What keeps a lathe's second run clear.
+pub(crate) const PUT_AWAY: &str = "Put the tools away further from the work: they are parked at the setup's initial_position_mm, or where a machine_position tool change has them";
+
 /// What keeps a second run clear. `gauge_mm`: a spindle gauge height above
 /// everything declared, where one is known and can be reached. `over`: the
 /// program's start, and why it has to end over it, where it has to.
@@ -888,6 +906,8 @@ pub(crate) struct Story<'a> {
     pub skipped: bool,
     /// What to change (`remedy`).
     pub remedy: String,
+    /// What holds the tool: `spindle` or `turret`.
+    pub holder: &'static str,
 }
 impl Story<'_> {
     fn begins(&self) -> String {
@@ -896,11 +916,12 @@ impl Story<'_> {
             last,
             end,
             start,
+            holder,
             ..
         } = self;
         if self.skipped {
             format!(
-                "the run before ends with {last} at {end}, and a control that skips the change to a tool it already has in the spindle, and that change's moves, leaves it there"
+                "the run before ends with {last} at {end}, and a control that skips the change to a tool it already has in the {holder}, and that change's moves, leaves it there"
             )
         } else if first != last {
             format!(
@@ -977,6 +998,14 @@ impl Story<'_> {
             self.remedy
         )
     }
+    /// A lathe tool cuts before the program has named X and Z.
+    pub fn off_start(&self, at: &str, start: &str) -> String {
+        format!(
+            "run again for the next part, {} begins to cut from {at} and not from {start}: {}, and no block names X and Z before that cut. Write the rapid of X and Z to the start after the first tool's change",
+            self.first,
+            self.begins()
+        )
+    }
 }
 pub(crate) fn part_name(part: ToolPart) -> &'static str {
     match part {
@@ -1007,13 +1036,18 @@ impl Unmodelled {
         let rotary = (definition.get("machine"))
             .and_then(|m| m.get("kinematics"))
             .is_some_and(|k| !k.is_null());
+        // A lathe's planner has been over its first tool's way.
+        let lathe = manifest.turning.is_some()
+            || (definition.get("machine"))
+                .and_then(|m| m.get("dialect"))
+                .is_some_and(crate::first_descent::is_lathe);
         let zero_z_mm = (definition.get("machine"))
             .and_then(|m| m.get("work_to_machine"))
             .and_then(|f| serde_json::from_value::<WorkFrame>(f.clone()).ok())
             .filter(|f| f.z == [0., 0., 1.])
             .map(|f| f.origin_mm[2]);
         Self {
-            opening: Opening::new(definition, &manifest).filter(|_| !rotary),
+            opening: Opening::new(definition, &manifest).filter(|_| !rotary && !lathe),
             manifest,
             avoid,
             zero_z_mm,
@@ -1087,6 +1121,7 @@ impl Unmodelled {
                 around.top(stock).map(|top| top + longest),
                 (!opening.goes_over_first()).then_some((start, GOES_DOWN)),
             ),
+            holder: "spindle",
         };
         let mut found = vec![];
 

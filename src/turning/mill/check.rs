@@ -20,7 +20,10 @@ use crate::{
     surface::oblique::{ObliqueSurface, PoseClearance},
     tool::PreparedAssembly,
     turning::{
-        ops::{TurnDelta, TurnOperation, TurnReplay, TurningJob, hull, tool_geometry},
+        ops::{
+            Found, TurnDelta, TurnOperation, TurnReplay, TurnToolChange, TurningJob, hull,
+            tool_geometry,
+        },
         stock::TurnStock,
     },
 };
@@ -633,13 +636,23 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                 let from = std::mem::replace(&mut self.tip, *position_after_mm);
                 self.at_home(&format!("tool change to {tool:?}"))?;
                 (self.oriented, self.bored) = (false, Bored::default());
-                let c = (self.mode == SpindleMode::CAxis && self.c_known).then_some(self.c);
-                let tip = self.tip;
-                self.on_machine(|lathe, stock, made, cancel| {
-                    let before = before.as_deref().map(|t| (t, from));
-                    lathe.change(before, tool, tip, c, stock, made, cancel)
-                })
-                .map_err(|e| format!("tool change to {tool:?}: {e}"))
+                let before = before.map(|t| (t, from));
+                let first = before.is_none();
+                self.changed(before, tool, false)
+                    .map_err(|e| format!("tool change to {tool:?}: {e}"))?;
+                if first && let Some(last) = self.job.operations.last() {
+                    // Run again for the next part, the first change finds
+                    // the turret where the program put its last tool away,
+                    // and a new bar in the chuck: the one that is there now.
+                    let [r, z] = self.job.turning.initial_position_mm;
+                    let last = (last.tool().to_string(), [r, 0., z]);
+                    self.changed(Some(last), tool, true).map_err(|e| {
+                        format!(
+                            "run again for the next part, the first tool change, to {tool:?}: {e}"
+                        )
+                    })?;
+                }
+                Ok(())
             }
             Event::SpindleOrient { .. } => {
                 if self.live().is_none()
@@ -679,6 +692,165 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                 "a mill-turn program has no place for {other:?} here"
             )),
         }
+    }
+
+    /// The change to `tool`, from where it finds the machine to where the
+    /// program takes the tool on to by rapid, which is where the tip now is.
+    /// `before`: the tool before it and where its tip was parked; none for
+    /// the program's first tool, which finds the machine where it was put.
+    /// `again`: that first change on a second run.
+    fn changed(
+        &mut self,
+        mut before: Option<(String, Vec3)>,
+        tool: &str,
+        again: bool,
+    ) -> Result<(), String> {
+        let position = match self.job.turning.tool_change {
+            TurnToolChange::MachinePosition { position_mm } => Some(position_mm),
+            _ => None,
+        };
+        if position.is_none()
+            && before
+                .as_ref()
+                .is_some_and(|b| b.0 == tool && b.1 == self.tip)
+        {
+            // The same tool, where it was.
+            return Ok(());
+        }
+        let mut way = None;
+        if let (Some(position), Some((old, at))) = (position, &before) {
+            // The control takes the old one to where it changes tools first,
+            // each axis at its own rate.
+            let off = self.job.offset(old)?;
+            let there = [position[0] + off[0], at[1], position[1] + off[1]];
+            let on_it = |e: String| {
+                format!(
+                    "{e} on the way to where the control changes tools: it takes {old:?} from radius {}, z {} to radius {}, z {} first, each axis at its own rate. Park the tools further from the work, or change them further from it",
+                    at[0], at[2], there[0], there[2]
+                )
+            };
+            let found = Found {
+                from: [at[0], at[2]],
+                within: None,
+            };
+            let places = found.region([there[0], there[2]]).map(|[r, z]| [z, r]);
+            self.shape_clear(&self.seen_along_y(old), &places, 0, true)
+                .map_err(on_it)?;
+            way = Some(there);
+        }
+        self.found_clear(before.as_ref(), tool, again)?;
+        let c = (!again && self.mode == SpindleMode::CAxis && self.c_known).then_some(self.c);
+        let tip = self.tip;
+        if let (Some(there), Some((old, at))) = (way, &mut before) {
+            let ends = [*at, there];
+            let spindle = c.map_or(WorkSpindle::Any, |c| WorkSpindle::At([c; 2]));
+            self.on_machine(|lathe, stock, made, cancel| {
+                lathe.leave(old, ends, spindle, stock, made, cancel)
+            })
+            .map_err(|e| format!("on the way to the change's machine position: {e}"))?;
+            *at = there;
+        }
+        self.on_machine(|lathe, stock, made, cancel| {
+            let before = before.as_ref().map(|(t, at)| (t.as_str(), *at));
+            lathe.change(
+                before,
+                tool,
+                tip,
+                c,
+                way.is_some(),
+                again,
+                stock,
+                made,
+                cancel,
+            )
+        })
+    }
+    /// A tool, turning or live, as convex pieces seen along Y, (z, r) about
+    /// its tip.
+    fn seen_along_y(&self, tool: &str) -> Vec<Vec<[f64; 2]>> {
+        if let Some(k) = self.job.live_tools.iter().position(|t| t.tool.id == tool) {
+            let live = &self.live_tools[k];
+            return (live.pieces.iter())
+                .map(|p| p.along_y(live.station))
+                .collect();
+        }
+        (self.lathe_tools.iter())
+            .find(|t| t.id == tool)
+            .map(|t| t.pieces.clone())
+            .unwrap_or_default()
+    }
+    /// The new tool from where the change finds its tip to where the program
+    /// takes it, clear of the turned body, the chuck and the bodies about the
+    /// spindle, as a lathe setup's is (`TurnToolChange::finds`, and
+    /// `regroup_region` for why the region holds every way there).
+    ///
+    /// All of these are solids of revolution about the spindle: a point of
+    /// the tool inside one of radius R has |x| <= R, wherever its Y is. The
+    /// tool is held to them by its shape seen along Y, so what is clear is
+    /// clear whatever a lathe's Y axis is off by after the change.
+    fn found_clear(
+        &self,
+        before: Option<&(String, Vec3)>,
+        tool: &str,
+        again: bool,
+    ) -> Result<(), String> {
+        let job = self.job;
+        let change = &job.turning.tool_change;
+        let at = match (before, change) {
+            (Some((_, at)), _) => *at,
+            // Its own place whatever was there before.
+            (None, TurnToolChange::MachinePosition { .. }) => self.tip,
+            (None, _) => return Ok(()),
+        };
+        let old = before.map_or(tool, |b| b.0.as_str());
+        let from = [at[0], at[2]];
+        let found = match change {
+            TurnToolChange::MachinePosition { .. } => None,
+            // The same one stands where it stood.
+            _ => (old == tool).then_some(Found { from, within: None }),
+        };
+        let found = match found {
+            Some(found) => found,
+            None => match change.finds(from, || job.offset(old), || job.offset(tool))? {
+                Some(found) => found,
+                None => return Ok(()),
+            },
+        };
+        let to = [self.tip[0], self.tip[2]];
+        let places = found.region(to).map(|[r, z]| [z, r]);
+        let seen = self.seen_along_y(tool);
+        let Err(what) = self.shape_clear(&seen, &places, 0, true) else {
+            return Ok(());
+        };
+        let far = if again {
+            "initial_position_mm"
+        } else if job.tool_change_position_mm.is_some() {
+            "tool_change_position_mm"
+        } else {
+            "initial_position_mm, or a tool_change_position_mm of its own"
+        };
+        Err(match change {
+            TurnToolChange::MachinePosition {
+                position_mm: [r, z],
+            } => format!(
+                "{what} on its way from where the control changes tools. The change takes the turret to radius {r}, z {z}, so the tip is then at radius {}, z {}, and the program goes on to radius {}, z {} by rapid. Change tools further from the work, or {}",
+                found.from[0],
+                found.from[1],
+                to[0],
+                to[1],
+                found.fix()
+            ),
+            _ => format!(
+                "{what} on its way to where the program takes it. The turret turns where {old:?} was parked (radius {}, z {}), so the tip of {tool:?} is then {}, and the program goes on to radius {}, z {} by rapid. The whole tool is checked everywhere between, against the {}, the chuck and the declared bodies. Park the tools further from the work ({far}), or {}",
+                at[0],
+                at[2],
+                found.place(),
+                to[0],
+                to[1],
+                if again { "new bar" } else { "stock" },
+                found.fix()
+            ),
+        })
     }
 
     fn number(&mut self, id: u64) -> Result<(), String> {
@@ -812,12 +984,25 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                 ]
             }
         };
+        self.shape_clear(&tool.pieces, &places, first, stock)
+            .map_err(|e| format!("{e} moving to radius {:.3}, z {:.3}", end[0], end[2]))
+    }
+    /// A tool's convex pieces, (z, r) about its tip, clear of the bodies
+    /// about the spindle from the `first` on and (`stock`) of the turned
+    /// body, with the tip anywhere in the hull of `places`, (z, r).
+    fn shape_clear(
+        &self,
+        pieces: &[Vec<[f64; 2]>],
+        places: &[[f64; 2]],
+        first: usize,
+        stock: bool,
+    ) -> Result<(), String> {
         let tops = if stock {
             self.turned.outer_top()
         } else {
             vec![]
         };
-        for piece in &tool.pieces {
+        for piece in pieces {
             let swept = hull(
                 places
                     .iter()
@@ -835,17 +1020,11 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                     } else {
                         body.z[0]
                     };
-                    return Err(format!(
-                        "the tool would touch {} near z {at:.3} moving to radius {:.3}, z {:.3}",
-                        body.name, end[0], end[2]
-                    ));
+                    return Err(format!("the tool would touch {} near z {at:.3}", body.name));
                 }
             }
             if let Some([z, ..]) = tops.iter().find(|t| t[2] > 0. && meets([t[0], t[1]], t[2])) {
-                return Err(format!(
-                    "the tool would touch the stock near z {z:.3} moving to radius {:.3}, z {:.3}",
-                    end[0], end[2]
-                ));
+                return Err(format!("the tool would touch the stock near z {z:.3}"));
             }
         }
         Ok(())
