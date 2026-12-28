@@ -25,9 +25,10 @@ Program shape:
 G61: "Rapid and interpolated moves will decelerate to an exact stop before another block is processed" (p. 328).
 Without it the control may round a corner by up to Setting 85, 0.05 in as delivered (p. 452), on a path checked as it is
 written (docs/haas-lathe-post.md, Exact stop). It is said once: "A modal G-code stays in effect until the end of the
-program or until you command another G-code from the same group" (Haas, What are G-codes), and its group, 15, holds only
-G64, which this post does not write. G112 and G113 are group 4, G107 group 0, G32 and the cycles others again, and no M
-code of the live tools or the C axis is said to touch it. The decoder reads no move before it and refuses G64.
+program or until you command another G-code from the same group" (p. 303), and its group, 15, holds only G64 besides
+(p. 299, 328), which this post does not write. G112 and G113 are group 04, G107 group 00, G98 and G99 group 10, G32
+group 01, G95, G186, G195 and G196 group 09, G17 and G18 group 02 (p. 298-302), and no M code of the live tools or the
+C axis is said to touch it. The decoder reads no move before it and refuses G64.
 
 What the manual rules out, and the post or the planner refuses:
 - a path across the spindle's centre line in G112: "Tool paths should never cross the spindle centerline ... Cuts that

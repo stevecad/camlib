@@ -5,6 +5,7 @@ posting and the decoded program all start each tool from that point."""
 
 import hashlib
 import math
+from types import SimpleNamespace
 import unittest
 from dataclasses import replace
 
@@ -428,6 +429,19 @@ def within(bound=BOUND, start=FAR, **changes):
     return two_tools(TurnToolChange.carriage_kept(tip_within_mm=bound), **values)
 
 
+# The same work with the turning tool's facing said again at its end: the last
+# tool put away is then the first one, a second run finds it at the start
+# position, and only the change to the blade is left to ask about.
+FIRST_TOOL_LAST = (
+    camlib.TurnFace("face", "cnmg", 0, feed_mm_rev=0.15, rpm=1000),
+    camlib.TurnRough("rough", "cnmg", feed_mm_rev=0.25, rpm=1000),
+    camlib.TurnGroove("groove", "groove2", -25, -28, 12, peck_mm=1, feed_mm_rev=0.05, rpm=800),
+    camlib.TurnFace("face_again", "cnmg", 0, feed_mm_rev=0.15, rpm=1000),
+)
+# What the refusal of a second run's first tool says.
+AGAIN = 'face: run again for the next part, the program\'s first tool "cnmg" is not clear on its way to the start'
+
+
 def bounded(module, plan, bound=BOUND, **settings):
     """The post's machine for a tool post that states only its bound."""
     return machine(module, plan, mode="preserve_carriage", tool_change_tip_within_mm=bound, **settings)
@@ -505,7 +519,7 @@ class LatheToolChangeWithinABoundTest(unittest.TestCase):
         kept = two_tools(None, tools=bare_tools(), initial_position_mm=close).plan()
         for module, post, decoder in posts():
             self.assertIn("T0202", nc(kept, machine(module, kept), post, decoder))
-        lathe = within(start=close)
+        lathe = within(start=close, operations=FIRST_TOOL_LAST)
         expected = (
             'groove: the tool change from "cnmg" to "groove2" is not clear: .*'
             r"within radius ±30 mm, z ±40 mm \(tip_within_mm\) of where the tool before it stopped "
@@ -527,6 +541,38 @@ class LatheToolChangeWithinABoundTest(unittest.TestCase):
         # A smaller bound, if it is true of the tool post, is the other fix.
         within(bound=(5, 10), start=close).plan()
 
+    def test_the_first_tool_is_checked_where_a_second_run_finds_it(self):
+        # The run before put the blade away at the start position, and T0101
+        # keeps the carriage there: the turning tool is anywhere in the same
+        # box as the program starts again, before a bar nobody has faced.
+        lathe = within(start=(30, 20))
+        with self.assertRaisesRegex(
+            Exception,
+            AGAIN + r'.* The run before put "groove2" away at the start position \(radius 30, z 20\).*'
+            r"within radius ±30 mm, z ±40 mm \(tip_within_mm\) of there.*against the new bar.*smaller tip_within_mm",
+        ):
+            lathe.plan()
+        header = lathe.job.compile().setup("lathe").program_header()
+        for module, post, decoder in posts():
+            m = bounded(module, SimpleNamespace(program=header))
+            with self.assertRaisesRegex(Exception, "run again for the next part"):
+                lathe.job.post_nc("lathe", machine=m, post=post, decoder=decoder, accept={"unchecked_machine"})
+        # One tool alone is put away where it starts.
+        within(start=(30, 20), operations=FIRST_TOOL_LAST[:2]).plan()
+
+        # With each tool's offset the place is known: a blade 50 mm shorter
+        # toward the chuck leaves the turning tool's tip beside the bar, at
+        # (30, 20) - (-25, 10) + (-25, -40) = (30, -30); 12 mm shorter toward
+        # the axis too, at (18, -30), in it.
+        two_tools(TurnToolChange.carriage_kept(), blade=(-25.0, 10.0)).plan()
+        with self.assertRaisesRegex(
+            Exception,
+            AGAIN + r".*at radius 18, z -30, by the difference of the two tools' carriage_to_tip_mm.*check the tools'",
+        ):
+            two_tools(TurnToolChange.carriage_kept(), blade=(-13.0, 10.0)).plan()
+        # A turret that brings each tool to the start does so again.
+        two_tools(None, blade=(-13.0, 10.0)).plan()
+
     def test_the_chuck_and_the_jaws_inside_the_box_are_refused(self):
         # The start at radius 60, z 30. A bound of 85 mm along z reaches
         # z -55, behind the chuck face (z -50); the radius stays 30..90,
@@ -537,6 +583,8 @@ class LatheToolChangeWithinABoundTest(unittest.TestCase):
             'tool change from "cnmg" to "groove2" is not clear: the tool would reach the chuck '
             r"\(z below -50.000\)\. .*z ±85 mm.*start position \(radius 60, z 30\)",
         ):
+            within(bound=(30, 85), start=(60, 30), operations=FIRST_TOOL_LAST).plan()
+        with self.assertRaisesRegex(Exception, AGAIN + ".*: the tool would reach the chuck"):
             within(bound=(30, 85), start=(60, 30)).plan()
         # With a grip the jaws hold the bar behind a chuck face further
         # forward: a bound that cleared the bare chuck reaches them.
@@ -553,7 +601,7 @@ class LatheToolChangeWithinABoundTest(unittest.TestCase):
             r"is not clear: the tool would reach the chuck \(z below -44.000\): its jaws hold the work over the "
             "16 mm behind that face.*tip_within_mm",
         ):
-            within(bound=(30, 76), start=(60, 30), **jaws).plan()
+            within(bound=(30, 76), start=(60, 30), **{**jaws, "operations": FIRST_TOOL_LAST}).plan()
 
     def test_a_program_whose_block_after_the_t_word_is_not_the_regroup_is_refused(self):
         plan = within().plan()
@@ -618,14 +666,17 @@ class LatheToolChangeWithinABoundTest(unittest.TestCase):
         # check does not rest on the planner's.
         from camlib.posted import PostedRun
 
+        # (The program's first tool, on a second run, is the first the larger
+        # bound catches. src/turning/ops.rs asks the replay about the change
+        # to the blade alone.)
         plan = within().plan()
         wide = within(bound=(60, 90))
-        with self.assertRaisesRegex(Exception, 'tool change from "cnmg" to "groove2" is not clear'):
+        with self.assertRaisesRegex(Exception, AGAIN):
             wide.plan()
         config = wide.job.compile().setup("lathe").config
         for module, post, decoder in posts():
             m = bounded(module, plan, bound=(60.0, 90.0))
-            with self.assertRaisesRegex(Exception, 'tool change from "cnmg" to "groove2" is not clear'):
+            with self.assertRaisesRegex(Exception, AGAIN + ".*the tool change as the posted program was read back"):
                 with PostedRun(
                     replace(plan.program, revision=config["revision"]),
                     machine=m,
@@ -785,7 +836,7 @@ class LatheToolChangeTipTravelTest(unittest.TestCase):
             self.assertEqual(text, nc(plan, bounded(module, plan), post, decoder).splitlines())
             # Existing collision refusals still fire with their own messages when
             # tip_travel_mm covers the box.
-            close = within(start=(30, 20))
+            close = within(start=(30, 20), operations=FIRST_TOOL_LAST)
             with self.assertRaisesRegex(Exception, 'tool change from "cnmg" to "groove2" is not clear'):
                 close.job.post_nc(
                     "lathe",
@@ -1035,19 +1086,61 @@ class BoundedToolChangeAtTheOutputResolutionTest(unittest.TestCase):
                 k = next(i for i, e in enumerate(motions) if e.tool == "groove2")
                 self.assertEqual(tuple(motions[k].curve.start), tuple(changes[1].position_after_mm))
                 self.assertEqual(tuple(motions[k - 1].curve.end), tuple(changes[1].position_after_mm))
+                # The first tool's rapid goes to the same place, and the
+                # program is read as starting there: a second run does.
+                self.assertEqual(text[text.index("T0101") + 1], text[i + 1])
+                self.assertEqual(tuple(changes[0].position_after_mm), tuple(changes[1].position_after_mm))
+                self.assertEqual(tuple(motions[0].curve.start), tuple(changes[0].position_after_mm))
 
     def test_a_start_whose_written_point_takes_the_box_into_the_work_is_refused_naming_it(self):
         # A bound of 40.0005 mm along z from z 39.998: the plan's box ends
         # 0.0025 mm in front of the faced end, within the setup's 0.003 mm.
         # Written in inch the start is z 39.99738, and the box reaches past
         # that tolerance into the work: refused, before any program.
+        # (The bar's end is the face already, so that the program's first tool,
+        # which a second run finds before a new bar, has the same room.)
         bound, start = (30.0, 40.0005), (35.0, 39.998)
-        lathe = within(bound=bound, start=start, tolerance_mm=0.003)
+
+        def blade(id):
+            return tool(id, camlib.GrooveInsert(2, 22), nose_radius_mm=0.2, width_mm=2, length_mm=60)
+
+        feed = dict(feed_mm_rev=0.05, rpm=800)
+        operations = (
+            camlib.TurnGroove("groove", "groove1", -25, -28, 12, peck_mm=1, **feed),
+            camlib.TurnGroove("second", "groove2", -10, -14, 12, peck_mm=1, **feed),
+            camlib.TurnPartOff("part", "groove1", -40, **feed),
+        )
+        # The change to the second blade; and, where that one is put away
+        # last, the first one on a second run.
+        for count, refused in (
+            (
+                3,
+                r'second: the tool change from "groove1" to "groove2" is not clear.* \(the tool change as the posted '
+                r"program was read back: the tool before it stopped at radius 34\.99993, z 39\.99738 and the regroup "
+                r"rapid goes to radius 34\.99993, z 39\.99738, as written\)",
+            ),
+            (
+                2,
+                r'groove: run again for the next part, the program\'s first tool "groove1" is not clear.* \(the tool '
+                r"change as the posted program was read back: the start position is radius 34\.99993, z 39\.99738, as "
+                r"written\)",
+            ),
+        ):
+            with self.subTest(operations=count):
+                self.refused_as_written(bound, start, blade, operations[:count], refused)
+
+    def refused_as_written(self, bound, start, blade, operations, refused):
+        lathe = within(
+            bound=bound,
+            start=start,
+            tolerance_mm=0.003,
+            stock=camlib.TurnStockSpec(-60, 0, 20),
+            tools=(camlib.TurnToolSetting(blade("groove1"), 1, 1), camlib.TurnToolSetting(blade("groove2"), 2, 2)),
+            operations=operations,
+        )
         plan = lathe.plan()
         expected = (
-            r'the tool change from "cnmg" to "groove2" is not clear.* \(the tool change as the posted program was '
-            r"read back: the tool before it stopped at radius 34\.99993, z 39\.99738 and the regroup rapid goes to "
-            r"radius 34\.99993, z 39\.99738, as written\)\. The setup's start position, radius 35, z 39\.998 mm "
+            refused + r"\. The setup's start position, radius 35, z 39\.998 mm "
             r"\(initial_position_mm\), is not on the output resolution of 0\.0001 inch \(the machine's decimals=4, "
             r"X as a diameter\).*Give a start position the output writes exactly \(a radius on a 0\.00127 mm step "
             r"and a z on a 0\.00254 mm step\), or start further from the work$"

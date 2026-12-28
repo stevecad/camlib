@@ -2639,7 +2639,8 @@ class RotaryPostEngine(PostEngine):
         if not covered:
             self._ready(c.start)
             self._at_setup_axis()
-            self._come_down(c.end)
+            # An arc in an upright plane may dip below both its ends.
+            self._come_down(c.end if getattr(c, 'plane', 'xy') == 'xy' else None)
         self._plan_at = tuple(c.end)
         rapid = motion.kind in ('rapid', 'shift') and motion.feed_mm_min is None
         if rapid and not covered and m.traverse_feed_mm_min is not None:
@@ -2729,10 +2730,10 @@ class RotaryPostEngine(PostEngine):
             self._rows.append(row)
 
     def _come_down(self, end=None, row=None):
-        """Before the tool first comes down, on its way to ``end`` (setup coordinates; None: a probing cycle), X and Y
-        are named at the height it stands at (PostProcessor._come_down): run again, a program that does not begin with
-        machine positions (G53) finds the machine where the last run left it. The block goes into ``row``, or one of
-        its own."""
+        """Before the tool first comes down, on its way to ``end`` (setup coordinates; None: a probing cycle, or an arc
+        that may dip), X and Y are named at the height it stands at (PostProcessor._come_down): run again, a program
+        that does not begin with machine positions (G53) finds the machine where the last run left it. The block goes
+        into ``row``, or one of its own."""
         post, d = self.post, self.decoder
         if not self._starts or d.tip is None:
             return
@@ -3220,7 +3221,9 @@ class RotaryPostEngine(PostEngine):
         d = self.decoder
         self._ready(blocks[0].motion.curve.start)
         self._check_start(blocks[0])
-        self._come_down(blocks[0].motion.curve.end)
+        # The blocks of a run are written together: down is where the lowest of them ends.
+        along = d.setup_axis()
+        self._come_down(min((b.motion.curve.end for b in blocks), key=lambda p: _dot(p, along)))
         held = [
             j.word
             for i, j in enumerate(self.kin.joints)

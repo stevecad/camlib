@@ -660,7 +660,7 @@ impl IntentChecker {
         let beam = header
             .tools
             .iter()
-            .any(|t| t.cutter.shape == crate::tool::CutterShape::Beam);
+            .any(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam { .. }));
         let mut descent = match &settings.rotary {
             Some(_) => None,
             None => FirstDescent::new(&settings.definition, &settings.work_to_machine, beam),

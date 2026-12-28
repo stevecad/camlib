@@ -6,7 +6,9 @@ says and nothing else, and leaves them there at the end. The second run must do 
 from dataclasses import replace
 import json
 import math
+from pathlib import Path
 import re
+import sys
 from types import SimpleNamespace
 import unittest
 
@@ -16,12 +18,21 @@ from camlib.motion import Line, Motion, Program, Spindle, ToolChange, WorkFrame,
 from camlib.multiaxis_post import RotaryGCodePost, post_setups
 from camlib.post import GCodeDialect, GCodePost, Machine, NativeGCodeDecoder, PostEngine, RotarySetup, ToolSetting
 import test_haas_lathe_post as haas_lathe
+import test_probing as probing
 from test_drill_cycles import example
 from test_grbl_post import ROUTER
 from test_machine import model
 from test_rotary_posts import one_axis, lathe_or_mill, program as rotary_program, cutting, words as rotary_words
 from test_simulation import tool
+from test_tapping import posted_text
 from test_turning_tool_change import machine as lathe_machine, posts as lathe_posts
+
+# (It imports the 808D's post, which it is made from.)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
+try:
+    import siemens828d_post
+finally:
+    sys.path.pop(0)
 
 START = (5.0, 0.0, 50.0)
 OEM = dict(tool_change="M6", spindle_cw="M3", spindle_ccw="M4", spindle_off="M5", coolant_off="M9", flood="M8")
@@ -159,6 +170,17 @@ def controls(p):
         **without(("max_tool_number", "max_length_register", "flood"), **COMMON),
     )
     yield "Siemens 808D", siemens, m.Siemens808DPost, m.Siemens808DDecoder, (0, 0, 0)
+    m = siemens828d_post
+    siemens = m.define_828d_machine(
+        "828D",
+        t,
+        compressor=True,
+        tool_change="m6",
+        coolant_codes={"off": "M9", "flood": "M8"},
+        work_to_machine=zero,
+        **without(("max_tool_number", "max_length_register", "flood"), **COMMON),
+    )
+    yield "Siemens 828D", siemens, m.Siemens828DPost, m.Siemens828DDecoder, (0, 0, 0)
     m = example("siemens808d_iso_post")
     iso = m.define_machine(
         "808D ISO",
@@ -304,6 +326,36 @@ class MillSecondRunTest(unittest.TestCase):
         self.assertEqual(after(text, "M3 S6000", 2), ["G0 X0.3937 Y0.7874", "G0 X0.3937 Y0.7874 Z0.1181"])
         first = run(text, (10.0, 20.0, 50.0), scale=25.4)
         self.assertEqual([b[:2] for _, b in down(run(text, first[-1][1], scale=25.4))], [b[:2] for _, b in down(first)])
+
+    def test_a_turned_work_offset_is_asked_where_the_tool_comes_down(self):
+        # The work stands at 45 degrees on the table, so each word takes both machine axes along. Where the program
+        # starts, machine X could pass the end of its travel; where it first comes down, after a way along work X
+        # alone, it could not: Y is named there, whichever formatter writes the way.
+        p = holes(places=((60.0, 0.0), (40.0, 30.0)))
+        _, machine, *_ = next(controls(p))
+        c = math.sqrt(0.5)
+        turned = replace(machine, work_to_machine=WorkFrame(x=(c, c, 0), y=(-c, c, 0)))
+        turned = with_travel(p, turned, x=(5 * c, 200))
+        text, premises = posted(p, turned)
+        self.assertEqual(premises, ())
+        self.assertEqual(after(text, "M3 S6000", 3), ["G0 X60", "G0 Y0", "G0 X60 Y0 Z3"])
+
+    def test_a_probe_is_sent_over_before_it_comes_down(self):
+        # The first corner is probed from right below the start: the cycle's own first block goes down.
+        start = (5.0, -7.0, 20.0)
+        j = probing.job(probing.corner())
+        j = replace(j, setups=(replace(j.setups[0], initial_position_mm=start),))
+        header = j.compile().setup("top").program_header()
+        bare = probing.g38(j)
+        machine = with_travel(header, bare)
+        nc = posted_text(j, machine)
+        down = nc.index("G38.3 Z5 F1000")
+        self.assertEqual(nc[down - 1], "G0 X5 Y-7")
+        blind = type("Blind", (GCodePost,), dict(names_start=False))
+        with self.assertRaisesRegex(Exception, "no block before has named X and Y"):
+            posted_text(j, machine, blind, NativeGCodeDecoder)
+        # As it was, with no travel declared.
+        self.assertEqual(posted_text(j, bare), [line for i, line in enumerate(nc) if i != down - 1])
 
     def test_the_rust_posts_write_the_same(self):
         p = holes()

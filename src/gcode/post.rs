@@ -798,10 +798,10 @@ impl DefaultPost {
     /// place, X and Z go to the start by their words. Run again for the next
     /// part, the change finds the turret where the last run parked it, with
     /// the last tool's tip at the start: the first tool's is off it by the
-    /// difference of the two offsets. Both axes go in one block: the declared
-    /// start is where tools are changed, clear for the turret to index, and
-    /// whatever the axes' rates the tip stays between where the change left it
-    /// and that start.
+    /// difference of the two offsets. Both axes go in one block: whatever
+    /// their rates the tip stays in the rectangle between where the change
+    /// left it and the start, over which the setup's run checks the tool
+    /// against the new bar (`TurningJob::run_again`).
     fn first_lathe_tool(&mut self, position: Vec3) -> Result<(), String> {
         if self.lathe_tool_mounted {
             return Ok(());

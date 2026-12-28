@@ -87,9 +87,11 @@ After the program's first `T<tt><oo>`, whichever row it is, comes the rapid of
 X and Z to the job's start position (`T0101`, then `G0 X60. Z20.`). camlib
 starts a program with its first tool there. Run again for the next part, that
 is only so once the tool is brought there: `T0101` finds the turret where the
-last tool was put away, and the first tool's tip is off the start by the
-difference of the two offsets. That rapid is not checked against the new bar:
-start where the first tool, too, clears it from anywhere the offsets can put it.
+last tool was put away, and with no axis moving (the second and third row) the
+first tool's tip is off the start by the difference of the two offsets. The first
+tool is checked over that way against the new bar, by its stated offset or within
+the bound, and a start too close is refused
+([The first tool on the next part](operations.md#the-first-tool-on-the-next-part)).
 
 With `tool_change_tip_within_mm` each later `T<tt><oo>` is followed by the same
 rapid (`T0202`, then `G0 X120. Z80.`). These are the only rapids here that may

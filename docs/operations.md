@@ -5918,15 +5918,37 @@ read back, and the refusal names the setup's start position, where the
 program writes it and the output resolution: give a start the output writes
 exactly (on the grid of its decimals), or one further from the work.
 
-The program's first tool starts with its point at the start position. Its `T`
-word is followed by the same rapid, on every lathe and in every mode: run again
-for the next part, the change finds the turret where the last run left it
-([Before the tool first comes down](posts.md#before-the-tool-first-comes-down)).
-There is no tool before it in the plan, so no box is checked for it: start where
-it, too, clears a new bar from anywhere the offsets can put it. Tools may still declare `carriage_to_tip_mm` (they are not read);
+Tools may still declare `carriage_to_tip_mm` (they are not read);
 two declared offsets further apart than the bound are refused, since the
 bound is then false. Without `tip_within_mm`, `carriage_kept()` is the
 exact form above and nothing about it changes.
+
+#### The first tool on the next part
+
+The program's first tool starts with its point at the start position. Its `T`
+word is followed by the rapid of X and Z there too, on every lathe and in every
+mode ([Before the tool first comes down](posts.md#before-the-tool-first-comes-down)):
+run again for the next part, the change finds the carriage where the last run
+left it, with the last tool's point at the start position.
+
+Where the change moves no axis (`carriage_kept`, in either form) the first tool's
+point is then off the start position by the difference of the two tools' offsets.
+It is checked there like every later tool's, insert and holder, but against the
+stock as the setup declares it, which is the new bar, and before anything else is
+planned:
+
+- with `carriage_kept()`, from the one point the two `carriage_to_tip_mm` give, over
+  the rectangle to the start position (`G0` runs each axis at its own rate);
+- with `tip_within_mm`, over the whole box about the start position.
+
+A setup whose first tool is not clear there is refused, naming both tools and the
+start position. The replay of the posted program asks it again, from the start
+position as the program writes it.
+
+Nothing is asked where nothing differs: a program that ends with the tool it began
+with, a tool change that brings every tool to the start position (`tip_kept`) or the
+carriage to its own (`machine_position`). The very first run begins wherever the
+machine stands: bring it clear of the work first.
 
 The seat's angles are the holder catalogue's, with its signs: a negative
 P-clamp holder is `TurningSeat(-6, -6)`. Negative rake tilts the face up away

@@ -46,6 +46,20 @@ fn stand_on_words(machine: &Machine, mut point: Vec3) -> Result<Vec3, String> {
     Ok(point)
 }
 
+/// `GCodeDecoder.stand_where_written`: where a lathe's program starts whose T
+/// words move no axis (`preserve_carriage`). Every tool, the first too, is
+/// brought to the start position by its words, X as the control reads it, so
+/// the start is where they put it (#424).
+fn stand_on_lathe_words(machine: &Machine, mut point: Vec3) -> Result<Vec3, String> {
+    let (unit, decimals) = (machine.unit(), machine.decimals as usize);
+    let x = if machine.dialect.x_diameter { 2. } else { 1. };
+    for (axis, scale) in [(0, x), (2, 1.)] {
+        let text = format!("{:.decimals$}", scale * point[axis] / unit);
+        point[axis] = text.parse::<f64>().map_err(|e| e.to_string())? * unit / scale;
+    }
+    Ok(point)
+}
+
 /// The source motion a block is read for (attribution only).
 #[derive(Clone)]
 pub struct Context {
@@ -293,10 +307,12 @@ impl Decoder {
             arc_word_mismatch_mm: d.arc_word_mismatch_mm,
         })?;
         Ok(Self {
-            position: if beam_tools.is_empty() {
-                initial_position
-            } else {
+            position: if !beam_tools.is_empty() {
                 stand_on_words(machine, initial_position)?
+            } else if d.is_lathe() && machine.tool_change_position_mode == "preserve_carriage" {
+                stand_on_lathe_words(machine, initial_position)?
+            } else {
+                initial_position
             },
             start: initial_position,
             regroup: None,
@@ -1970,7 +1986,8 @@ impl Decoder {
             return Err("no tool change awaits its regroup rapid".into());
         };
         // The program starts where the plan does: its first tool stands
-        // there, and the words only say so.
+        // there, and the words only say so. Where the T word moves no axis
+        // that place is the words' own (`stand_on_lathe_words`).
         let target = if std::mem::take(&mut self.first_due) {
             self.regroup_at
         } else {

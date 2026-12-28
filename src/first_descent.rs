@@ -107,6 +107,16 @@ impl StartRoom {
         self.ways
             .map(|way| (0..3).all(|k| way[k] == 0. || inside(k)))
     }
+
+    /// Whether a move from `start` to `end` changes what the X word, and the
+    /// Y word, say.
+    fn commands(&self, start: Vec3, end: Vec3) -> [bool; 2] {
+        let f = &self.frame;
+        let by: Vec3 = std::array::from_fn(|k| end[k] - start[k]);
+        let went: Vec3 = std::array::from_fn(|k| f.x[k] * by[0] + f.y[k] * by[1] + f.z[k] * by[2]);
+        self.ways
+            .map(|way| (0..3).map(|k| way[k] * went[k]).sum::<f64>().abs() > 1e-9)
+    }
 }
 
 /// What a program rests on whose tool comes down over `axes` (0 X, 1 Y) no
@@ -157,6 +167,9 @@ pub struct FirstDescent {
     /// The letters of X and Y, and whether parentheses are comments.
     letters: [u8; 2],
     comments: bool,
+    /// The codes of a straight move, and the letter of its feed.
+    straight: Vec<String>,
+    feed: u8,
     named: [bool; 2],
     /// The greatest height the tool has stood at.
     stood: Option<f64>,
@@ -174,14 +187,28 @@ impl FirstDescent {
             return None;
         }
         let axes = dialect.get("axes")?.as_array()?;
-        let letter = |i: usize| -> Option<u8> {
-            let name = axes.get(i)?.as_str()?.as_bytes();
+        let one = |name: &Value| -> Option<u8> {
+            let name = name.as_str()?.as_bytes();
             (name.len() == 1).then(|| name[0].to_ascii_uppercase())
         };
+        let letter = |i: usize| one(axes.get(i)?);
+        let straight = dialect
+            .get("commands")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|c| {
+                let effect = c.get("effect").and_then(Value::as_str);
+                matches!(effect, Some("rapid" | "linear"))
+            })
+            .filter_map(|c| Some(c.get("code")?.as_str()?.to_ascii_uppercase()))
+            .collect();
         Some(Self {
             room: StartRoom::new(machine, Some(place))?,
             letters: [letter(0)?, letter(1)?],
             comments: dialect.get("parentheses_comments") == Some(&Value::Bool(true)),
+            straight,
+            feed: dialect.get("feed_word").and_then(one).unwrap_or(b'F'),
             named: [false; 2],
             stood: None,
         })
@@ -214,6 +241,18 @@ impl FirstDescent {
         }
     }
 
+    /// Whether a block is a straight move to X and Y alone.
+    fn goes_over(&self, line: &str) -> bool {
+        let line = line.to_ascii_uppercase();
+        let mut words = line.split_whitespace();
+        let code = words.next().unwrap_or_default();
+        self.straight.iter().any(|c| c == code)
+            && words.all(|w| {
+                let letter = w.as_bytes()[0];
+                self.letters.contains(&letter) || letter == self.feed
+            })
+    }
+
     /// One event's blocks and what they were read as. `Ok(true)` once the tool
     /// has come down: there is nothing more to follow.
     pub fn follow(
@@ -224,8 +263,15 @@ impl FirstDescent {
         tolerance_mm: f64,
     ) -> Result<bool, String> {
         let moves = actual.iter().any(|e| matches!(e, Event::Motion { .. }));
+        let probes = actual.iter().any(|e| matches!(e, Event::Probe { .. }));
         // A move's own block is its last: what it names, it names on the way.
-        let before = lines.len() - usize::from(moves && !lines.is_empty());
+        // A probing cycle's blocks are its moves, which come after them: only
+        // a block that goes over first names X and Y before they begin.
+        let before = if probes {
+            usize::from(lines.first().is_some_and(|l| self.goes_over(l)))
+        } else {
+            lines.len() - usize::from(moves && !lines.is_empty())
+        };
         self.name(&lines[..before], held);
         for event in actual {
             match event {
@@ -238,6 +284,14 @@ impl FirstDescent {
                         Curve::Arc { plane, .. } | Curve::Helix { plane, .. } if plane != Plane::Xy);
                     // The rounding of a word is no descent.
                     if stood - end[2] <= 2. * tolerance_mm && !dips {
+                        if lines.is_empty() {
+                            // A move of the cycle written before it, whose
+                            // block named the axes it moves.
+                            let went = self.room.commands(start, end);
+                            for (named, went) in self.named.iter_mut().zip(went) {
+                                *named |= went;
+                            }
+                        }
                         continue;
                     }
                     let may = self.room.may_name(start, 1e-6);
@@ -260,7 +314,7 @@ impl FirstDescent {
                 _ => {}
             }
         }
-        if before < lines.len() {
+        if before < lines.len() && !probes {
             self.name(&lines[before..], held.get(before..).unwrap_or(&[]));
         }
         Ok(false)
@@ -279,7 +333,8 @@ mod tests {
         json!({"machine": {
             "dialect": {
                 "axes": ["X", "Y", "Z"], "parentheses_comments": true, "x_diameter": false,
-                "tool_change": "m6", "commands": [],
+                "tool_change": "m6", "feed_word": "F",
+                "commands": [{"effect": "rapid", "code": "G0"}, {"effect": "linear", "code": "G1"}],
             },
             "crash_model": {
                 "axes": [
@@ -363,6 +418,56 @@ mod tests {
         // Where a word could leave the travel, the start is a premise.
         let edge = went([-100., 0., 50.], [-100., 0., 2.]);
         assert_eq!(follow(&[("G0 Y0\nG0 Z2", edge)]), Ok(true));
+    }
+
+    #[test]
+    fn a_probe_comes_down_only_over_an_x_and_y_named_before_its_cycle() {
+        use crate::probe::{Axis, ProbeCycle, ProbeFeature, ProbeResult};
+        let probe = Event::Probe {
+            cycle: ProbeCycle {
+                feature: ProbeFeature::Surface {
+                    start_mm: [9., 0., 5.],
+                    axis: Axis::X,
+                    surface_mm: 20.,
+                },
+                retract_z_mm: None,
+                search_mm: 2.,
+                result: ProbeResult::WorkOffset { number: 1 },
+                position_feed_mm_min: None,
+                measure_feed_mm_min: 100.,
+                return_feed_mm_min: 100.,
+            },
+            covers: 3,
+        };
+        // The cycle's blocks, then its moves, which write none.
+        let follow = |blocks: &str, moves: &[Event]| {
+            let mut descent =
+                FirstDescent::new(&definition(), &WorkFrame::identity(), false).unwrap();
+            let lines: Vec<String> = blocks.lines().map(String::from).collect();
+            assert_eq!(
+                descent.follow(&lines, &[], std::slice::from_ref(&probe), 0.01),
+                Ok(false)
+            );
+            moves
+                .iter()
+                .try_fold(false, |_, e| descent.follow(&[], &[], std::slice::from_ref(e), 0.01))
+        };
+        let macros = "G65 P9810 Z5. F1000.\nG65 P9811 X20. Y0. S1. Q2.";
+        let down = went([0., 0., 50.], [0., 0., 5.]);
+        // The macros' own words come after the way down.
+        let refused = follow(macros, std::slice::from_ref(&down)).unwrap_err();
+        assert!(refused.contains("named X and Y"), "{refused}");
+        for over in ["G0 X0 Y0", "G1 X0 Y0 F3000."] {
+            let named = format!("{over}\n{macros}");
+            assert_eq!(follow(&named, std::slice::from_ref(&down)), Ok(true));
+        }
+        // A cycle that goes along X first has named X, and not Y.
+        let along = [
+            went([0., 0., 50.], [9., 0., 50.]),
+            went([9., 0., 50.], [9., 0., 5.]),
+        ];
+        let refused = follow(macros, &along).unwrap_err();
+        assert!(refused.contains("named Y:"), "{refused}");
     }
 
     #[test]

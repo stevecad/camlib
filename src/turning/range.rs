@@ -3171,14 +3171,23 @@ impl RangeReplay {
         let mut shapes: Vec<Vec<P2>> = pieces.iter().map(|p| Self::swept(family, p)).collect();
         // A tool change that keeps the carriage within a stated bound: the
         // tool anywhere from its T word to where this move, its first, starts.
-        if let (Some(bound), Some((previous, old))) =
-            (self.job.tool_change.tip_within(), &self.last)
-            && *previous != motion.tool
-        {
+        // The program's first tool: from where a second run finds it.
+        let target = [start[0], start[2]];
+        let corners = match &self.last {
+            Some((previous, old)) if *previous != motion.tool => self
+                .job
+                .tool_change
+                .tip_within()
+                .map(|bound| regroup_region(*old, bound, target)),
+            Some(_) => None,
+            None => self
+                .job
+                .run_again(&motion.tool)?
+                .map(|again| again.region(target)),
+        };
+        if let Some(corners) = corners {
             let region = Piece {
-                points: regroup_region(*old, bound, [start[0], start[2]])
-                    .map(|c| place([c[0], 0., c[1]]))
-                    .to_vec(),
+                points: corners.map(|c| place([c[0], 0., c[1]])).to_vec(),
                 chords: vec![],
                 straight: false,
             };

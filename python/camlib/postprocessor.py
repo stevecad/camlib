@@ -2269,17 +2269,15 @@ class PostProcessor(_TransactionCopy):
         left = [i for i in left if not any(words[i] for words in named)]
         self.start_premise = _start_premise(left, self.position_mm, _start_room(self.machine)) if left else None
 
-    def names_start_due(self, position):
-        """Whether the block of ``_name_start`` is still to be written, with the program at ``position``: such a batch
-        goes through the Python hooks."""
-        if not getattr(self, '_starts', False):
-            return False
-        may = _may_name(_start_room(self.machine), position)
-        return any(m and not n for m, n in zip(may, self._named))
+    def names_start_due(self):
+        """Whether the block of ``_name_start`` may still have to be written: such a batch goes through the Python
+        hooks. (Whether a word is safe is asked where the tool comes down: on a turned work frame a move along one
+        work axis takes both machine axes with it.)"""
+        return getattr(self, '_starts', False) and not all(self._named) and _start_room(self.machine) is not None
 
     def follow_start(self, motions, position):
         """``_come_down`` for motion events (as dicts) the native formatter writes from ``position``: it writes no
-        block for the start, since none is due, and the program may rest on it."""
+        block for the start, since none is due (``names_start_due``), and the program may rest on it."""
         if not getattr(self, '_starts', False):
             return
         unit = 25.4 if self.machine.output_units == 'inch' else 1
@@ -2692,9 +2690,9 @@ class GCodePost(PostProcessor):
         """After the program's first tool is in place, X and Z go to the start by their words. Run again for the next
         part, the change finds the turret where the last run parked it, with the last tool's tip at the start: the
         first tool's is off it by the difference of the two offsets, and the plan's first moves, one axis at a time,
-        would run at whatever the other axis then is. Both axes go in one block: the declared start is where tools are
-        changed, clear for the turret to index, and whatever the axes' rates the tip stays between where the change
-        left it and that start."""
+        would run at whatever the other axis then is. Both axes go in one block: whatever their rates the tip stays in
+        the rectangle between where the change left it and the start, over which the setup's run checks the tool
+        against the new bar (``TurningJob::run_again`` in src/turning/ops.rs)."""
         if not getattr(self, '_lathe_tool_mounted', False):
             self._lathe_tool_mounted = True
             self._go_to_start(event)
@@ -3576,7 +3574,8 @@ class GCodeDecoder(_TransactionCopy):
             )
         change = self._regroup
         # (The program starts where the plan does: its first tool stands
-        # there, and the words only say so.)
+        # there, and the words only say so. Where the T word moves no axis
+        # that place is the words' own: stand_where_written.)
         self.position = target = tuple(self._regroup_at) if self._first_due else target
         self._regroup = None
         self._first_due = False
@@ -4152,6 +4151,15 @@ class GCodeDecoder(_TransactionCopy):
             return tuple(point)
         may = _may_name(_start_room(self.machine), point)
         return (*(self.word_place(i, point[i]) if may[i] else point[i] for i in (0, 1)), point[2])
+
+    def stand_where_written(self, point):
+        """Where a lathe's program starts whose T words move no axis (``preserve_carriage``): every tool, the first
+        too, is brought to the start position by its words, X as the control reads it, so the start is where they put
+        it (#424), and what each change is checked from."""
+        if not self._turns_work() or self.machine.tool_change_position_mode != 'preserve_carriage':
+            return tuple(point)
+        x = 2 if self.machine.dialect.x_diameter else 1
+        return (self.word_place(0, x * point[0]) / x, point[1], self.word_place(2, point[2]))
 
     def _motion(self, effect, values, context):
         d = self.machine.dialect
@@ -5404,6 +5412,8 @@ class PostEngine:
             decoder.position = decoder.stand_on_words(decoder.position)
         elif getattr(post, '_starts', False):
             decoder.position = decoder.stand_where_named(decoder.position)
+        else:
+            decoder.position = decoder.stand_where_written(decoder.position)
         definition = dict(
             machine=m.to_dict(),
             post=type(post).__module__ + '.' + type(post).__qualname__,
@@ -5512,7 +5522,7 @@ class PostEngine:
             )
             or decoder.rules is not decoder._compiled_rules
             # The block that names X and Y before the tool first comes down.
-            or post.names_start_due(decoder.position)
+            or post.names_start_due()
         ):
             return None
         native_post = self.__dict__.get('_native_default')
@@ -5650,8 +5660,8 @@ class PostEngine:
                 and not decoder.cycle_queue
                 and not getattr(post, '_pending_compensation', None)
                 and getattr(post, '_pending_beam_power', None) is None
-                # (The first tool change may have put the tool somewhere else.)
-                and not post.names_start_due(decoder.position)
+                # (The first descent may be over by now, or not.)
+                and not post.names_start_due()
             ):
                 decoder.validate_initialized()
                 if decoder.active is None or decoder.length is None or decoder.offset is None or decoder.tool_pending:

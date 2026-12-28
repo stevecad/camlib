@@ -1127,6 +1127,9 @@ class TurnToolChange:
       exact. camlib checks the new tool, insert and holder, everywhere in
       that box and on that rapid against the stock, the part and the chuck,
       and refuses the change if it is not clear. The bound is never assumed.
+      With the carriage kept, in either form, the first tool is checked the
+      same way where the program finds it when it is run again: off the start
+      position by its difference from the last tool, before a new bar.
     - ``TurnToolChange.machine_position(radius_mm, z_mm)``: the change
       brings the carriage reference to that position. New point = position +
       the new tool's ``carriage_to_tip_mm``; each tool is put away at its

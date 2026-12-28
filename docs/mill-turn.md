@@ -271,8 +271,9 @@ in [Multi-axis controllers](multi-axis-controllers.md). Five things to know:
 - Both posts write `G61`, so that every move is run to its programmed end: a
   Haas may otherwise round a corner by up to Setting 85, 0.05 in as delivered
   ([Exact stop](haas-lathe-post.md#exact-stop)), and LinuxCNC blends corners in
-  `G64`. On a Haas it stays in force through `G112`, `G107`, `G32` and the live
-  tools' cycles: only `G64` is in its modal group. On LinuxCNC it is said again
+  `G64`. On a Haas it stays in force through `G112`, `G107`, `G32`, `G98`/`G99` and
+  the live tools' cycles: only `G64` is in its modal group, 15 (lathe manual, p. 298-303).
+  On LinuxCNC it is said again
   after the configuration's own `to_c_axis` and `to_turning` blocks. The
   decoders refuse a program that moves without it.
 - In `G112` a Haas lathe reads X as a radius, elsewhere as a diameter.
