@@ -21,7 +21,7 @@
 use crate::{
     motion::Vec3,
     resources::check_memory,
-    stock::{CancelSignal, HeightBounds, Stock, StockSpec},
+    stock::{COARSEST_SWEEP_MM, CancelSignal, HeightBounds, Stock, StockSpec},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -51,9 +51,24 @@ struct Certain {
     /// How far apart the two solids' surfaces may be where the stock's surface
     /// is decided (a cut face is known to the sweep's guard on each side). It
     /// is used in one place only: a certain column that starts within this of
-    /// the grid's bottom plane counts as starting on it. The certain height
-    /// over it is still the certain solid's own.
+    /// the grid's bottom plane counts as starting on it (`stands_to`). The
+    /// certain height over it is still the certain solid's own.
     within_mm: f64,
+}
+/// The widest gap that is only a cut face's two bounds: the coarsest sweep's
+/// guard on each side of it, with room for rounding.
+const CUT_FACE_MM: f64 = 2.001 * COARSEST_SWEEP_MM;
+/// Room for the rounding of coordinates within ±1e6 mm by a turn.
+const TURNED_MM: f64 = 1e-9;
+/// How closely a surface is known: any distance, however large.
+fn known_within(mm: f64) -> Result<f64, String> {
+    if mm.is_finite() && mm >= 0. {
+        Ok(mm)
+    } else {
+        Err(format!(
+            "how closely a stock's surface is known must be a finite distance of 0 mm or more, not {mm}"
+        ))
+    }
 }
 #[derive(Debug)]
 struct MeshData {
@@ -187,12 +202,11 @@ impl StockMesh {
     }
     /// This mesh as the solid holding all the material that may be there, with
     /// the solid that certainly is (`certain`, inside it; `None`: nothing is).
-    /// `within_mm`: how closely a surface both of them show is known, at most
-    /// 1 mm (twice the sweep tolerance for a cut face).
+    /// `within_mm`: how closely a surface both of them show is known (twice the
+    /// sweep tolerance for a cut face). Any distance is safe: one wider than a
+    /// cut face's two bounds claims nothing over a gap at the bottom.
     pub fn with_certain(self, certain: Option<&StockMesh>, within_mm: f64) -> Result<Self, String> {
-        if !within_mm.is_finite() || !(0. ..=1.).contains(&within_mm) {
-            return Err("a stock mesh's certain solid is known within 0 to 1 mm".into());
-        }
+        let within_mm = known_within(within_mm)?;
         if let Some(solid) = certain {
             let ([lo, hi], [a, b]) = (solid.bounds(), self.bounds());
             // Two vertices turned by one rotation may round apart.
@@ -222,6 +236,19 @@ impl StockMesh {
             });
             (solid, c.within_mm)
         })
+    }
+    /// The highest a certain column may start and still count as standing on
+    /// the grid's bottom plane `base`. The bounds hold one height a cell, so a
+    /// gap under the column that is counted as filled is never seen again: that
+    /// is right for the two bounds of one cut face, and for nothing wider. A
+    /// solid known less closely than that counts only from the plane itself.
+    pub(crate) fn stands_to(&self, base: f64) -> f64 {
+        match &self.certain {
+            Some(c) if c.within_mm > 0. && c.within_mm <= CUT_FACE_MM => {
+                base + c.within_mm + TURNED_MM
+            }
+            _ => base,
+        }
     }
     /// A mesh given as separate triangles (vertices matched by exact
     /// coordinates).
@@ -276,7 +303,7 @@ impl StockMesh {
         let top = spec.max_mm[2];
         let possible = self.data.columns(spec, base, cancel)?;
         // From where a certain column counts as starting on the bottom plane.
-        let from = base + self.certain.as_ref().map_or(0., |c| c.within_mm);
+        let from = self.stands_to(base);
         let own = match &self.certain {
             Some(Certain {
                 solid: Some(solid), ..
@@ -331,6 +358,28 @@ struct Columns {
 impl MeshData {
     fn triangle(&self, t: usize) -> [Vec3; 3] {
         self.indices[t].map(|i| self.vertices[i as usize])
+    }
+    /// Little-endian bytes of the vertices and the indices.
+    fn bytes(&self) -> (Vec<u8>, Vec<u8>) {
+        (
+            self.vertices
+                .iter()
+                .flatten()
+                .flat_map(|c| c.to_le_bytes())
+                .collect(),
+            self.indices
+                .iter()
+                .flatten()
+                .flat_map(|i| i.to_le_bytes())
+                .collect(),
+        )
+    }
+    fn packed(&self) -> Packed {
+        let (vertices, indices) = self.bytes();
+        Packed {
+            vertices: to_base64(&vertices),
+            indices: to_base64(&indices),
+        }
     }
     /// The solid's facets over `spec`'s cells. A flat facet at or below
     /// `bottom` closes its columns from below.
@@ -402,29 +451,82 @@ impl MeshData {
     }
 }
 
-/// A certain solid as it is written beside its mesh: no triangles when nothing
-/// is certain.
-#[derive(Serialize)]
-struct CertainWire<'a> {
-    vertices: &'a [Vec3],
-    indices: &'a [[u32; 3]],
+/// A solid's geometry as a manifest carries a finished stock's: the
+/// little-endian bytes of its vertices and its triangles (`mesh_to_bytes`), each
+/// one base64 string (RFC 4648). A finely finished side has some five vertices
+/// and eleven triangles to a cell. As numbers they are several kilobytes a cell
+/// to every reader of the manifest; packed they are 0.35, and just as exact.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Packed {
+    vertices: String,
+    indices: String,
+}
+impl Packed {
+    fn solid(&self) -> Result<StockMesh, String> {
+        mesh_from_bytes(&from_base64(&self.vertices)?, &from_base64(&self.indices)?)
+    }
+}
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/// Base64 of bytes that come in threes, as a vertex's 24 and a triangle's 12 do:
+/// there is never any padding.
+fn to_base64(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() / 3 * 4);
+    for &[a, b, c] in bytes.as_chunks::<3>().0 {
+        let word = u32::from_be_bytes([0, a, b, c]);
+        for shift in [18, 12, 6, 0] {
+            text.push(char::from(BASE64[((word >> shift) & 63) as usize]));
+        }
+    }
+    text
+}
+fn from_base64(text: &str) -> Result<Vec<u8>, String> {
+    let wrong = || "a packed stock mesh is not base64".to_string();
+    let (fours, rest) = text.as_bytes().as_chunks::<4>();
+    if !rest.is_empty() {
+        return Err(wrong());
+    }
+    let mut out = Vec::with_capacity(fours.len() * 3);
+    for four in fours {
+        let mut word = 0u32;
+        for &b in four {
+            let digit = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return Err(wrong()),
+            };
+            word = (word << 6) | u32::from(digit);
+        }
+        out.extend_from_slice(&word.to_be_bytes()[1..]);
+    }
+    Ok(out)
+}
+
+/// A certain solid as it is written beside its mesh; no solid when nothing is
+/// certain.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CertainWire {
+    packed: Option<Packed>,
     within_mm: f64,
 }
 impl Serialize for StockMesh {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let fields = 2 + usize::from(self.certain.is_some());
-        let mut state = serializer.serialize_struct("StockMesh", fields)?;
-        state.serialize_field("vertices", &self.data.vertices)?;
-        state.serialize_field("indices", &self.data.indices)?;
+        let mut state = serializer.serialize_struct("StockMesh", 2)?;
         if let Some(c) = &self.certain {
-            let solid = c.solid.as_deref();
             let wire = CertainWire {
-                vertices: solid.map_or(&[][..], |s| s.vertices.as_slice()),
-                indices: solid.map_or(&[][..], |s| s.indices.as_slice()),
+                packed: c.solid.as_ref().map(|s| s.packed()),
                 within_mm: c.within_mm,
             };
+            state.serialize_field("packed", &self.data.packed())?;
             state.serialize_field("certain", &wire)?;
+        } else {
+            state.serialize_field("vertices", &self.data.vertices)?;
+            state.serialize_field("indices", &self.data.indices)?;
         }
         state.end()
     }
@@ -437,32 +539,27 @@ impl<'de> Deserialize<'de> for StockMesh {
             triangles: Option<Vec<[Vec3; 3]>>,
             vertices: Option<Vec<Vec3>>,
             indices: Option<Vec<[u32; 3]>>,
-            certain: Option<Inner>,
-        }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Inner {
-            vertices: Vec<Vec3>,
-            indices: Vec<[u32; 3]>,
-            within_mm: f64,
+            packed: Option<Packed>,
+            certain: Option<CertainWire>,
         }
         use serde::de::Error;
         let wire = Wire::deserialize(deserializer)?;
-        let mesh = match (wire.triangles, wire.vertices, wire.indices) {
-            (Some(triangles), None, None) => Self::from_triangles(&triangles),
-            (None, Some(vertices), Some(indices)) => Self::new(vertices, indices),
+        let mesh = match (wire.triangles, wire.vertices, wire.indices, wire.packed) {
+            (Some(triangles), None, None, None) => Self::from_triangles(&triangles),
+            (None, Some(vertices), Some(indices), None) => Self::new(vertices, indices),
+            (None, None, None, Some(packed)) => packed.solid(),
             _ => Err("a stock mesh needs triangles, or vertices and indices".into()),
         }
         .map_err(D::Error::custom)?;
-        let Some(inner) = wire.certain else {
+        let Some(certain) = wire.certain else {
             return Ok(mesh);
         };
-        let solid = if inner.vertices.is_empty() && inner.indices.is_empty() {
-            None
-        } else {
-            Some(Self::new(inner.vertices, inner.indices).map_err(D::Error::custom)?)
-        };
-        mesh.with_certain(solid.as_ref(), inner.within_mm)
+        let solid = certain
+            .packed
+            .map(|p| p.solid())
+            .transpose()
+            .map_err(D::Error::custom)?;
+        mesh.with_certain(solid.as_ref(), certain.within_mm)
             .map_err(D::Error::custom)
     }
 }
@@ -602,17 +699,18 @@ fn bounded_mesh(
     within: [f64; 2],
     cancel: &impl CancelSignal,
 ) -> Result<StockMesh, String> {
-    let certain = certain_mesh(spec, cells, within[0], cancel)?;
-    height_field_mesh(spec, cells, cancel)?
-        .with_certain(certain.as_ref(), within[0].max(within[1]))
+    let (bottom, cut) = (known_within(within[0])?, known_within(within[1])?);
+    let certain = certain_mesh(spec, cells, bottom, cancel)?;
+    height_field_mesh(spec, cells, cancel)?.with_certain(certain.as_ref(), bottom.max(cut))
 }
 
 /// The closed mesh of a height field's upper bounds (see
 /// [`Stock::finished_mesh`]). Neighbouring cells share their vertices exactly
 /// (no T-junctions), so the mesh passes [`StockMesh::new`]'s checks, and read
 /// back on the same grid it gives the same upper bounds. Cells of one height
-/// beside each other in a row are one face, so its size follows the shape of
-/// the stock and not the number of its cells.
+/// beside each other in a row are one face, up to [`FACE_CELLS`] of them, so
+/// flat stock is a small mesh. Where every cell has a height of its own (a
+/// finely finished surface) it is some 250 bytes a cell.
 pub fn height_field_mesh(
     spec: &StockSpec,
     cells: &[HeightBounds],
@@ -625,18 +723,16 @@ pub fn height_field_mesh(
 /// certainly there, inside [`height_field_mesh`]'s. `None` when none is.
 /// `bottom_within_mm`: how closely the stock's bottom is known. The columns
 /// start that much over it, so a face the stock before was turned over on
-/// isn't claimed to the last hair when it is turned back.
+/// isn't claimed to the last hair when it is turned back; a column no higher
+/// than that isn't claimed at all.
 pub fn certain_mesh(
     spec: &StockSpec,
     cells: &[HeightBounds],
     bottom_within_mm: f64,
     cancel: &impl CancelSignal,
 ) -> Result<Option<StockMesh>, String> {
-    if !(0. ..=1.).contains(&bottom_within_mm) {
-        return Err("a stock's bottom is known within 0 to 1 mm".into());
-    }
     let base = spec.min_mm[2];
-    let bottom = base + bottom_within_mm;
+    let bottom = base + known_within(bottom_within_mm)?;
     let solid: Vec<HeightBounds> = cells
         .iter()
         .map(|c| {
@@ -652,6 +748,11 @@ pub fn certain_mesh(
     }
     columns_mesh(spec, &solid, bottom, cancel).map(Some)
 }
+
+/// The most cells in a row that are one face. A mesh turned off its grid's
+/// axes is read cell by cell over each triangle's bounds, which for a long thin
+/// one are mostly beside it: the square of its length.
+const FACE_CELLS: usize = 64;
 
 /// The closed mesh of a solid column over each cell, from `bottom` up to the
 /// cell's upper bound; a cell at the grid's bottom plane has none. Every other
@@ -677,14 +778,16 @@ fn columns_mesh(
     if cells.iter().all(|c| c.upper_mm <= base) {
         return Err("the stock holds no material, so it has no mesh".into());
     }
-    // Where each row's height changes, its two ends included: between two of
-    // these its cells are one height.
+    // Where each row's height changes and every `FACE_CELLS`, its two ends
+    // included: between two of these its cells are one height.
     let breaks: Vec<Vec<usize>> = (0..ny)
         .map(|j| {
             (0..=nx)
                 .filter(|&i| {
                     let (i, j) = (i as isize, j as isize);
-                    i == 0 || i == nx as isize || height(i - 1, j) != height(i, j)
+                    i == nx as isize
+                        || i % FACE_CELLS as isize == 0
+                        || height(i - 1, j) != height(i, j)
                 })
                 .collect()
         })
@@ -991,16 +1094,5 @@ pub fn mesh_from_bytes(vertices: &[u8], indices: &[u8]) -> Result<StockMesh, Str
 }
 /// Little-endian bytes of a mesh's vertices and indices.
 pub fn mesh_to_bytes(mesh: &StockMesh) -> (Vec<u8>, Vec<u8>) {
-    (
-        mesh.vertices()
-            .iter()
-            .flatten()
-            .flat_map(|c| c.to_le_bytes())
-            .collect(),
-        mesh.indices()
-            .iter()
-            .flatten()
-            .flat_map(|i| i.to_le_bytes())
-            .collect(),
-    )
+    mesh.data.bytes()
 }

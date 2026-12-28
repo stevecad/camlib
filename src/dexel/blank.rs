@@ -111,16 +111,16 @@ impl DexelBlank {
                         material::solid_rays(spec, grid, a, &triangles, cancel)
                     };
                     let mut spans = rays(mesh)?;
-                    if let Some((solid, within_mm)) = mesh.certain() {
+                    if let Some((solid, _)) = mesh.certain() {
                         let own = match solid {
                             Some(solid) => rays(&solid)?,
                             None => vec![[vec![], vec![]]; spans.len()],
                         };
-                        // A certain column that starts within `within_mm` of
-                        // the box's bottom starts on it, as on a height field
-                        // (`StockMesh::height_cells`): along Z only, where the
-                        // height view asks it.
-                        let from = spec.min_mm[2] + within_mm;
+                        // A certain column that starts a cut face's two bounds
+                        // over the box's bottom starts on it, as on a height
+                        // field (`StockMesh::stands_to`): along Z only, where
+                        // the height view asks it.
+                        let from = mesh.stands_to(spec.min_mm[2]);
                         for (ray, [mut certain, _]) in spans.iter_mut().zip(own) {
                             if let Some(first) = certain.first_mut()
                                 && a == 2

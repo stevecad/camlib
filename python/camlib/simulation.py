@@ -5,6 +5,7 @@ binary f64 bounds. A consumer commits only complete, validated motion prefixes.
 from __future__ import annotations
 
 from array import array
+import base64
 from dataclasses import asdict, dataclass
 from contextlib import nullcontext
 import gzip
@@ -334,12 +335,14 @@ class StockMesh:
         """This mesh as all the material that may be there, with ``certain``
         (a ``StockMesh`` inside it, or None: nothing is certain). A stock made
         from it takes its upper bounds from this mesh and its lower bounds from
-        ``certain``. ``within_mm`` (at most 1): a certain column that starts
-        within it of the stock's bottom counts as starting there."""
+        ``certain``. ``within_mm``: how closely a surface both show is known
+        (0 or more). A certain column that starts within it of the stock's
+        bottom counts as starting there, when it is no more than the two bounds
+        of a face a sweep cut; a looser one claims nothing over such a gap."""
         if certain is not None and not isinstance(certain, StockMesh):
             raise TypeError("a stock mesh's certain solid is a StockMesh, or None when nothing is certain")
-        if not _finite_number(within_mm) or not 0 <= within_mm <= 1:
-            raise ValueError("a stock mesh's certain solid is known within 0 to 1 mm")
+        if not _finite_number(within_mm) or within_mm < 0:
+            raise ValueError("how closely a stock's surface is known must be a finite distance of 0 mm or more")
         mesh = object.__new__(StockMesh)
         for name in ("_vertices", "_indices", "_bounds", "_volume", "_approximation"):
             setattr(mesh, name, getattr(self, name))
@@ -377,10 +380,11 @@ class StockMesh:
         if det < 0:
             raise ValueError("rotation is a mirror (determinant -1); a stock can only be turned, not mirrored")
         v = self._vertices
-        moved = array("d")
-        for k in range(0, len(v), 3):
-            p = (v[k], v[k + 1], v[k + 2])
-            moved.extend(sum(row[m] * p[m] for m in range(3)) + t[n] for n, row in enumerate(r))
+        _resources.check_memory(48 * len(v), "stock mesh vertices", ValueError)
+        x, y, z = v[0::3], v[1::3], v[2::3]
+        moved = array("d", bytes(8 * len(v)))
+        for n, (a, b, c) in enumerate(r):
+            moved[n::3] = array("d", [0.0 + a * p + b * q + c * s + t[n] for p, q, s in zip(x, y, z)])
         mesh = object.__new__(StockMesh)
         mesh._set(moved, array(self._indices.typecode, self._indices), self._approximation, None)
         if self._certain is not None:
@@ -389,16 +393,27 @@ class StockMesh:
         return mesh
 
     def to_dict(self):
+        if self._certain is not None:
+            # A finished stock: a finely cut side has several triangles to a cell,
+            # so its numbers go as their bytes (src/stock_mesh.rs, ``Packed``).
+            solid, within = self._certain
+            return {
+                "packed": self._packed(),
+                "certain": {"packed": None if solid is None else solid._packed(), "within_mm": within},
+            }
         v, t = self._vertices, self._indices
-        result = {
+        return {
             "vertices": [[v[k], v[k + 1], v[k + 2]] for k in range(0, len(v), 3)],
             "indices": [[t[k], t[k + 1], t[k + 2]] for k in range(0, len(t), 3)],
         }
-        if self._certain is not None:
-            solid, within = self._certain
-            inner = {"vertices": [], "indices": []} if solid is None else solid.to_dict()
-            result["certain"] = {"vertices": inner["vertices"], "indices": inner["indices"], "within_mm": within}
-        return result
+
+    def _packed(self):
+        # Three copies while it is made: the bytes, their base64 and its text.
+        _resources.check_memory(32 * len(self._vertices) + 16 * len(self._indices), "stock mesh data", ValueError)
+        return {
+            "vertices": base64.b64encode(_le_bytes(self._vertices)).decode("ascii"),
+            "indices": base64.b64encode(_le_bytes(self._indices)).decode("ascii"),
+        }
 
     def __repr__(self):
         return (
@@ -1330,7 +1345,7 @@ def _bounded_mesh(heights, manifest, grid):
     a stock that came from an earlier setup's mesh as closely as that mesh says."""
     mesh = manifest["stock"].get("mesh") or (manifest["stock"].get("blank") or {}).get("mesh") or {}
     bottom = float((mesh.get("certain") or {}).get("within_mm", 0.0))
-    cut = min(2.0001 * float(manifest["sweep"]["tolerance_mm"]) + 1e-6, 1.0)
+    cut = 2.0001 * float(manifest["sweep"]["tolerance_mm"]) + 1e-6
     possible, certain, approximation = _native_buffers.stock_mesh(
         heights, json.dumps(grid, allow_nan=False), (bottom, cut)
     )

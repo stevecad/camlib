@@ -695,9 +695,52 @@ fn a_certain_solid_goes_with_its_mesh_and_a_plain_mesh_is_written_as_before() {
 }
 
 #[test]
+fn a_loosely_known_certain_solid_claims_less_and_never_more() {
+    let mesh = StockMesh::from_triangles(&box_triangles([0.; 3], [10.; 3])).unwrap();
+    let lowers = |solid: &StockMesh, within: f64| -> Vec<f64> {
+        let bounded = mesh.clone().with_certain(Some(solid), within).unwrap();
+        let spec = MeshStockSpec::from_mesh(bounded, 1., 1000).unwrap();
+        let stock = spec.initial_stock(&never()).unwrap();
+        assert!(stock.cells().iter().all(|h| h.upper_mm == 10.));
+        stock.cells().iter().map(|h| h.lower_mm).collect()
+    };
+    // Air may stand 3 mm high under the certain solid: no bound, however wide
+    // (thicker than the part too), claims it.
+    let lifted = StockMesh::from_triangles(&box_triangles([0., 0., 3.], [10., 10., 9.])).unwrap();
+    for within in [0., 0.004, 0.5, 3., 4., 50., 1e9] {
+        assert_eq!(lowers(&lifted, within), vec![0.; 100], "{within}");
+    }
+    // What stands on the bottom plane itself is certain at any of them.
+    let standing = StockMesh::from_triangles(&box_triangles([0.; 3], [10., 10., 9.])).unwrap();
+    for within in [0., 0.004, 50., 1e9] {
+        assert_eq!(lowers(&standing, within), vec![9.; 100], "{within}");
+    }
+    for wrong in [-0.1, f64::NAN, f64::INFINITY] {
+        let e = mesh.clone().with_certain(None, wrong).unwrap_err();
+        assert!(e.contains("0 mm or more"), "{e}");
+    }
+    // A finished stock whose bottom is known no better than its own height
+    // leaves nothing certain, and all of it possible.
+    let stock = slotted();
+    let finished = stock
+        .finished_mesh(50., cut_within(), &never())
+        .unwrap()
+        .mesh;
+    assert!(matches!(finished.certain(), Some((None, w)) if w == 50.));
+    let low = stock
+        .finished_mesh(2., cut_within(), &never())
+        .unwrap()
+        .mesh;
+    let (solid, _) = low.certain().unwrap();
+    assert_eq!(solid.unwrap().bounds()[0][2], 2.);
+    assert!(stock.finished_mesh(0., -1., &never()).is_err());
+}
+
+#[test]
 fn cells_of_one_height_in_a_row_are_one_face() {
     // 400 x 300 cells with one pocket: a mesh of cells would have 480,000
-    // triangles. It is still the same closed solid.
+    // triangles. It is still the same closed solid. (Eight or nine faces a row
+    // of 400: none is over 64 cells long.)
     let spec = grid([0.; 3], [100., 75., 10.], 0.25);
     let cells: Vec<HeightBounds> = (0..400 * 300)
         .map(|c| {
@@ -710,7 +753,7 @@ fn cells_of_one_height_in_a_row_are_one_face() {
         })
         .collect();
     let mesh = height_field_mesh(&spec, &cells, &never()).unwrap();
-    assert!(mesh.indices().len() < 5000, "{}", mesh.indices().len());
+    assert!(mesh.indices().len() < 15_000, "{}", mesh.indices().len());
     let expected = 100. * 75. * 10. - 75. * 25. * 6.;
     assert!((mesh.volume_mm3() - expected).abs() < 1e-6 * expected);
     let back = MeshStockSpec::new(spec, mesh)

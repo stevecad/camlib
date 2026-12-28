@@ -238,8 +238,16 @@ class MeshStockTest(unittest.TestCase):
         self.assertIsNone(nothing.certain)
         lowers = memoryview(run(StockSpec.from_mesh(nothing, 0.5))["initial"]).cast("d")[::2]
         self.assertEqual(set(lowers), {0.0})
-        with self.assertRaisesRegex(ValueError, "within 0 to 1 mm"):
-            blank.with_certain(None, 2)
+        # However loosely it is known, it claims no more: the 3 and 6 mm high
+        # steps stand on the bottom plane itself, and lifted off it nothing does.
+        above = StockMesh.from_triangles(box_triangles((12, 0, 2), (24, 16, 6)))
+        for certain, expected in ((blank, {3.0, 6.0}), (above, {0.0})):
+            for within in (0.01, 2, 1000):
+                started = run(StockSpec.from_mesh(blank.with_certain(certain, within), 0.5))["initial"]
+                self.assertEqual(set(memoryview(started).cast("d")[::2]), expected, within)
+        for wrong in (-0.01, math.inf, math.nan):
+            with self.assertRaisesRegex(ValueError, "0 mm or more"):
+                blank.with_certain(None, wrong)
         with self.assertRaisesRegex(TypeError, "certain solid"):
             blank.with_certain("sure", 0)
 

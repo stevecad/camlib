@@ -889,6 +889,17 @@ fn a_blank_with_its_certain_solid_is_bounded_by_both() {
         let lower = if c % nx < 20 { 7. } else { 0. };
         assert_eq!((h.lower_mm, h.upper_mm), (lower, 7.), "cell {c}");
     }
+    // Known no closer than 5 mm, it can't be said to stand on the bottom: the
+    // rays hold what is certain, the height view claims nothing.
+    let mesh = all.clone().with_certain(Some(&sure), 5.).unwrap();
+    let blank = Some(DexelBlank::Mesh { mesh });
+    let loose = DexelStock::new(DexelStockSpec {
+        blank,
+        ..plain.clone()
+    })
+    .unwrap();
+    assert!(loose.view().cells().iter().all(|h| h.lower_mm == 0.));
+    assert!(loose.rays(2).iter().any(|r| !r.certain.is_empty()));
     // With nothing certain, all of it is only possible.
     let none = given(None);
     assert!((0..3).all(|a| none.rays(a).iter().all(|r| r.certain.is_empty())));
