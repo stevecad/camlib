@@ -4,6 +4,7 @@ tri-dexel stock and compared with its own solid."""
 import importlib.util
 import json
 import math
+import struct
 import unittest
 
 import camlib
@@ -72,6 +73,18 @@ class Definitions(unittest.TestCase):
         self.assertEqual(contour["kind"], "multiaxis_contour")
         self.assertEqual(contour["curves"], [{"points_mm": ((0, 0, 0), (10, 0, 0))}])
         self.assertNotIn("stepover_mm", contour)
+        self.assertNotIn("depth_mm", contour)
+        groove = camlib.MultiaxisContour(
+            "line",
+            "tool",
+            PLATE,
+            [[(0, 0, 0), (10, 0, 0)]],
+            camlib.SurfaceAxis(),
+            depth_mm=0.3,
+            width_error_mm=0.02,
+            **SPEC,
+        ).to_dict()
+        self.assertEqual((groove["depth_mm"], groove["width_error_mm"]), (0.3, 0.02))
 
     def test_what_contradicts_itself_is_refused(self):
         for wrong, said in (
@@ -81,6 +94,12 @@ class Definitions(unittest.TestCase):
             (lambda: camlib.ContactCurve([(0, 0, 0)]), "two points"),
             (lambda: camlib.ContactCurve([(0, 0, 0), (1, 0, 0)], [(0, 0, 1)]), "one for each"),
             (lambda: finish(unreachable="skip").to_dict(), "leave"),
+            (
+                lambda: camlib.MultiaxisContour(
+                    "line", "tool", PLATE, [[(0, 0, 0), (9, 0, 0)]], camlib.SurfaceAxis(), depth_mm=0.3, **SPEC
+                ),
+                "width_error_mm",
+            ),
             (lambda: finish(frame=camlib.WorkFrame()).to_dict(), "machine too"),
         ):
             with self.subTest(said), self.assertRaisesRegex(ValueError, said):
@@ -180,6 +199,43 @@ class Runs(unittest.TestCase):
         report = state.compare_solid(parts.dome_solid(), 0.375)
         self.assertEqual(report["gouge"]["assessment"], "within_tolerance", report["gouge"])
         self.assertEqual(report["residual"]["assessment"], "within_tolerance", report["residual"])
+
+    def test_a_ring_engraved_in_a_dome_is_the_groove_drawn(self):
+        motions, state = run(parts.groove_job())
+        cuts = [m for m in motions if m["kind"] == "cut"]
+        self.assertGreater(len(cuts), 10)
+        # In the plane through the dome's axis the bit's point is 39.6 mm from the sphere's middle, its axis on the
+        # radius there, its two sides 30 degrees off that.
+        lean = math.asin(parts.RING / parts.SPHERE)
+        half = math.radians(parts.GROOVE_ANGLE / 2)
+        deep = parts.SPHERE - parts.GROOVE_DEPTH
+        at, foot = deep * math.sin(lean), deep * math.cos(lean) + parts.CENTRE
+
+        def height(out):
+            side = lean + half if out > at else lean - half
+            return min(foot + (out - at) / math.tan(side), math.sqrt(parts.SPHERE**2 - out * out) + parts.CENTRE)
+
+        cells = state.grid["cells"][0]
+        cell = 2 * parts.HALF / cells
+        bounds = struct.iter_unpack("<dd", state.heights)
+        # The mesh's and the path's error, and what they make along a side of 30 degrees.
+        slack = (parts.DOME_ERROR + 0.005) / math.sin(half)
+        across = cell / math.sqrt(2)
+        seen = 0
+        for i, (low, high) in enumerate(bounds):
+            x, y = ((k + 0.5) * cell - parts.HALF for k in (i % cells, i // cells))
+            out = math.hypot(x, y)
+            if not 3.8 < out < 6.2:
+                continue
+            # What is there at the cell's middle lies between what is certain and what is possible, and both are no
+            # farther from it than the groove rises over two cells.
+            heights = [height(out + k * across / 4) for k in range(-8, 9)]
+            self.assertLessEqual(low, height(out) + slack, (x, y))
+            self.assertGreaterEqual(high, height(out) - slack, (x, y))
+            self.assertLessEqual(high, max(heights) + slack + 0.02, (x, y))
+            self.assertGreaterEqual(low, min(heights) - slack - 0.02, (x, y))
+            seen += 1
+        self.assertGreater(seen, 7000)
 
     def test_a_height_field_is_refused_by_name(self):
         setup = parts.dome_job().setups[0]

@@ -7,9 +7,13 @@
 //! follows from it, and every move is proven against the part. With a rest
 //! threshold it is cut only where the stock still stands: the clean-up of an
 //! inside corner a larger cutter left.
+//!
+//! With a depth the curve is cut into the surface instead, as a groove, with
+//! a pointed cutter (`groove`).
 use super::{
     field::AxisField,
     finish::{AxisMachine, MultiaxisFinishOperation, MultiaxisPlan, Unreachable},
+    groove::GrooveSpec,
     passes::{ContactCurve, ContactPattern},
 };
 use crate::{
@@ -42,6 +46,16 @@ pub struct MultiaxisContourOperation<G = SurfaceMesh> {
     pub part: Option<G>,
     /// Curves on that face, each followed from its first point.
     pub curves: Vec<ContactCurve>,
+    /// Cut the curves into the face as grooves this deep, measured along its
+    /// normal, with a V-bit or an engraving or chamfer mill. None: the cutter
+    /// touches the face along them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_mm: Option<f64>,
+    /// With `depth_mm`, and needed there: how far either edge of the groove
+    /// may be from where it is in a flat face, which is where the face's
+    /// bending across it shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_error_mm: Option<f64>,
     pub axis: AxisField,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub avoid_tilt_deg: f64,
@@ -86,6 +100,8 @@ impl<G> MultiaxisContourOperation<G> {
             id: self.id,
             tool: self.tool,
             curves: self.curves,
+            depth_mm: self.depth_mm,
+            width_error_mm: self.width_error_mm,
             axis: self.axis,
             avoid_tilt_deg: self.avoid_tilt_deg,
             max_deviation_deg: self.max_deviation_deg,
@@ -112,6 +128,43 @@ impl<G> MultiaxisContourOperation<G> {
     }
 }
 impl MultiaxisContourOperation {
+    /// The groove it cuts, if it does. What says nothing of a groove is
+    /// refused with one.
+    fn groove(&self) -> Result<Option<GrooveSpec>, String> {
+        let (depth_mm, width_error_mm) = match (self.depth_mm, self.width_error_mm) {
+            (None, None) => return Ok(None),
+            (Some(depth), Some(error)) => (depth, error),
+            (Some(_), None) => return Err("invalid multiaxis_contour parameters: a groove (depth_mm) needs width_error_mm, how far each of its edges may be from where it is in a flat face".into()),
+            (None, Some(_)) => return Err("invalid multiaxis_contour parameters: width_error_mm is of a groove; give its depth_mm".into()),
+        };
+        let refused = [
+            (
+                self.stock_to_leave_mm != 0.,
+                "leaves no stock_to_leave_mm: its depth says how deep it is",
+            ),
+            (
+                self.rest_threshold_mm.is_some(),
+                "takes no rest_threshold_mm: it is cut whole",
+            ),
+            (
+                self.link_within_mm.is_some(),
+                "takes no link_within_mm: a link along the surface would cut one between two curves",
+            ),
+            (
+                self.curves.iter().any(|c| c.normals.is_some()),
+                "is cut square to the surface, or leaning from that by axis: its curves take no normals of their own",
+            ),
+        ];
+        match refused.into_iter().find(|(wrong, _)| *wrong) {
+            Some((_, why)) => Err(format!(
+                "invalid multiaxis_contour parameters: a groove (depth_mm) {why}"
+            )),
+            None => Ok(Some(GrooveSpec {
+                depth_mm,
+                width_error_mm,
+            })),
+        }
+    }
     /// The same cut as passes over the surface.
     fn passes(self) -> MultiaxisFinishOperation {
         MultiaxisFinishOperation {
@@ -161,9 +214,11 @@ impl MultiaxisContourOperation {
         first_id: u64,
         cancel: &impl CancelSignal,
     ) -> Result<MultiaxisPlan, String> {
+        let groove = self.groove()?;
         MultiaxisPlan::plan(
             self.passes(),
             "multiaxis_contour",
+            groove,
             assembly,
             spec,
             stock,

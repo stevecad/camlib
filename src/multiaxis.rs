@@ -11,6 +11,7 @@
 //!   and given curves.
 //! * [`finish`]: the finishing operation and its plan.
 //! * [`contour`]: an edge or a curve followed on the part.
+//! * [`groove`]: a groove cut along a curve with a pointed cutter.
 //! * [`swarf`]: ruled walls cut with the side of the cutter.
 use crate::motion::Vec3;
 
@@ -18,6 +19,7 @@ pub mod contact;
 pub mod contour;
 pub mod field;
 pub mod finish;
+pub mod groove;
 pub mod passes;
 pub mod smooth;
 mod stock_view;

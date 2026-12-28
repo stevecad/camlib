@@ -462,7 +462,14 @@ class MultiaxisContour:
     """Lead a cutter along ``curves`` (``ContactCurve`` or lists of points) on ``surface``, the face being cut, with the
     tool's axis from ``axis``: an edge broken or a line followed with a tilted ball, an inside corner cleaned with
     ``rest_threshold_mm``. The other parameters are ``MultiaxisFinish``'s; ``reverse`` follows the curves from their
-    last points."""
+    last points.
+
+    With ``depth_mm`` the curves are cut into the surface as grooves, by a pointed cutter (``ChamferMill``: a V-bit, an
+    engraving or a chamfer mill, sharp or with a small flat). Its lowest point runs that far under the surface, measured
+    square to it, and it leans as ``axis`` says: ``SurfaceAxis()`` stands it square. Each edge of the groove is proven
+    within ``width_error_mm``, which has to be given, of where that cutter puts it in a flat face; where the surface
+    bends across the groove more than that, the refusal says how much it takes. Nothing else of the surface or ``part``
+    is cut."""
 
     id: str
     tool: object
@@ -471,6 +478,9 @@ class MultiaxisContour:
     axis: object
     clearance_z_mm: float
     part: object | None = None
+    # A groove instead of a cut along the surface: how deep, and how far either of its edges may be off.
+    depth_mm: float | None = field(default=None, kw_only=True)
+    width_error_mm: float | None = field(default=None, kw_only=True)
     path_error_mm: float = field(default=0.005, kw_only=True)
     stock_to_leave_mm: float = field(default=0, kw_only=True)
     clearance_mm: float = field(kw_only=True)
@@ -495,8 +505,15 @@ class MultiaxisContour:
 
     def __post_init__(self):
         object.__setattr__(self, "curves", _curves(self.curves))
+        if (self.depth_mm is None) != (self.width_error_mm is None):
+            raise ValueError(
+                "a groove needs both depth_mm and width_error_mm, how far each of its edges may be from where it is in "
+                "a flat face"
+            )
 
     def to_dict(self):
         out = _operation(self, "multiaxis_contour")
         out["curves"] = [c.to_dict() for c in self.curves]
+        if self.depth_mm is not None:
+            out.update(depth_mm=self.depth_mm, width_error_mm=self.width_error_mm)
         return out

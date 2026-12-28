@@ -1864,6 +1864,51 @@ machining is the same strategy run where the shared stock's possible
 material is above the part by more than the allowance, read from the
 stock as rest machining reads the height field today.
 
+**Grooves.** A pointed cutter has no place in (8.3): at an inclination `κ`
+below `90° - h`, `h` half its angle, the only point whose normals hold `-n` is the
+point itself, and set on the surface it cuts nothing. Its curve is cut into the
+surface instead (`src/multiaxis/groove.rs`): the tip's centre is
+
+    T = p - D n,        D = d - t sin κ                           (8.11)
+
+for the depth `d` and a flat of radius `t`, whose rim is the lowest point.
+
+*The declared groove* is what it leaves in the tangent plane. Across the cut, seen
+along the feed `f`, the cone is a wedge. Its flank toward the unit vector `s`
+(`± n x f`) has the outward normal `u = sin θ s - cos θ n` with `u · a = -sin h`:
+
+    cos(θ + φ) = sin h / ρ,     (ρ sin φ, ρ cos φ) = (a · s, a · n)
+    edge = (t cos h + D cos θ) / sin θ                            (8.12)
+
+(**Proven**: a cone's supporting planes have their outward normal at `90° + h`
+from the axis, and the support of the flat's rim there is `t cos h`.) Upright it is
+`t + d tan h`. `θ` within 0 to 90 degrees on both sides is the condition that the
+tool lies on neither side of its groove and undercuts none.
+
+Three things are proven of the groove cut, against the mesh:
+
+1. *Nothing else is cut.* For each move take the box on the surface that is the
+   declared groove and the stated error wide on either side, and as long as the
+   move and what the cone reaches before and behind it. The facets are parted along
+   its planes. The whole cutter, not shrunk, stays more than the mesh's error off
+   every piece outside (8.4's proof), so whatever it opens is inside. A wall that
+   stands up in the box counts as outside from where it is higher than the surface
+   may be there, and so does a face along the surface deeper than that: the far
+   side of a thin part. Faces that go down from the surface's edge may be cut,
+   where a groove runs out.
+2. *The depth.* The tip's line is straight and the facets are flat: the height of
+   the one over the other is linear between the edges it crosses, so its ends give
+   the greatest error.
+3. *The width.* The surface inside the declared groove less the stated error is cut
+   into cells along the curve, and each cell has a place of the cut at which all its
+   corners are inside the cutter. The cutter is convex, so the cell is; so the
+   surface there is gone. Where the tool leads, its cone is widest beside its point,
+   and the place is taken from the move that has it there.
+
+Where the surface has the curvature `1/R` across the cut the edge at `x` is off by
+about `x² cot θ / 2R` (**Checked**): nearer on a round, farther in a hollow. That is
+why the error is the caller's to state.
+
 ### 8.8 The strategies
 
 | Strategy | Inputs | Algorithm | Proof obligation | Refused |
@@ -1871,6 +1916,7 @@ stock as rest machining reads the height field today.
 | Surface finishing with an axis field (parallel, scallop, flow, morph passes) | part mesh, cutter, pattern, field, scallop or stepover, feed | existing passes give contact points and normals; stepover by (8.6); axis by 8.5; tip by (8.3) | every move by 8.4; stock against the part by `compare_solid`; decoded replay | a contact whose axis no solution reaches (geometry); a move 8.4 cannot prove after the field's full deviation (would gouge) |
 | Swarf | ruled wall (two guide curves, or a face tested as ruled within tolerance), cylinder or cone, tolerance | 8.6: placement, exact deviation (8.9), stations by 3.4 | (8.9) stated and within tolerance; every move by 8.4 with the wall's allowance set to the stated deviation; replay | stated deviation above tolerance (geometry: that cutter cannot make that wall); wall not ruled within tolerance |
 | Multi-axis contour and rest | curve, face, cutter, field | 8.7 | as finishing | as finishing |
+| Groove along a curve | curve, face, pointed cutter, field, depth, width error | 8.7 | the move through its own opening alone; depth and width (8.7) | an edge off by more than the width error; a lean that undercuts or lies down; anything else in the way |
 | Rotary (section 7) | as 7.5 | 7.1-7.5 | as finishing | 7.6 |
 
 ---

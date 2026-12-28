@@ -2596,6 +2596,14 @@ WORKLOADS = (
         posting=_rotary_post("A", "C"),
     ),
     Workload(
+        "multiaxis-groove",
+        "mill",
+        "A ring engraved in a dome with a V-bit standing square to it",
+        {"engrave": ("MultiaxisContour", 6)},
+        _multiaxis("groove_job"),
+        posting=_rotary_post("A", "C"),
+    ),
+    Workload(
         "mill-turn-shaft",
         "millturn",
         "A shaft turned, cross drilled and flatted with live tools, and finished, on one stock",
