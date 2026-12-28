@@ -705,11 +705,13 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
         tool: &str,
         again: bool,
     ) -> Result<(), String> {
-        let position = match self.job.turning.tool_change {
+        let change = self.job.turning.tool_change;
+        let position = match change {
             TurnToolChange::MachinePosition { position_mm } => Some(position_mm),
             _ => None,
         };
         if position.is_none()
+            && !change.travels_within()
             && before
                 .as_ref()
                 .is_some_and(|b| b.0 == tool && b.1 == self.tip)
@@ -737,6 +739,23 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             self.shape_clear(&self.seen_along_y(old), &places, 0, true)
                 .map_err(on_it)?;
             way = Some(there);
+        }
+        if let Some((old, at)) = before.as_ref().filter(|_| change.travels_within())
+            && let Some((middle, bound)) = change.box_after([at[0], at[2]])
+        {
+            // The same, to a place known within a bound.
+            let found = Found {
+                from: middle,
+                within: Some(bound),
+            };
+            let places = found.region([at[0], at[2]]).map(|[r, z]| [z, r]);
+            self.shape_clear(&self.seen_along_y(old), &places, 0, true)
+                .map_err(|e| {
+                    format!(
+                        "{e} on the way to where the control changes tools: it takes {old:?} from radius {}, z {} to within radius ±{} mm, z ±{} mm (tip_within_mm) of radius {}, z {} first, each axis at its own rate. Park the tools further from the work, change them further from it, or state a smaller tip_within_mm if every tool on the turret is within it",
+                        at[0], at[2], bound[0], bound[1], middle[0], middle[1]
+                    )
+                })?;
         }
         self.found_clear(before.as_ref(), tool, again)?;
         let c = (!again && self.mode == SpindleMode::CAxis && self.c_known).then_some(self.c);
@@ -799,13 +818,18 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
         let at = match (before, change) {
             (Some((_, at)), _) => *at,
             // Its own place whatever was there before.
-            (None, TurnToolChange::MachinePosition { .. }) => self.tip,
+            (
+                None,
+                TurnToolChange::MachinePosition { .. }
+                | TurnToolChange::MachinePositionWithin { .. },
+            ) => self.tip,
             (None, _) => return Ok(()),
         };
         let old = before.map_or(tool, |b| b.0.as_str());
         let from = [at[0], at[2]];
         let found = match change {
-            TurnToolChange::MachinePosition { .. } => None,
+            TurnToolChange::MachinePosition { .. }
+            | TurnToolChange::MachinePositionWithin { .. } => None,
             // The same one stands where it stood.
             _ => (old == tool).then_some(Found { from, within: None }),
         };
@@ -838,6 +862,16 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                 found.from[1],
                 to[0],
                 to[1],
+                found.fix()
+            ),
+            TurnToolChange::MachinePositionWithin {
+                tip_at_mm: [r, z],
+                tip_within_mm: [dr, dz],
+            } => format!(
+                "{what} on its way from where the control changes tools. The change takes the turret to a place of its own, where the tip of {tool:?} is only known to be within radius ±{dr} mm, z ±{dz} mm (tip_within_mm) of radius {r}, z {z}, and the program goes on to radius {}, z {} by rapid. The whole tool is checked everywhere between, against the {}, the chuck and the declared bodies. Change tools further from the work, or {}",
+                to[0],
+                to[1],
+                if again { "new bar" } else { "stock" },
                 found.fix()
             ),
             _ => format!(

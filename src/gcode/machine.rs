@@ -223,8 +223,18 @@ pub struct Machine {
     /// then known only to be within that of where the old one's was: the
     /// next block must be the rapid of X and Z to the program's start
     /// position, and no `carriage_to_tip_mm` is read. Never assumed.
+    /// With `"machine_position"`: how far any tool's can be from
+    /// `tool_change_tip_at_mm` with the carriage where tools are changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_change_tip_within_mm: Option<[f64; 2]>,
+    /// With `tool_change_position_mode = "machine_position"`: a lathe whose
+    /// control takes the carriage to a place of its own at every tool change,
+    /// before it changes the tool. Where a tool's controlled point is then,
+    /// work [x radius, z] mm. The next block is the rapid of X and Z to the
+    /// program's start position, as with a bound on `"preserve_carriage"`.
+    /// Never assumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_change_tip_at_mm: Option<[f64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crash_model: Option<serde_json::Value>,
     /// The decimals of the thread lead word where the control reads the
@@ -870,12 +880,13 @@ impl Machine {
             "preserve_tip",
             "preserve_spindle",
             "preserve_carriage",
+            "machine_position",
             "z_home",
         ]
         .contains(&self.tool_change_position_mode.as_str())
         {
             return Err(
-                "tool_change_position_mode must be table, preserve_tip, preserve_spindle, preserve_carriage or z_home"
+                "tool_change_position_mode must be table, preserve_tip, preserve_spindle, preserve_carriage, machine_position or z_home"
                     .into(),
             );
         }
@@ -907,6 +918,19 @@ impl Machine {
                 }
             }
         }
+        let travels = self.tool_change_position_mode == "machine_position";
+        if travels
+            && (self.dialect.tool_change != "lathe_t" || self.tool_change_tip_within_mm.is_none())
+        {
+            return Err("tool_change_position_mode machine_position is a lathe whose control takes the carriage to a place of its own at every T<nn><oo> word: state tool_change_tip_at_mm, where a tool's tip is there (x radius, z), and tool_change_tip_within_mm, how far any other tool's can be from it; camlib assumes neither (with each tool's own position known, declare \"table\")".into());
+        }
+        if travels != self.tool_change_tip_at_mm.is_some()
+            || self
+                .tool_change_tip_at_mm
+                .is_some_and(|p| !p.iter().all(|v| v.is_finite() && v.abs() <= 1e6))
+        {
+            return Err("tool_change_tip_at_mm is (x radius, z), two finite values in millimetres: where a tool's tip is with the carriage where the control changes tools. tool_change_position_mode \"machine_position\" needs it, and only it".into());
+        }
         if !self.tool_xy_offsets_mm.is_empty()
             && (self.tool_change_position_mode != "preserve_spindle"
                 || self
@@ -921,8 +945,8 @@ impl Machine {
             return Err("tool_xy_offsets_mm needs a finite physical XY offset for each tool mounted on the stationary spindle or carriage".into());
         }
         if let Some(bound) = self.tool_change_tip_within_mm {
-            if self.tool_change_position_mode != "preserve_carriage" {
-                return Err("tool_change_tip_within_mm bounds where a tool change that moves no axis leaves the new tool: it belongs to tool_change_position_mode \"preserve_carriage\", and only to it".into());
+            if self.tool_change_position_mode != "preserve_carriage" && !travels {
+                return Err("tool_change_tip_within_mm bounds where a lathe's tool change leaves the new tool: it belongs to tool_change_position_mode \"preserve_carriage\" (no axis moves) or \"machine_position\" (the control takes the carriage to a place of its own), and only to them".into());
             }
             if !bound
                 .iter()

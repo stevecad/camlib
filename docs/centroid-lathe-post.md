@@ -65,6 +65,7 @@ the setup and on the machine (see
 | Moves no axis and only applies the new offset; the operator swaps the holder while the program waits (a quick-change tool post) | `TurnToolChange.carriage_kept()` and each `TurnToolSetting.carriage_to_tip_mm` | `tool_change_position_mode="preserve_carriage"`, each `ToolSetting.carriage_to_tip_mm` |
 | The same, with the offsets only in the control's Offset Library | `TurnToolChange.carriage_kept(tip_within_mm=(radius, z))` | `tool_change_position_mode="preserve_carriage"`, `tool_change_tip_within_mm=(radius, z)` |
 | Moves the carriage to a fixed machine X, Z | `TurnToolChange.machine_position(radius_mm, z_mm)` and each `carriage_to_tip_mm` | `"table"`, each `position_after_mm=change.tip_mm(setting)` |
+| The same, with the offsets only in the control's Offset Library | `TurnToolChange.machine_position(tip_at_mm=(radius, z), tip_within_mm=(radius, z))` ([within a bound](operations.md#a-machine-position-within-a-stated-bound)) | `"machine_position"`, `tool_change_tip_at_mm` and `tool_change_tip_within_mm` the same |
 
 A quick-change tool post whose macro moves nothing:
 

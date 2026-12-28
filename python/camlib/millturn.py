@@ -397,7 +397,9 @@ class MillTurnJob:
     alike: a new tool's tip is not where the last one's was, and is checked from there to where the program takes it.
     ``carriage_kept(tip_within_mm=(radius, z))``: the turret turns where it stands, and no tool's tip is further than
     that from any other's. ``carriage_kept()``: the same, from each tool's ``carriage_to_tip_mm``.
-    ``machine_position(radius_mm, z_mm)``: the control takes the turret there for every change. None: not stated; a
+    ``machine_position(tip_at_mm=(radius, z), tip_within_mm=(radius, z))``: the control takes the turret to a place of
+    its own for every change, where no tool's tip is further than that from ``tip_at_mm``.
+    ``machine_position(radius_mm, z_mm)``: the same, from each tool's ``carriage_to_tip_mm``. None: not stated; a
     program with more than one tool is then posted only with a ``crash_model``, whose calibrated tools say it.
 
     ``crash_model`` (:class:`CrashModel`) is the lathe itself, with its turret: every move, index and change is then
@@ -1598,7 +1600,10 @@ def _check_tool_change(plan, machine):
     tools = list(dict.fromkeys(e["tool"] for e in changes if e["kind"] == "tool_change"))
     stated = None if job.tool_change is None else job.tool_change.mode
     kept = "TurnToolChange.carriage_kept(tip_within_mm=(radius, z)), or carriage_kept() with each carriage_to_tip_mm"
-    fixed = "TurnToolChange.machine_position(radius_mm, z_mm) with each carriage_to_tip_mm"
+    fixed = (
+        "TurnToolChange.machine_position(tip_at_mm=(radius, z), tip_within_mm=(radius, z)), or "
+        "machine_position(radius_mm, z_mm) with each carriage_to_tip_mm"
+    )
     if stated == "carriage_kept" and in_place is False:
         raise ValueError(
             "the job's tools are changed where the turret stands (TurnToolChange.carriage_kept), but this machine "
@@ -1610,7 +1615,10 @@ def _check_tool_change(plan, machine):
             f"turns the turret where it stands: give MillTurnJob(tool_change={kept}), or tool_change_in_place=False where "
             "the control is set to go to a tool change position first"
         )
-    if len(tools) < 2 or stated in ("carriage_kept", "machine_position"):
+    if stated in ("carriage_kept", "machine_position"):
+        return
+    # (A control that goes to a place of its own does so for the program's first tool, whatever follows.)
+    if len(tools) < 2 and in_place is not False:
         return
     if in_place is False:
         raise ValueError(

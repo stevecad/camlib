@@ -2011,6 +2011,53 @@ fn a_change_at_a_machine_position_is_checked_from_there() {
     assert!(!e.contains("run again"), "{e}");
 }
 
+/// Where the control's own place to change tools is known within a bound, the
+/// box about it is what is checked. It is 60 out and 20 behind the bar's front
+/// (radius 20), 5 to either side along z; the start is at radius 40, z 20. The
+/// cross tool points at the spindle: it meets the bar with its tip under radius
+/// 20. The face tool's holder, 5 in radius and 20 up the tool, does from 25.
+#[test]
+fn a_place_known_within_a_bound_is_checked_all_about_it() {
+    let within = |mut j: MillTurnJob, r: f64| {
+        j.turning.tool_change = TurnToolChange::MachinePositionWithin {
+            tip_at_mm: [60., -20.],
+            tip_within_mm: [r, 5.],
+        };
+        j
+    };
+    let j = within(cross_then_face(false), 34.9);
+    let run = plan(&j, &never).unwrap_or_else(|e| panic!("{e}"));
+    replay(&j, run.events, &never).unwrap();
+    // The face tool, the last one, on its way there when the program is run again.
+    let e = refused(&within(cross_then_face(false), 35.1));
+    assert!(
+        e.contains("run again for the next part")
+            && e.contains("on the way to where the control changes tools: it takes \"face\" from radius 40, z 20")
+            && e.contains("radius ±35.1 mm, z ±5 mm (tip_within_mm) of radius 60, z -20"),
+        "{e}"
+    );
+    // The cross tool, the first one, on every run; and where it is the only one.
+    let mut alone = down_to(19., -10., 0.);
+    alone.turning.initial_position_mm = [40., 20.];
+    for j in [cross_then_face(false), alone] {
+        plan(&within(j.clone(), 34.9), &never).unwrap();
+        let e = refused(&within(j, 40.1));
+        assert!(
+            e.contains("tool change to \"cross\"")
+                && e.contains("on its way from where the control changes tools")
+                && !e.contains("run again"),
+            "{e}"
+        );
+    }
+    // What is checked is the program, not its planner.
+    let clear = plan(&within(cross_then_face(false), 5.), &never).unwrap();
+    assert!(replay(&within(cross_then_face(false), 40.1), clear.events, &never).is_err());
+    // A declared turret stands at one place: the bound does not say which.
+    let first = "cross".to_string();
+    let e = refused(&on_a_lathe(within(cross_then_face(false), 5.), &first, &STATIONS, vec![]));
+    assert!(e.contains("the one place the control changes tools at"), "{e}");
+}
+
 /// The declared lathe asked about the second run: the turret turns where the
 /// program put its last tool away, which is the start position and not the
 /// tool change position farther out.

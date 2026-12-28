@@ -632,6 +632,13 @@ class HaasLathePostTest(unittest.TestCase):
         # to 339) is a table.
         header = metric_by_hand()
         self.assertEqual(machine(header, tool_change_position_mode="table").tool_change_position_mode, "table")
+        # Known within a bound about where a tool's tip is there, the same rapid follows each T word.
+        there = dict(
+            tool_change_position_mode="machine_position",
+            tool_change_tip_at_mm=(110, 130),
+            tool_change_tip_within_mm=BOUND,
+        )
+        self.assertEqual(posted(header, machine(header, **there)), posted(header, machine(header)))
         with self.assertRaisesRegex(ValueError, "a Haas T word moves no axis"):
             machine(header, tool_change_position_mode="preserve_tip")
 

@@ -2934,10 +2934,11 @@ impl RangeReplay {
             findings: vec![],
         };
         let mut cut = None;
+        let ordinary = family.is_none_or(|f| f.exact);
+        self.carried_off(motion, ordinary, &mut bounds)?;
         if let Some(family) = family {
             cut = self.bound(index, family, motion, &mut bounds)?;
         }
-        let ordinary = family.is_none_or(|f| f.exact);
         if ordinary {
             // One insert: the ordinary replay's own change and refusals.
             if !self.replayed {
@@ -2964,6 +2965,82 @@ impl RangeReplay {
             motion.curve;
         self.last = Some((motion.tool.clone(), [end[0], end[2]]));
         Ok(bounds)
+    }
+
+    /// The tool before `motion`'s where the control takes it to a place of its
+    /// own to change it (`TurnToolChange::travels_within`), with every insert
+    /// of its range; before the program's first tool, the last run's last one.
+    /// A tool without a range is checked by the ordinary replay, here where
+    /// that is not asked for the move itself (`replayed`).
+    fn carried_off(
+        &self,
+        motion: &Motion,
+        replayed: bool,
+        out: &mut MoveBounds,
+    ) -> Result<(), String> {
+        let start = motion.curve.start();
+        let start = [start[0], start[2]];
+        let again = match &self.last {
+            Some(_) => None,
+            None => self.job.run_again(&motion.tool)?,
+        };
+        let (id, from) = match (&self.last, &again) {
+            (Some((previous, old)), _) if *previous != motion.tool => (previous.as_str(), *old),
+            (None, Some(again)) => match again.carried(&motion.tool) {
+                Some(last) => (last, start),
+                None => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        let change = &self.job.tool_change;
+        let Some((middle, bound)) = change.box_after(from).filter(|_| change.travels_within())
+        else {
+            return Ok(());
+        };
+        let family = (self.job.tools.iter())
+            .position(|t| t.tool.id == id)
+            .and_then(|index| self.families[index].as_ref());
+        let Some(family) = family else {
+            return if replayed {
+                Ok(())
+            } else {
+                self.replay
+                    .carried_off(&self.stock, id, &motion.operation, from)
+            };
+        };
+        let place =
+            |c: [f64; 2]| family.in_tool([c[1] - family.tip[0], c[0] - family.tip[1]]);
+        let region = Piece {
+            points: regroup_region(middle, bound, from).map(place).to_vec(),
+            chords: vec![],
+            straight: false,
+        };
+        let mut reaches = Reaches {
+            holder: f64::NEG_INFINITY,
+            rub: f64::NEG_INFINITY,
+            holder_rub: f64::NEG_INFINITY,
+            beyond: f64::NEG_INFINITY,
+            contact: f64::NEG_INFINITY,
+            lowest: f64::INFINITY,
+        };
+        let left = Self::envelope(family, &self.stock);
+        Self::piece(family, &region, &left, None, None, &mut reaches)?;
+        self.holder(family, &region, None, &left, &mut reaches);
+        let part = self.part_reach(family, &Self::swept(family, &region), family.guard);
+        let into = reaches.contact.max(reaches.holder).max(part);
+        let way = "on its way to where the control changes tools";
+        if into > 0. {
+            out.findings.push(format!(
+                "with an insert of the range {id:?} can reach {into:.4} mm into the stock or the part {way}; put the tools away further from the work, or change them further from it"
+            ));
+        }
+        let chuck = reaches.lowest - self.job.chuck_z_mm;
+        if chuck < family.guard {
+            out.findings.push(format!(
+                "with an insert of the range {id:?} comes within {chuck:.4} mm of the chuck face {way}"
+            ));
+        }
+        Ok(())
     }
 
     /// How far ahead the feed of the operation `op` moves what the body must
@@ -3169,16 +3246,16 @@ impl RangeReplay {
             reaches.contact = f64::NEG_INFINITY;
         }
         let mut shapes: Vec<Vec<P2>> = pieces.iter().map(|p| Self::swept(family, p)).collect();
-        // A tool change that keeps the carriage within a stated bound: the
-        // tool anywhere from its T word to where this move, its first, starts.
+        // A tool change with a stated bound: the tool anywhere from its T
+        // word to where this move, its first, starts.
         // The program's first tool: from where a second run finds it.
         let target = [start[0], start[2]];
         let corners = match &self.last {
             Some((previous, old)) if *previous != motion.tool => self
                 .job
                 .tool_change
-                .tip_within()
-                .map(|bound| regroup_region(*old, bound, target)),
+                .box_after(*old)
+                .map(|(middle, bound)| regroup_region(middle, bound, target)),
             Some(_) => None,
             None => self
                 .job

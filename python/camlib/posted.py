@@ -233,6 +233,9 @@ def _check_lathe_tool_change(machine, config):
     # the same machine mode, with the bound in place of the offsets.
     within = change.get('tip_within_mm')
     stated = getattr(machine, 'tool_change_tip_within_mm', None)
+    if change['mode'] == 'machine_position_within' or mode == 'machine_position':
+        _check_place_to_change(machine, change)
+        return
     kept = change['mode'] in ('carriage_kept', 'carriage_kept_within')
     if kept != (mode == 'preserve_carriage'):
         if kept:
@@ -334,6 +337,42 @@ def _check_lathe_tool_change(machine, config):
                 f'machine leaves it at {tip} (tool_change_position_mode="table", its tool table '
                 'position_after_mm); state position_after_mm=TurnToolChange.tip_mm(setting)'
             )
+
+
+def _check_place_to_change(machine, change):
+    """The control takes the carriage to a place of its own to change tools, known within a bound: the setup and the
+    machine both say so, with the same place and the same bound. No offset is read and no table position; each change
+    is checked in the posted output (its T word, then its rapid to the start position)."""
+    from .turning import TurnToolChange
+
+    at, within = change.get('tip_at_mm'), change.get('tip_within_mm')
+    stated = (machine.tool_change_tip_at_mm, machine.tool_change_tip_within_mm)
+    if change['mode'] != 'machine_position_within':
+        raise ValueError(
+            'the machine takes the carriage to a place of its own at every tool change '
+            f'(tool_change_position_mode="machine_position"), but the setup\'s tool change is {change["mode"]}: plan '
+            f'with Setup(tool_change=TurnToolChange.machine_position(tip_at_mm={stated[0]}, tip_within_mm={stated[1]}))'
+        )
+    said = TurnToolChange.machine_position(tip_at_mm=tuple(at), tip_within_mm=tuple(within))
+    if machine.tool_change_position_mode != 'machine_position':
+        raise ValueError(
+            'the setup says the control takes the carriage to a place of its own to change tools '
+            f'(TurnToolChange.machine_position(tip_at_mm={said.tip_at_mm}, tip_within_mm={said.tip_within_mm})), but '
+            f'the machine\'s tool_change_position_mode is "{machine.tool_change_position_mode}": declare '
+            'tool_change_position_mode="machine_position" with the same tool_change_tip_at_mm and '
+            "tool_change_tip_within_mm if its control does, or plan with the machine's tool change"
+        )
+    if (said.tip_at_mm, said.tip_within_mm) != stated:
+        raise ValueError(
+            f'the setup checks each tool change with the tools\' tips within {said.tip_within_mm} of {said.tip_at_mm} '
+            f'(tip_within_mm and tip_at_mm), but the machine states {stated[1]} and {stated[0]} '
+            '(tool_change_tip_within_mm and tool_change_tip_at_mm): one lathe changes tools at one place; state the '
+            'same values in both'
+        )
+    if machine.crash_model is not None:
+        from ._buffers import native
+
+        native.check_lathe_machine_route(json.dumps(change))
 
 
 def _is_stop(events):
@@ -646,8 +685,8 @@ class PostedRun(RecordedRun):
             self._engine.beginning_operation = beginning
             self._begin = self._engine.begin(self._source_header, run_id=run_id, cancel=self._post_cancel)
             begin = self._begin.data
-            # A lathe whose tool change keeps the carriage within a bound
-            # regroups every new tool to the start position as the program
+            # A lathe whose tool change is known within a bound regroups
+            # every new tool to the start position as the program
             # writes it, at the output resolution (#424). Where the start is
             # off that resolution's grid, the replay checks each change from
             # the written point; a refusal there names the setup's start and

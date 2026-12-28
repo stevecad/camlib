@@ -56,7 +56,8 @@ Premises (declared, not checked on the machine):
   "Completes the tool change at this position" (p. 385). So the job says how far apart the tips are
   (``MillTurnJob(tool_change=TurnToolChange.carriage_kept(...))``) or is checked on a crash_model, and each new tool is
   checked from there. With Settings 337 to 339 (Safe Tool Change Location) set, the control moves the turret there "for
-  every tool change" (p. 475): ``tool_change_in_place=False`` and ``TurnToolChange.machine_position(...)``.
+  every tool change" (p. 475): ``tool_change_in_place=False`` and ``TurnToolChange.machine_position(...)``, from where a
+  tool's tip is there and how far any other's can be from it, or from each tool's offset.
 - A repeated G195 stroke in one hole is not said to enter the thread already cut: peck tapping is refused.
 """
 
