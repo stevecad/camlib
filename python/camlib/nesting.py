@@ -261,6 +261,11 @@ class Nest:
     lead_room: str = "all_round"
     # The cut's overcut_mm (part of the room kept with lead_room="at_leads").
     overcut_mm: float = 0.0
+    # The cut's compensation and reverse: a control that applies the kerf
+    # itself pierces and ends a crop cut half a kerf beside its line, and the
+    # remnant gives that up too. The layout is the same either way.
+    compensation: str = "computer"
+    reverse: bool = False
 
     @classmethod
     def for_cut(cls, cut, sheet, parts, *, part_spacing_mm, edge_margin_mm, resolution_mm, **options):
@@ -280,6 +285,8 @@ class Nest:
             corner_loops=cut.corner_loops,
             chain=cut.chain,
             overcut_mm=cut.overcut_mm,
+            compensation=cut.compensation,
+            reverse=cut.reverse,
             boundary_tolerance_mm=cut.boundary_tolerance_mm,
             tolerance_mm=cut.tolerance_mm,
             **options,
@@ -341,7 +348,9 @@ class Nest:
         coordinates, so it is the ``sheet`` of the next Nest when the remnant
         is put back against the same reference; ``camlib.dxf.write_regions``
         saves it as a DXF. ``crop``: the cut's CropCut; its kerf is removed
-        too, so the offcut it frees is one of the remnant's ``pieces``.
+        too, so the offcut it frees is one of the remnant's ``pieces``; with
+        the cut's ``compensation="control"`` (``for_cut`` reads it) so is the
+        half kerf beside its line that it is pierced and ends at.
         ``skeleton``: the cut's SkeletonCutUp; the area it cuts into pieces
         is removed, out to where its cuts run off."""
         region = parts.region if isinstance(parts, NestResult) else parts
@@ -352,6 +361,8 @@ class Nest:
                 sheet=fields["sheet"],
                 parts=_region(region),
                 remnant_margin_mm=remnant_margin_mm,
+                compensation=self.compensation,
+                reverse=self.reverse,
                 **({} if crop is None else dict(crop=crop.to_dict())),
                 **({} if skeleton is None else dict(skeleton=skeleton.to_dict())),
                 **({} if self.chain is None else dict(chain=self.chain.to_dict())),

@@ -8,6 +8,7 @@ import math
 import unittest
 
 import camlib
+from camlib.planar import Boundary, Component, PlanarRegion
 from camlib.simulation import OperationUpdate, VerificationUpdate
 
 from test_nesting import PLATE, SHEET, WASHER, cut, in_region, nest
@@ -240,6 +241,54 @@ class CropCutTest(unittest.TestCase):
         sheet = camlib.sheet_report(out["reports"].values())
         self.assertAlmostEqual(sheet.cut_length_mm, sum(length(c) for c in cuts))
         self.assertEqual(sheet.pierces, len([e for e in out["events"] if e["kind"] == "dwell"]))
+
+    def test_no_cell_a_control_offset_crop_cut_removed_lies_in_the_remnant(self):
+        # A control that applies the kerf itself pierces and ends the crop cut
+        # half a kerf beside its line. Independent of the construction: every
+        # cell the simulated cut removed lies outside the remnant, at the
+        # tightest claim (no pierce clearance, no margin). The remnant of the
+        # same cut with a computed kerf would hold some of them.
+        from camlib.simulation import Simulation
+
+        plate = PlanarRegion("plate", (Component(Boundary.polygon(((0, 0), (70, 0), (70, 50), (0, 50)))),))
+        for reverse in (False, True):
+            op = replace(cut(), compensation="control", reverse=reverse, pierce_clearance_mm=0)
+            planned = camlib.Nest.for_cut(
+                op,
+                SHEET,
+                (camlib.NestPart(plate, 1, (0,)),),
+                part_spacing_mm=1,
+                edge_margin_mm=3,
+                resolution_mm=1,
+            )
+            self.assertEqual((planned.compensation, planned.reverse), ("control", reverse))
+            result = planned.run()
+            x, y = (math.ceil(v) + 12 for v in result.used_bounds_mm[2:])
+            for points in (((x, 0), (x, 120)), ((x, 120), (x, 0)), ((x, 0), (x, y), (0, y)), ((0, y), (x, y), (x, 0))):
+                with self.subTest(reverse=reverse, points=points):
+                    crop = camlib.CropCut(points)
+                    left = planned.remnant(result, remnant_margin_mm=0, crop=crop)
+                    computed = replace(planned, compensation="computer").remnant(result, remnant_margin_mm=0, crop=crop)
+                    self.assertLess(left.area_mm2, computed.area_mm2)
+                    with Simulation(
+                        stock=camlib.StockSpec((0, 0, 0), (200, 120, 3), 0.25),
+                        tools=(op.tool,),
+                        operations=(replace(op, parts=result.region, crop=crop),),
+                        revision="1",
+                        initial_position_mm=(0, 0, 40),
+                    ) as sim:
+                        for _ in sim.run_operations():
+                            pass
+                        s = sim.state
+                        self.assertTrue(s.finished)
+                        cells = [
+                            ((i + 0.5) * s.dx, (j + 0.5) * s.dy)
+                            for j in range(s.ny)
+                            for i in range(s.nx)
+                            if s.heights[2 * (j * s.nx + i)] < 3 - 1e-9
+                        ]
+                    self.assertEqual([p for p in cells if in_region(p, left.region)], [])
+                    self.assertTrue(any(in_region(p, computed.region) for p in cells))
 
     def test_a_crop_cut_through_a_part_is_refused(self):
         result = nest().run()
