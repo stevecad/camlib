@@ -924,11 +924,7 @@ impl Groove {
                 };
                 // The cutter is widest there this far ahead of its tip.
                 let ahead = dot(flank.point(height), f);
-                let [low, high] = if sign > 0. {
-                    [0., inner]
-                } else {
-                    [-inner, 0.]
-                };
+                let [low, high] = if sign > 0. { [0., inner] } else { [-inner, 0.] };
                 let polygons: Vec<Vec<Vec3>> = self
                     .own
                     .facets_in(place, [span[0], low, 0.], [span[1], high, self.rim[0]])

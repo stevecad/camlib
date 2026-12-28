@@ -2,7 +2,6 @@
 for LinuxCNC and for SINUMERIK 840D sl, and read here again by readers of the test's own. What the words say is held to
 the finished edge by its definition, and the sheet is cut by the program as it was read back."""
 
-from dataclasses import replace
 from functools import lru_cache
 import math
 from pathlib import Path

@@ -396,8 +396,11 @@ impl Kerfs {
         half: f64,
     ) -> Result<(), String> {
         let swept = swept(pose, sheet, fine)?;
-        self.hulls
-            .extend(swept.into_iter().map(|(points, error)| (points, error, half)));
+        self.hulls.extend(
+            swept
+                .into_iter()
+                .map(|(points, error)| (points, error, half)),
+        );
         Ok(())
     }
     /// The whole way of a firing just cut, at the sheet's top and bottom.

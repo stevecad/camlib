@@ -736,7 +736,11 @@ pub fn certain_mesh(
     let solid: Vec<HeightBounds> = cells
         .iter()
         .map(|c| {
-            let top = if c.lower_mm > bottom { c.lower_mm } else { base };
+            let top = if c.lower_mm > bottom {
+                c.lower_mm
+            } else {
+                base
+            };
             HeightBounds {
                 lower_mm: top,
                 upper_mm: top,
@@ -967,8 +971,7 @@ pub(crate) fn clip(triangle: [Vec3; 3], rect: [f64; 4]) -> Vec<Vec3> {
                 // Between the edge's own ends, whatever the rounding: a point
                 // of an edge on a cell's side stays on it.
                 for m in 0..3 {
-                    point[m] =
-                        (a[m] + t * (b[m] - a[m])).clamp(a[m].min(b[m]), a[m].max(b[m]));
+                    point[m] = (a[m] + t * (b[m] - a[m])).clamp(a[m].min(b[m]), a[m].max(b[m]));
                 }
                 point[axis] = value;
                 point

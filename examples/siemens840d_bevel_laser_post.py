@@ -276,7 +276,7 @@ class Siemens840DLaserBevelPost(Siemens840DRotaryPost):
             self.emit('CLC(-1)')
 
     def on_dwell(self, event):
-        """"The dwell time is programmed in seconds at address F" ([PG, 387])."""
+        """ "The dwell time is programmed in seconds at address F" ([PG, 387])."""
         self.emit('G4', 'F' + self.fixed(event.seconds, 3, ROUND_CEILING)[0])
 
     def on_height_control(self, event):

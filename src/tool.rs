@@ -265,10 +265,7 @@ impl Cutter {
             {
                 return Err(format!(
                     "cutter.{}: the kerfs of a leaning beam are given by its angle from the vertical, in rising order, each at least {} degree above the one before it (the upright beam's is 0) and under 90, with a positive width: not {} mm at {} degrees",
-                    self.id,
-                    KERF_STEP_DEG,
-                    k.kerf_width_mm,
-                    k.angle_deg
+                    self.id, KERF_STEP_DEG, k.kerf_width_mm, k.angle_deg
                 ));
             }
             under = k.angle_deg;
