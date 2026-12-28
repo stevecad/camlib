@@ -1156,6 +1156,16 @@ a tool change):
 2. the rotary move: law P4, a rapid, the linear joints held;
 3. the approach to the next setup's start, in that setup.
 
+A head that leans (`IndexedSetup::leans`) has its setup's Z aslant of the
+machine's. From the start, or a tool change, at the top of the machine's
+travel, a way over the work that is level in the setup climbs on the
+machine, where there is no room. Where the operation's first move leaves
+the travel so, the run first goes over at the machine's own height to the
+line along the tool through that move's end, and the operation is planned
+from there: down along the tool
+(`StreamProducer::over_the_work`). The move is proven clear of the stock
+as an index move is.
+
 with `RotaryClamp { joint, on }` events where the machine declares clamps
 (Haas: "M10/M11 engages/disengages the fourth axis brake. M12/M13
 engages/disengages the fifth axis brake" [Haas mill, p. 245]).
@@ -1217,6 +1227,22 @@ so `q(s) = Rw Fr w(s) + constant`: a rigid image of the setup's tip curve.
   work offset is not touched), so the program is right for the declared
   rotary centres and work offset, which are premises of the machine model
   with their calibration interval, as `work_to_machine` is today.
+  With `e` the error of the work offset, the axes are off by `e` at every
+  angle, and the part, which is where the offset was measured with the
+  table at zero, by `R e` (`R` the work joints' rotation): the tool is off
+  the part by `(R − I) e`, nothing at zero and `2|e|` at half a turn. A
+  mode in which the control turns the offset with the table (tool centre
+  point, `G254`) has the axes off by `R e`, and nothing is left between
+  the two. The machine check bounds what the posted block's mode does
+  (`Checked.offset_turns`), and either where it is not known.
+- *Machine positions.* A `G53` block names the axes' own positions: no
+  offset has a part in it, so the axis stands there exactly
+  (`Checked.machine_mm`) until a block commands it to a work position. The
+  post therefore writes no word for an axis that such a block, or a tool
+  change, has placed and that the next move keeps. At the end of its
+  travel the word would ask for a place that may be beyond it. A way over
+  the work names X and Y both, and before a cut every axis is sent to its
+  work position ([posts.md](posts.md)): the part is where the offset has it.
 - *A head rotary.* The tool axis is not machine Z. A plain length offset
   compensates along machine Z, so the controller must either have a
   tilted-plane or tool-centre-point function, or the program must carry

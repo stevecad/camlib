@@ -158,6 +158,198 @@ class StartPoseTest(unittest.TestCase):
         self.assertIn('straddles the minimum 0.000000 mm', details)
 
 
+class CutUnderThePoseTest(unittest.TestCase):
+    """The first cut right below where the controller placed the axes: they are sent to their work position before it."""
+
+    def program(self, pose, *cuts, mode='table', **settings):
+        from camlib.motion import Program, Spindle, ToolChange, WorkOffset
+
+        tool = drilling_tools()[0]
+        events = (WorkOffset(1), ToolChange(tool.id, 1, 1, pose), Spindle(3000, 'cw'), *cuts)
+        header = Program('under', '1', (tool,), pose, events)
+        m = mill({tool.id: pose}, mode=mode, **settings)
+        return header, replace(
+            m, tools=(ToolSetting.for_tool(tool, number=1, length_register=1, position_after_mm=pose),)
+        )
+
+    def moves(self, *points):
+        from camlib.motion import Line, Motion
+
+        tool = drilling_tools()[0].id
+        return [
+            Motion(k, 'op', tool, Line(a, b), feed, kind)
+            for k, (a, (b, kind, feed)) in enumerate(zip([points[0], *(p[0] for p in points[1:])], points[1:]), 1)
+        ]
+
+    def text(self, header, machine, post=GCodePost):
+        from camlib.post import post_program
+
+        chunks = post_program(header, machine=machine, post=post)
+        return [line['text'] for c in chunks for line in c.data['lines']]
+
+    def test_x_and_y_are_named_before_the_tool_goes_in(self):
+        class Hooks(GCodePost):
+            def on_motion(self, motion):
+                return super().on_motion(motion)
+
+        pose = (0.0, 0.0, 30.0)
+        way = self.moves(
+            pose,
+            ((0.0, 0.0, 5.0), 'rapid', None),
+            ((0.0, 0.0, -5.0), 'plunge', 100.0),
+            ((20.0, 0.0, -5.0), 'cut', 600.0),
+        )
+        header, m = self.program(pose, *way)
+        for post in (GCodePost, Hooks):
+            with self.subTest(post=post.__name__):
+                self.assertEqual(
+                    motion_blocks('\n'.join(self.text(header, m, post))),
+                    ['G0 Z5', 'G1 X0 Y0 F100', 'G1 X0 Y0 Z-5 F100', 'G1 X20 Y0 Z-5 F600'],
+                )
+
+    def test_a_place_no_word_says_is_named_in_the_cut(self):
+        pose = (0.12345, 0.0, 30.0)
+        way = self.moves(pose, ((0.12345, 0.0, 5.0), 'rapid', None), ((0.12345, 0.0, -5.0), 'plunge', 100.0))
+        header, m = self.program(pose, *way)
+        self.assertEqual(
+            motion_blocks('\n'.join(self.text(header, m))),
+            ['G0 Z5', 'G1 Y0 F100', 'G1 X0.123 Y0 Z-5 F100'],
+        )
+
+
+class BeamUnderThePoseTest(unittest.TestCase):
+    def test_a_beam_fires_at_its_work_position(self):
+        from camlib.motion import Beam
+
+        m = mill({'drill3': (0.0, 0.0, 1.5)}, dialect=GCodeDialect.linuxcnc(beam_s_max=1000))
+        post = GCodePost(m)
+        post._placed, post.position_mm = (True, True, True), (0.0, 0.0, 1.5)
+        self.assertEqual(post._call('on_beam', Beam(0)), ['M5'])
+        self.assertEqual(post._placed, (True, True, True))
+        # X and Y; the height is the controller's.
+        self.assertEqual(post._call('on_beam', Beam(100))[0], 'G0 X0 Y0')
+        self.assertEqual(post._placed, (False, False, True))
+        # Named once: the next pierce is where a traverse went.
+        self.assertFalse(post._call('on_beam', Beam(100))[0].startswith('G0'))
+
+    def beam_job(self, start):
+        from test_thermal_leads import LIMITS, cut_job
+
+        tool, job = cut_job(camlib.Lead(2, 2), camlib.Lead(2, 2), (55, 40))
+        job = replace(job, setups=(replace(job.setups[0], initial_position_mm=start),))
+        machine = camlib.Machine(
+            'plasma',
+            (ToolSetting.for_tool(tool, number=1, length_register=1, position_after_mm=start),),
+            dialect=GCodeDialect(beam_s_max=1),
+            tool_change_position_mode='preserve_tip',
+            output_units='mm',
+            decimals=3,
+            planes=('xy', 'xz', 'yz'),
+            max_sweep_rad=6.283185307179586,
+            flood=False,
+            mist=False,
+            **LIMITS,
+        )
+        return job, machine
+
+    def pierce(self):
+        from camlib.simulation import OperationUpdate
+
+        job, _ = self.beam_job((0, 0, 7.5))
+        position = (0, 0, 7.5)
+        with job.regenerate() as run:
+            for item in run:
+                update = item.update
+                if isinstance(update, OperationUpdate):
+                    if any(e['kind'] == 'beam' and e['power_percent'] for e in update.events):
+                        return position
+                elif getattr(update, 'motion', None):
+                    position = tuple(update.motion['curve']['end'])
+
+    def test_a_program_that_starts_where_it_pierces(self):
+        from camlib import LoweringOptions
+
+        x, y, z = self.pierce()
+        x, y = round(x, 3), round(y, 3)
+        job, machine = self.beam_job((x, y, z))
+        lowering = LoweringOptions(native_arcs=True)
+        text = job.post_nc('sheet', machine=machine, lowering=lowering, accept={'unchecked_machine'}).text
+        lines = text.splitlines()
+        on = lines.index('M3 S1')
+        self.assertEqual(lines[on - 1], f'G0 X{x:g} Y{y:g}')
+        # Under the torch the height is the controller's: no block and no word for it.
+        self.assertFalse([line for line in lines[on:] if ' Z' in line])
+        rust = post_job(post_job_input(job, 'sheet', machine=machine, lowering=lowering, accept=('unchecked_machine',)))
+        self.assertEqual(rust['program'].splitlines(), lines, rust.get('refused'))
+
+    def test_a_start_no_word_says(self):
+        # Inch output: 57 mm is X2.2441, read as 57.00014. The head is taken to stand there and the program says so.
+        from camlib import LoweringOptions
+
+        x, y, z = self.pierce()
+        lowering = LoweringOptions(native_arcs=True)
+        for mode in ('preserve_tip', 'table'):
+            job, machine = self.beam_job((x, y, z))
+            machine = replace(machine, output_units='inch', decimals=4, tool_change_position_mode=mode)
+            if mode == 'table':
+                change = camlib.ToolChangeTable.from_machine(machine)
+                job = replace(job, setups=(replace(job.setups[0], tool_change=change),))
+            with self.subTest(mode):
+                text = job.post_nc('sheet', machine=machine, lowering=lowering, accept={'unchecked_machine'}).text
+                lines = text.splitlines()
+                on = lines.index('M3 S1')
+                self.assertEqual(lines[on - 1], f'G0 X{x / 25.4:.4f} Y{y / 25.4:.4f}')
+                rust = post_job(
+                    post_job_input(job, 'sheet', machine=machine, lowering=lowering, accept=('unchecked_machine',))
+                )
+                self.assertEqual((rust['program'] or '').splitlines(), lines, rust.get('refused'))
+
+
+class CompensationUnderThePoseTest(unittest.TestCase):
+    """G41 on its own block: the control joins it with the next block, which must be the lead-in."""
+
+    def test_the_axes_are_over_the_work_before_it(self):
+        from camlib.motion import CutterCompensation, Line, Motion
+
+        m = mill({'drill3': (0.0, 0.0, 2.0)})
+        for own_block in (True, False):
+            dialect = replace(m.dialect, compensation_with_move=not own_block)
+            machine = replace(m, dialect=dialect, tools=(replace(m.tools[0], diameter_register=1),))
+            post = GCodePost(machine)
+            post._placed, post.position_mm, post._plane = (True, True, True), (0.0, 0.0, 2.0), 'xy'
+            post._tool_setting = machine.tools[0]
+            lines = post._call('on_cutter_compensation', CutterCompensation('left'))
+            lines += post._call('on_motion', Motion(1, 'op', 'drill3', Line((0, 0, 2), (5, 0, 2)), 100, 'cut'))
+            with self.subTest(own_block=own_block):
+                self.assertEqual(
+                    lines,
+                    ['G0 X0 Y0 Z2', 'G41 D1', 'G1 X5 Y0 Z2 F100']
+                    if own_block
+                    else ['G1 Y0 Z2 F100', 'G1 G41 D1 X5 Y0 Z2 F100'],
+                )
+
+
+class OutsideAMoveTest(unittest.TestCase):
+    """A block outside a planned move may name the position the machine is at, and nothing else."""
+
+    def test_only_a_block_that_goes_nowhere_is_read(self):
+        from camlib.post import GCodeDecoder, NativeGCodeDecoder
+
+        header, m = CutUnderThePoseTest().program((0.0, 0.0, 30.0))
+        for reader in (GCodeDecoder, NativeGCodeDecoder):
+            with self.subTest(reader.__name__):
+                d = reader(m, header)
+                d.read(['G21', 'G90', 'G91.1', 'G17', 'G94', 'G97', 'G40', 'G49', 'G80', 'G92.1', 'G61.1', 'M5', 'M9'])
+                d.read(['G54'])
+                d.read(['T1', 'M6', 'G43 H1'])
+                self.assertEqual(d.read(['G0 X0 Y0']), [])
+                self.assertEqual(d.read(['G1 X0 Y0 Z30 F100']), [])
+                for block in ('G0 X0.001', 'G1 Z29 F100', 'G2 X0 Y0 I5 J0 F100'):
+                    with self.assertRaisesRegex(ValueError, 'unknown attribution'):
+                        d.read([block])
+                self.assertEqual(tuple(d.position), (0.0, 0.0, 30.0))
+
+
 class OffsetBlockTest(unittest.TestCase):
     """#369: Haas and FANUC headers clear the local shift with G52 X0 Y0 Z0
     (Haas also mirror image, G100 X0 Y0 Z0). Those blocks set an offset or

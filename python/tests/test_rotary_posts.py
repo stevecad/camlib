@@ -246,7 +246,7 @@ class HandWorked(unittest.TestCase):
                 'M3 S5000',
                 'G43 H1',
                 # Level at the height the tool change left, then down.
-                'G0 X3 Y34 Z150',
+                'G0 X3 Y34',
                 'G0 X3 Y34 Z-18',
                 'G0 X3 Y34 Z-36',
                 'G1 X3 Y34 Z-41 F300',
@@ -1694,7 +1694,20 @@ class ThreeAxisUnchanged(unittest.TestCase):
             text.split('\n'),
             [
                 *('G21', 'G90', 'G91.1', 'G17', 'G94', 'G97', 'G40', 'G49', 'G80', 'G92.1', 'G61.1', 'M5', 'M9'),
-                *('G54', 'T2', 'M6', 'G43 H7', 'M3 S12000', 'M8', 'G1 X10 F1200', 'M9', 'M7', 'M5', 'M1'),
+                *(
+                    'G54',
+                    'T2',
+                    'M6',
+                    'G43 H7',
+                    'M3 S12000',
+                    'M8',
+                    'G1 Y0 Z3 F1200',
+                    'G1 X10 Y0 Z3 F1200',
+                    'M9',
+                    'M7',
+                    'M5',
+                    'M1',
+                ),
                 *('M9', 'G49', 'M2', ''),
             ],
         )
@@ -1727,7 +1740,7 @@ class ThreeAxisUnchanged(unittest.TestCase):
             [
                 *('%', 'O1000', 'G21', 'G90', 'G17', 'G94', 'G40', 'G49', 'G80', 'G52 X0 Y0 Z0', 'M5', 'M9'),
                 *('G50', 'G69', 'G100 X0 Y0 Z0', 'G187', 'G61', 'G54', 'T2', 'M6', 'G43 H7', 'M3 S12000', 'M8'),
-                *('G1 X10. F1200.', 'M9', 'M5', 'M0', 'G49', 'M30', '%', ''),
+                *('G1 Y0. Z3. F1200.', 'G1 X10. Y0. Z3. F1200.', 'M9', 'M5', 'M0', 'G49', 'M30', '%', ''),
             ],
         )
 

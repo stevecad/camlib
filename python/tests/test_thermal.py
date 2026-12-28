@@ -819,6 +819,25 @@ class ThermalCutTest(unittest.TestCase):
             lead_out=camlib.Lead(0.5, 0.5),
             cut_height_mm=1,
         )
+        from dataclasses import replace
+
+        lines = self.grbl_laser(j)
+        self.assertEqual(lines.count("M4 S800"), 6)  # laser mode: M4 at 80 % of $30 = 1000
+        self.assertGreaterEqual(lines.count("M5"), 6)
+        # Fixed height: one Z (the cut height) from the first move on.
+        moves = [line for line in lines if line.startswith(("G0 ", "G1 "))]
+        self.assertEqual({w for line in moves for w in line.split() if w[0] == "Z"}, {"Z7"})
+        # Started where its first cut fires, off GRBL's 32-bit grid: the
+        # program names the place before the beam.
+        first = lines.index("M4 S800")
+        at = {w[0]: float(w[1:]) for w in next(v for v in reversed(lines[:first]) if v.startswith("G0 ")).split()[1:]}
+        place = (at["X"], at["Y"], 7.0)
+        lines = self.grbl_laser(replace(j, setups=(replace(j.setups[0], initial_position_mm=place),)))
+        self.assertEqual(lines.count("M4 S800"), 6)
+        code, *words = lines[lines.index("M4 S800") - 1].split()
+        self.assertEqual((code, [float(w[1:]) for w in words]), ("G0", list(place[:2])))
+
+    def grbl_laser(self, j):
         setup = j.compile().setup("sheet")
         header = setup.program_header()
         examples = str(Path(__file__).resolve().parents[2] / "examples")
@@ -857,12 +876,7 @@ class ThermalCutTest(unittest.TestCase):
             text = "".join(chunk.text for chunk in chunks)
         finally:
             source.close()
-        lines = text.splitlines()
-        self.assertEqual(lines.count("M4 S800"), 6)  # laser mode: M4 at 80 % of $30 = 1000
-        self.assertGreaterEqual(lines.count("M5"), 6)
-        # Fixed height: one Z (the cut height) from the first move on.
-        moves = [line for line in lines if line.startswith(("G0 ", "G1 "))]
-        self.assertEqual({w for line in moves for w in line.split() if w[0] == "Z"}, {"Z7"})
+        return text.splitlines()
 
     def test_grbl_laser_pierce_delay_dwells_with_the_beam_on(self):
         # #488. Grbl v1.1 Laser Mode: "When not in motion, M4 dynamic mode turns off the laser"; M3 "keeps the
@@ -1158,7 +1172,8 @@ class WinCNCEdgeStartsTest(unittest.TestCase):
         self.assertLess(lines.index('M61'), lines.index('~L38'))
 
         # Determine the planned start from streamed motion, independently
-        # of the post, then begin there: no XY positioning move is needed.
+        # of the post, then begin there: the plan makes no XY move first, and
+        # the program names the place, which the work offset gives the part.
         position = (0, 0, 7.5)
         with j.regenerate() as run:
             for item in run:
@@ -1169,8 +1184,11 @@ class WinCNCEdgeStartsTest(unittest.TestCase):
                 elif not isinstance(update, VerificationUpdate):
                     position = tuple(update.motion['curve']['end'])
         lines = at(position)
-        first_xy = next(i for i, line in enumerate(lines) if line.startswith(('G0 ', 'G1 ', 'G2 ', 'G3 ')))
-        self.assertLess(lines.index('~L38'), first_xy)
+        moves = [i for i, line in enumerate(lines) if line.startswith(('G0 ', 'G1 ', 'G2 ', 'G3 '))]
+        first, second = moves[:2]
+        code, *words = lines[first].split()
+        self.assertEqual((code, [float(w[1:]) for w in words]), ('G0', list(position[:2])))
+        self.assertTrue(first < lines.index('~L38') < second)
 
     def test_edge_start_requires_declared_matching_height_and_thc_control(self):
         from dataclasses import replace

@@ -47,6 +47,7 @@ from .motion import (
 )
 from .post import Chunk, _event_data
 from .postprocessor import (
+    _TRAVERSES,
     _WORD,
     GCodePost,
     NativeGCodeDecoder,
@@ -850,7 +851,7 @@ class RotaryDecoder:
 
     def _offset_turns(self):
         """Whether the work offset turns with the table in the mode in force. Words that are the machine's own axes come
-        through it as it was set (docs/multi-axis.md, 6.1); a tool centre point mode and a table's own plane mode turn it
+        through it as it was set (docs/multi-axis.md, 6.4); a tool centre point mode and a table's own plane mode turn it
         with the part."""
         if self.mode == 'joints':
             return False
@@ -1901,9 +1902,7 @@ class RotaryPostEngine(PostEngine):
         for b in d.blocks:
             # A machine position is exact until a block commands the axis through the work offset.
             if b.machine_mm is not None:
-                self.post._placed = tuple(
-                    v is not None or k for v, k in zip(b.machine_mm, self.post._placed)
-                )
+                self.post._placed = tuple(v is not None or k for v, k in zip(b.machine_mm, self.post._placed))
         self._take_blocks(row, d.blocks)
         tolerance = self.machine.tolerance_mm
         if q is not None:
@@ -2199,11 +2198,11 @@ class RotaryPostEngine(PostEngine):
         if math.dist(over, start) > _SAME:
             self._move_own(row, start, (0, 1, 2))
 
-    def _move_own(self, row, tip, axes):
+    def _move_own(self, row, tip, axes, hold=True):
         """A clear move of the engine's own to a tip position, at the present angles."""
         d, post = self.decoder, self.post
         words = self._words_for(tip)
-        if not post.prefix:
+        if hold and not post.prefix:
             # (With a length word waiting, the block names what the length is taken in.)
             kept = self._kept(words)
             axes = tuple(i for i in axes if not kept[i]) or axes
@@ -2523,6 +2522,10 @@ class RotaryPostEngine(PostEngine):
             turn = math.degrees(math.atan2(columns[0][1], columns[0][0]))
             mapped = SpindleOrient(event.edge_angle_deg + turn)
         name = 'on_' + _event_data(event)['kind']
+        post.position_mm = d.position
+        if self.mode != 'joints':
+            # The words are not the machine's own axes.
+            post._placed = (False, False, False)
         lines = post._call(name, mapped)
         read = d.read(lines, None)
         _same_control(mapped, read, self.machine)
@@ -2676,7 +2679,20 @@ class RotaryPostEngine(PostEngine):
         if self.mode != 'joints':
             return (False, False, False)
         half = 0.5 * (25.4 if self.machine.output_units == 'inch' else 1) * 10**-self.machine.decimals
-        return tuple(k and abs(a - b) <= half for k, a, b in zip(self.post._placed, words, self.decoder.position))
+        kept = tuple(k and abs(a - b) <= half for k, a, b in zip(self.post._placed, words, self.decoder.position))
+        # A way over the work names X and Y both: the tool comes down where the offset has the part.
+        return kept if kept[0] and kept[1] else (False, False, kept[2])
+
+    def _send_to_work(self, motion):
+        """Before a move that is no traverse, the axes still where the control put them go to their work positions
+        (PostProcessor._send_to_work): the part is where the work offset has it."""
+        placed = self.post._placed
+        if self.mode != 'joints' or not any(placed) or motion.kind in _TRAVERSES:
+            return
+        row = _Row([])
+        self._move_own(row, self.decoder.tip, tuple(i for i in range(3) if placed[i]), hold=False)
+        if row.lines:
+            self._rows.append(row)
 
     def _through_hook(self, source, mapped, interval):
         """A move written by the control's three-axis post: ``mapped`` is the plan in the program's words."""
@@ -2685,10 +2701,11 @@ class RotaryPostEngine(PostEngine):
         if self.mode != 'joints':
             # The words are not the machine's own axes.
             post._placed = (False, False, False)
+        self._send_to_work(source)
         c = mapped.curve
         if any(post._placed) and isinstance(c, Line):
             # GCodePost.on_motion leaves out an axis that stands where the move ends.
-            held = self._kept(c.end)
+            post._placed = held = self._kept(c.end)
             mapped = replace(mapped, curve=Line(c.start, tuple(b if k else a for k, a, b in zip(held, c.end, here))))
         post.source_event, post.source_fraction = mapped, interval
         post._operation = source.operation
@@ -2720,6 +2737,7 @@ class RotaryPostEngine(PostEngine):
         """A straight move written word by word: a tool centre point block with the axis still, the joints of a tilted
         head, or a setup whose angles the rotary words round."""
         d, post = self.decoder, self.post
+        self._send_to_work(source)
         words = self._along_tool(source, self._words_for(tip))
         rapid = source.feed_mm_min is None
         if rapid and not self._rapid_runs_straight():
@@ -3286,6 +3304,7 @@ class RotaryPostEngine(PostEngine):
                 words = _Row([])
                 self._own(words, post.block(post.on_law, law))
                 self._rows.append(words)
+        self._send_to_work(motion)
         q, rot, tip = self._piece_state(block, upto)
         goal = tuple(post.grid_angle(v) for v in rot)
         self._next_angles = goal
@@ -3368,9 +3387,7 @@ class RotaryPostEngine(PostEngine):
         found = replace(read[0], id=self._motion_id)
         self.setups[-1]['events'].append(found)
         self._rows.append(
-            _Row(
-                lines, motion=found, deviation=gap, seconds=decoded.seconds, offset_turns=decoded.offset_turns
-            )
+            _Row(lines, motion=found, deviation=gap, seconds=decoded.seconds, offset_turns=decoded.offset_turns)
         )
 
     def _seconds(self, out, turning):

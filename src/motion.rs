@@ -41,6 +41,8 @@ impl Plane {
 /// The shortest line a motion may hold (mm): below it a line has no
 /// direction to normalise by.
 pub const MIN_LINE_MM: f64 = 1e-9;
+/// The refusal of a shorter one.
+pub(crate) const TOO_SHORT: &str = "line must have nonzero length >=1e-9 mm";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -113,6 +115,36 @@ impl Curve {
             Self::Line { end, .. } | Self::Arc { end, .. } | Self::Helix { end, .. } => end,
         }
     }
+    /// The same curve from `start`, a rounding (`MIN_LINE_MM`) off its own:
+    /// an arc stays in its plane.
+    pub(crate) fn starting_at(mut self, tip: Vec3) -> Self {
+        match &mut self {
+            Self::Line { start, .. } => *start = tip,
+            Self::Arc {
+                start,
+                end,
+                center,
+                plane,
+                ..
+            } => {
+                let w = plane.axes()[2];
+                *start = tip;
+                end[w] = tip[w];
+                center[w] = tip[w];
+            }
+            Self::Helix {
+                start,
+                center,
+                plane,
+                ..
+            } => {
+                let w = plane.axes()[2];
+                *start = tip;
+                center[w] = tip[w];
+            }
+        }
+        self
+    }
     /// The same way in plan, level at `z`: a line, or an arc about the tool's
     /// axis.
     pub(crate) fn set_level(&mut self, z: f64) {
@@ -157,7 +189,7 @@ impl Curve {
                 // Numeric safety: a shorter line has no direction to
                 // normalise by.
                 if length < MIN_LINE_MM {
-                    return Err("line must have nonzero length >=1e-9 mm".into());
+                    return Err(TOO_SHORT.into());
                 }
                 (0., 0., length)
             }

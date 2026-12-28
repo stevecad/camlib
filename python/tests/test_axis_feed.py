@@ -403,7 +403,9 @@ class AxisFeedTest(unittest.TestCase):
                 engine.begin(p)
                 engine.consume(p.events[:3])
                 good = engine.consume((replace(event, feed_mm_min=feed),))
-                self.assertEqual([words_of(line['text'])['F'] for line in good.data['lines']], [written])
+                # Z, still where the machine was placed, goes to its work position before the cut.
+                self.assertEqual(good.data['lines'][0]['text'].split()[:2], ['G1', 'Z3'])
+                self.assertEqual([words_of(line['text'])['F'] for line in good.data['lines'][1:]], [written])
                 scope = good.data['nominal_axis_feed']
                 self.assertEqual((scope['source_feed_curves_checked'], scope['decoded_feed_curves_checked']), (1, 1))
                 engine.finish()
@@ -492,7 +494,10 @@ class AxisFeedTest(unittest.TestCase):
                     options = dict(lowering=lowering, decoder=decoder)
                     for feed, slowed in ((601.1, 599.99), (599, 599)):
                         lines = posted(feed, **options)
-                        cut = lines[lines.index('G41 O0.3') :]
+                        # Every axis is over the work before the compensation, whose next block is the lead-in.
+                        on = lines.index('G41 O0.3')
+                        self.assertEqual(lines[on - 1].split()[0], 'G0')
+                        cut = lines[on:]
                         moves = [words_of(v) for v in cut if v.startswith(('G1 ', 'G3 '))]
                         self.assertEqual([v['F'] for v in moves], [feed, slowed, feed])
                         self.assertEqual(moves[1], dict(G=3, X=3.7, Y=3, I=-0.8, J=0, F=slowed))
@@ -509,7 +514,8 @@ class AxisFeedTest(unittest.TestCase):
             with self.subTest(feed=feed):
                 program = replace(p, events=(*p.events[:3], replace(p.events[4], feed_mm_min=feed)))
                 lines = ''.join(c.text for c in post_program(program, machine)).splitlines()
-                self.assertEqual([words_of(v)['F'] for v in lines if v.startswith('G1 ')], [written])
+                # The first names the work position of the axes the cut does not move.
+                self.assertEqual([words_of(v)['F'] for v in lines if v.startswith('G1 ')], [written] * 2)
 
     def test_unknown_rapid_and_explicit_traverse_feed_scope(self):
         p, s = fixture()

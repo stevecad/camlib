@@ -796,51 +796,37 @@ impl IndexedSetup {
             None => Ok(()),
         }
     }
-    /// On the way `down` along the tool that follows the move `over` the
-    /// work: the first point at which every linear axis that `over` would
-    /// take out of its travel is back where `over` starts. None where `down`
-    /// is no such way, or has no such point before its end.
+    /// Down along the tool from `end`: the first point at which every linear
+    /// axis that is out of its travel at `end` is back where it is at
+    /// `start`. None where there is no such point.
     pub(crate) fn corner_within(
         &self,
         tool: &ToolAssembly,
-        over: &Motion,
-        down: &Motion,
-    ) -> Option<Vec3> {
-        let m = self.machine.as_ref()?;
-        let (
-            Curve::Line { start, end: high },
-            Curve::Line {
-                start: from,
-                end: low,
-            },
-        ) = (&over.curve, &down.curve)
-        else {
-            return None;
+        start: Vec3,
+        end: Vec3,
+    ) -> Result<Option<Vec3>, String> {
+        let Some(m) = &self.machine else {
+            return Ok(None);
         };
-        if !down.axis.is_fixed() || high != from || high[..2] != low[..2] || low[2] >= high[2] {
-            return None;
-        }
-        let machine = m.kinematics.prepare().ok()?;
-        let [here, top, bottom] = [start, high, low].map(|p| {
-            machine.linear(
-                self.frame.to_design(*p),
-                &m.rotary_rad,
-                tool.gauge_length_mm,
-            )
-        });
-        let mut share: f64 = 0.;
+        let machine = m.kinematics.prepare()?;
+        let joints =
+            |p: Vec3| machine.linear(self.frame.to_design(p), &m.rotary_rad, tool.gauge_length_mm);
+        let (here, there) = (joints(start), joints(end));
+        let up = slide_direction(&machine, &m.rotary_rad, self.frame.z);
+        let mut down: f64 = 0.;
         for k in 0..3 {
-            if (m.min_mm[k] - GUARD_MM..=m.max_mm[k] + GUARD_MM).contains(&top[k]) {
+            if (m.min_mm[k] - GUARD_MM..=m.max_mm[k] + GUARD_MM).contains(&there[k]) {
                 continue;
             }
-            let s = (here[k] - top[k]) / (bottom[k] - top[k]);
-            // (Not a number where the axis stands still on the way down.)
-            if !(0. ..1.).contains(&s) {
-                return None;
+            let way = (there[k] - here[k]) / up[k];
+            // (Not a number, or no way at all, where the axis stands still
+            // along the tool.)
+            if !(way.is_finite() && way > 0.) {
+                return Ok(None);
             }
-            share = share.max(s);
+            down = down.max(way);
         }
-        Some([high[0], high[1], high[2] + share * (low[2] - high[2])])
+        Ok(Some([end[0], end[1], end[2] - down]))
     }
     /// The moves that turn the machine to the next setup (6.2), each proven
     /// to touch neither the stock nor, where the machine's bodies are

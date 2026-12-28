@@ -197,6 +197,9 @@ class Oracle:
         if g == 1:
             if 'I' in v or 'J' in v:
                 raise ValueError('oracle: line centers')
+            if start == end:
+                # A block that names where the axes stand moves nothing.
+                return []
             curve = Line(start, end)
         else:
             if not {'I', 'J'} <= v.keys():

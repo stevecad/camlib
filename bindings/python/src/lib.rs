@@ -2474,7 +2474,7 @@ impl IntentSession {
     /// unmodified default post: formats and independently decodes them with
     /// `formatter`, then runs the same checks. Returns the chunk, and the
     /// decoder's position and plane after it.
-    #[pyo3(signature=(events_json,formatter,position,units,plane,tool,placed,cancel=None))]
+    #[pyo3(signature=(events_json,formatter,position,units,plane,tool,placed,send_to_work,cancel=None))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn consume_default<'py>(
         &mut self,
@@ -2486,6 +2486,7 @@ impl IntentSession {
         plane: Option<&str>,
         tool: &str,
         placed: (bool, bool, bool),
+        send_to_work: bool,
         cancel: Option<PyRef<'_, PostCancellation>>,
     ) -> PyResult<(
         Bound<'py, PyBytes>,
@@ -2525,6 +2526,7 @@ impl IntentSession {
             units,
             plane,
             [placed.0, placed.1, placed.2],
+            send_to_work,
         )?;
         let decoded: Vec<Vec<Event>> = motions
             .iter()
@@ -3062,7 +3064,8 @@ impl DefaultMotionPost {
     /// a linear block rounds to the current position), the decoded end
     /// position and plane, and which axes are still where the controller
     /// placed them. `units` is the decoder's active unit scale; `placed` the
-    /// post's `_placed` before the batch.
+    /// post's `_placed` before the batch; `send_to_work` whether a cut's other
+    /// axes go to their work positions first (not once a beam has fired).
     #[allow(clippy::type_complexity)]
     fn motions(
         &self,
@@ -3071,6 +3074,7 @@ impl DefaultMotionPost {
         units: f64,
         plane: Option<&str>,
         placed: (bool, bool, bool),
+        send_to_work: bool,
     ) -> PyResult<(
         Vec<Vec<String>>,
         Vec<Option<(MotionWords, Option<&'static str>)>>,
@@ -3096,6 +3100,7 @@ impl DefaultMotionPost {
             units,
             plane,
             [placed.0, placed.1, placed.2],
+            send_to_work,
         )?;
         let point = |p: camlib::motion::Vec3| (p[0], p[1], p[2]);
         let words = decoded
@@ -3152,6 +3157,7 @@ impl DefaultMotionPost {
         units: f64,
         plane: Option<usize>,
         placed: [bool; 3],
+        send_to_work: bool,
     ) -> PyResult<(
         Vec<Vec<String>>,
         Vec<Option<(camlib::motion::Curve, Option<f64>, bool)>>,
@@ -3184,6 +3190,51 @@ impl DefaultMotionPost {
                 ));
             }
             let mut lines = vec![];
+            let end = m.curve.end();
+            // `PostProcessor._send_to_work`: before a cut, an axis still where the
+            // controller placed it goes to its work position.
+            if let Some(feed) = m.feed_mm_min
+                && send_to_work
+                && placed.contains(&true)
+                && !m.kind.is_rapid()
+                && m.kind != MoveKind::Retract
+            {
+                let half = 0.5 * self.unit * 10f64.powi(-(self.decimals as i32));
+                let mut stated = vec![];
+                for i in 0..3 {
+                    if !placed[i] || (end[i] - position[i]).abs() > half {
+                        continue;
+                    }
+                    placed[i] = false;
+                    let word = camlib::post_decode::format_words(
+                        &self.axes[i],
+                        &[position[i]],
+                        self.unit,
+                        self.decimals,
+                    )
+                    .map_err(PyValueError::new_err)?
+                    .concat();
+                    if word[self.axes[i].len()..]
+                        .parse::<f64>()
+                        .is_ok_and(|v| v * self.unit == position[i])
+                    {
+                        stated.push(word);
+                    }
+                }
+                if !stated.is_empty() {
+                    let feed = camlib::post_decode::format_words(
+                        &self.feed,
+                        &[feed],
+                        self.unit,
+                        self.decimals,
+                    )
+                    .map_err(PyValueError::new_err)?;
+                    let block = std::iter::once(declared(&self.linear, "linear")?)
+                        .chain(stated)
+                        .chain(feed);
+                    lines.push(block.collect::<Vec<_>>().join(" "));
+                }
+            }
             let (code, axes, circular) = match &m.curve {
                 Curve::Line { .. } => (
                     if m.kind.is_rapid() && m.feed_mm_min.is_none() {
@@ -3232,7 +3283,6 @@ impl DefaultMotionPost {
             };
             let mut addresses = String::new();
             let mut values = vec![];
-            let end = m.curve.end();
             if let Some((u, v)) = circular {
                 let (e, offsets) = camlib::post_rounding::circular_words(
                     &m.curve,

@@ -11,7 +11,7 @@ use camlib::{
     tool::{PreparedAssembly, ToolAssembly},
     verification::Status,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::f64::consts::{FRAC_PI_2, PI};
 
 /// A run nobody stops: one type for every call, so that the engine is compiled
@@ -848,6 +848,11 @@ fn trunnion(start: f64, extra: Vec<Body>) -> Model {
     m
 }
 fn session(m: &Model, frame: &WorkFrame, start: Vec3) -> Result<Session, String> {
+    session_of(m, frame, start, json!(null))
+}
+/// `dialect`: the letters the program's blocks name the axes by. Without them
+/// every block is taken to name them all.
+fn session_of(m: &Model, frame: &WorkFrame, start: Vec3, dialect: Value) -> Result<Session, String> {
     let manifest: StreamManifest = serde_json::from_value(json!({
         "version": 1,
         "run": {"id": "rotary-machine", "revision": "1"},
@@ -860,7 +865,7 @@ fn session(m: &Model, frame: &WorkFrame, start: Vec3) -> Result<Session, String>
     .unwrap();
     let definition = json!({"machine": {
         "frame": frame, "work_to_machine": m.work_to_machine, "work_offset": 1,
-        "kinematics": m.kinematics, "feed_tolerance_mm_min": 0.1,
+        "kinematics": m.kinematics, "feed_tolerance_mm_min": 0.1, "dialect": dialect,
         "tools": [{"tool": "t1", "length_register": 1}]}});
     Session::new(m.clone(), manifest, &definition, &NEVER)
 }
@@ -1121,7 +1126,7 @@ fn a_program_states_its_own_frame() {
         cube([4., -69., -2.], [6., -61., 2.]),
     );
     let m = trunnion(FRAC_PI_2, vec![clamp]);
-    let begin = |own: serde_json::Value| {
+    let begin = |own: Value| {
         let manifest: StreamManifest = serde_json::from_value(json!({
             "version": 1, "run": {"id": "r", "revision": "1"},
             "stock": {"version": 1, "units": "mm", "min_mm": [100, 100, 0],
@@ -1303,4 +1308,138 @@ fn the_first_turn_is_checked_before_there_is_a_tool() {
     let beyond: Vec<_> = r.findings.iter().map(|f| f.bodies[0].as_str()).collect();
     assert_eq!(beyond, ["axis_a", "axis_z"], "{r:?}");
     assert!(r.findings.iter().all(|f| f.kind == "machine_travel"));
+}
+
+/// A posted block that is a move, read in `turns`' kind of mode and naming
+/// the machine positions `named`.
+fn told(
+    n: usize,
+    text: &str,
+    from: Vec3,
+    to: Vec3,
+    turns: Option<bool>,
+    named: Option<[Option<f64>; 3]>,
+) -> (Line, Checked) {
+    let Event::Motion { mut motion } = line(from, to, MoveKind::Rapid, None, AxisLaw::Fixed) else {
+        unreachable!()
+    };
+    motion.id = n as u64;
+    let (block, mut check) = posted(n, text, Some(motion), vec![], None, None);
+    check.offset_turns = turns;
+    check.machine_mm = named;
+    (block, check)
+}
+fn read(s: &mut Session, blocks: Vec<(Line, Checked)>) -> Result<(), String> {
+    let (lines, checks): (Vec<_>, Vec<_>) = blocks.into_iter().unzip();
+    s.chunk(&lines, &checks, &NEVER)
+}
+
+#[test]
+fn a_work_offset_that_stands_still_is_not_the_turned_part_s_own_error() {
+    // The offset is known to 0.1 in Y. The part was measured with it, so with
+    // the table at zero both are off alike. At A 180 the part is off the
+    // other way: a clamp 0.15 beside the holder (radius 3) is met if the
+    // offset still stands where it was, and 0.15 away if the control turned
+    // it with the table.
+    let status = |angle: f64, turns: Option<bool>, gap: f64| {
+        let (near, far) = (3. + gap, 8.);
+        let clamp = if angle == 0. {
+            cube([-2., near, 48.], [2., far, 52.])
+        } else {
+            cube([-2., -far, -52.], [2., -near, -48.])
+        };
+        let mut m = trunnion(angle, vec![body("clamp", "fixture", Mount::Workpiece, clamp)]);
+        m.work_error_min_mm = [0., -0.1, 0.];
+        m.work_error_max_mm = [0., 0.1, 0.];
+        let frame = WorkFrame {
+            origin_mm: [0.; 3],
+            x: [1., 0., 0.],
+            y: [0., angle.cos().round(), 0.],
+            z: [0., 0., angle.cos().round()],
+        };
+        let start = [-20., 0., 35.];
+        m.initial_axes_mm = [-20., 0., 60.];
+        let mut s = session(&m, &frame, start).unwrap();
+        // The first block takes every axis off its declared start.
+        let near = [-19., 1., 36.];
+        let level = [-19., 0., 35.];
+        let end = [20., 0., 35.];
+        let blocks = vec![
+            told(1, "G0 X-19 Y1 Z36", start, near, turns, None),
+            told(2, "G0 X-19 Y0 Z35", near, level, turns, None),
+            told(3, "G0 X20 Y0 Z35", level, end, turns, None),
+        ];
+        read(&mut s, blocks).unwrap();
+        let r = s.finish(3, &NEVER).unwrap().clone();
+        if r.status != Status::Clear {
+            assert!(
+                r.findings.iter().all(|f| f.bodies.contains(&"clamp".to_string())),
+                "{r:?}"
+            );
+        }
+        r.status
+    };
+    for turns in [Some(false), Some(true), None] {
+        assert_eq!(status(0., turns, 0.15), Status::Clear, "{turns:?}");
+        // Twice the error is all there can be.
+        assert_eq!(status(PI, turns, 0.21), Status::Clear, "{turns:?}");
+    }
+    assert_eq!(status(PI, Some(true), 0.15), Status::Clear);
+    assert_eq!(status(PI, Some(false), 0.15), Status::Uncertain);
+    assert_eq!(status(PI, None, 0.15), Status::Uncertain);
+}
+
+#[test]
+fn a_machine_position_is_exact_until_a_block_names_the_axis() {
+    // Z ends at 60, where a G53 block takes it. The offset is known to 0.02:
+    // through it, 60 may be 60.02.
+    let mut m = trunnion(0., vec![]);
+    m.axes[2].max_mm = 60.;
+    m.work_error_min_mm = [-0.02; 3];
+    m.work_error_max_mm = [0.02; 3];
+    let (high, low) = ([0., 0., 35.], [0., 0., 30.]);
+    let run = |named: Option<[Option<f64>; 3]>, last: &str| {
+        let letters = json!({"axes": ["X", "Y", "Z"], "parentheses_comments": true});
+        let mut s = session_of(&m, &WorkFrame::identity(), high, letters).unwrap();
+        let blocks = vec![
+            told(1, "G0 Z30", high, low, Some(false), None),
+            told(2, "G53 G0 Z60", low, high, Some(false), named),
+            told(3, last, high, [10., 0., 35.], Some(false), None),
+        ];
+        read(&mut s, blocks)?;
+        s.finish(3, &NEVER).cloned()
+    };
+    let named = |z: f64| Some([None, None, Some(z)]);
+    let r = run(named(60.), "G0 X10").unwrap();
+    assert_eq!(r.status, Status::Clear, "{r:?}");
+    // The next block brings it through the offset again.
+    let r = run(named(60.), "G0 X10 Z35").unwrap();
+    let at: Vec<_> = r.findings.iter().map(|f| (f.kind.as_str(), f.motion_id)).collect();
+    assert_eq!((r.status, at), (Status::Uncertain, vec![("machine_travel", Some(3))]));
+    // A work position at the limit is as uncertain as it was.
+    let r = run(None, "G0 X10").unwrap();
+    assert_eq!((r.status, r.findings[0].motion_id), (Status::Uncertain, Some(2)));
+    // The block says another place than the move it was read as.
+    let error = run(named(59.), "G0 X10").unwrap_err();
+    assert!(error.contains("ends with machine Z at 60"), "{error}");
+}
+
+#[test]
+fn an_offset_along_another_axis_is_not_turned_onto_this_one() {
+    // The offset is known to 1 in Y and exactly in Z. At A 90 the part's own
+    // error is along Z, and the axes' is where it was: Z may go to its end.
+    let run = |turns: Option<bool>| {
+        let mut m = trunnion(FRAC_PI_2, vec![]);
+        m.axes[2].max_mm = 60.;
+        m.work_error_min_mm = [0., -1., 0.];
+        m.work_error_max_mm = [0., 1., 0.];
+        let (low, high) = ([0., 0., 30.], [0., 0., 35.]);
+        m.initial_axes_mm = [0., 0., 55.];
+        let mut s = session(&m, &on_its_side(), low).unwrap();
+        read(&mut s, vec![told(1, "G0 Z35", low, high, turns, None)]).unwrap();
+        s.finish(1, &NEVER).unwrap().status
+    };
+    assert_eq!(run(Some(false)), Status::Clear);
+    assert_eq!(run(Some(true)), Status::Uncertain);
+    assert_eq!(run(None), Status::Uncertain);
 }

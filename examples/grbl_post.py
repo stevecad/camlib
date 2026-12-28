@@ -337,12 +337,18 @@ class GrblDecoder(GCodeDecoder):
             output.append(self._length(self.active.length_register))
         return output
 
+    def word_place(self, axis, value_mm):
+        # As GRBL reads the word: binary32, through its machine coordinates.
+        unit = 25.4 if self.machine.output_units == "inch" else 1
+        number = native.grbl_number(f"{value_mm / unit:.{self.machine.decimals}f}")
+        return native.grbl_axis_mm(number, unit, self.machine.work_offset_machine_mm[axis])
+
     def _motion(self, effect, values, context):
         if effect not in ("rapid", "linear"):
             raise ValueError("GRBL is posted with lines only")
         d = self.machine.dialect
         self.validate_initialized()
-        if context is None or self.active is None or self.length is None or self.offset is None or self.tool_pending:
+        if self.active is None or self.length is None or self.offset is None or self.tool_pending:
             raise ValueError("NC motion with unknown attribution/tool/length/offset")
         used = set()
         start = self.position
@@ -360,6 +366,11 @@ class GrblDecoder(GCodeDecoder):
             feed = native.grbl_feed_mm_min(values[d.feed_word], self.units)
         if set(values) - used:
             raise ValueError("unused/unsupported NC words: " + str(sorted(set(values) - used)))
+        if context is None or "id" not in context:
+            # Outside a planned move: only the place the machine is at (GCodeDecoder._motion).
+            if end != start:
+                raise ValueError("NC motion with unknown attribution/tool/length/offset")
+            return None
         motion = Motion(
             context["id"],
             context["operation"],

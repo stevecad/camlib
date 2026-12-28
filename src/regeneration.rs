@@ -500,6 +500,11 @@ impl<'a> Recording<'a> {
             input_hint,
         })
     }
+    /// The operation's moves are not kept for another run.
+    fn discard(&mut self) {
+        (self.pending_key, self.writer) = (None, None);
+        self.prefix.clear();
+    }
     fn needs_record(&self) -> bool {
         self.pending_key.is_some() || self.writer.is_some()
     }
@@ -766,36 +771,72 @@ fn uncached<C: CancelSignal>(
             .iter()
             .find(|t| t.id == operation.tool())
             .ok_or("operation tool missing")?;
-        let mut plan = OperationPlan::prepare_in_run(
-            &manifest,
-            index,
-            producer.stock().unwrap(),
-            producer.position(),
-            producer
-                .completed()
-                .checked_add(1)
-                .ok_or("motion ID overflow")?,
-            cancel,
-        )
-        .map_err(|e| {
-            if changed {
-                producer.explain_tool_change(operation.id(), e)
-            } else {
-                e
+        let make_from = |producer: &mut StreamProducer,
+                         from: crate::motion::Vec3|
+         -> Result<OperationPlan, String> {
+            let mut plan = OperationPlan::prepare_in_run(
+                &manifest,
+                index,
+                producer.stock().unwrap(),
+                from,
+                producer
+                    .completed()
+                    .checked_add(1)
+                    .ok_or("motion ID overflow")?,
+                cancel,
+            )
+            .map_err(|e| {
+                if changed {
+                    producer.explain_tool_change(operation.id(), e)
+                } else {
+                    e
+                }
+            })?;
+            if let Some(solid) = producer.solid_stock() {
+                // The stock is the part's: a setup of a job that shares it is
+                // placed there (`crate::indexed`), any other run's coordinates
+                // are the stock's own.
+                let own = crate::motion::WorkFrame::identity();
+                let frame = manifest.indexed.as_ref().map_or(&own, |setup| &setup.frame);
+                plan.read_solid(solid, frame, cancel)?;
+                if let Some((axis, apart)) = plan.about() {
+                    let axis = axis.placed(frame);
+                    producer.turns_about(axis, apart);
+                }
             }
-        })?;
-        if let Some(solid) = producer.solid_stock() {
-            // The stock is the part's: a setup of a job that shares it is
-            // placed there (`crate::indexed`), any other run's coordinates
-            // are the stock's own.
-            let own = crate::motion::WorkFrame::identity();
-            let frame = manifest.indexed.as_ref().map_or(&own, |setup| &setup.frame);
-            plan.read_solid(solid, frame, cancel)?;
-            if let Some((axis, apart)) = plan.about() {
-                let axis = axis.placed(frame);
-                producer.turns_about(axis, apart);
-            }
-        }
+            Ok(plan)
+        };
+        let rejoin = |producer: &mut StreamProducer, refusal: String| {
+            let (from, stock) = (producer.position(), producer.stock()?.clone());
+            plan_from_its_point(refusal, from, &stock, cancel, |p| make_from(producer, p))
+        };
+        let make = |producer: &mut StreamProducer| {
+            let from = producer.position();
+            make_from(producer, from).or_else(|e| rejoin(producer, e))
+        };
+        let mut plan = make(producer)?;
+        let mut events = plan.take_events();
+        // With a head that leans, the way over the work may have to go
+        // another way than the plan's: its first move is looked at first.
+        let leans = manifest.indexed.as_ref().is_some_and(|s| s.leans());
+        let mut first = if leans {
+            Some(
+                match plan.next_motion_with_stock(producer.stock()?, cancel) {
+                    Err(e) => {
+                        plan = rejoin(producer, e)?;
+                        events = plan.take_events();
+                        plan.next_motion_with_stock(producer.stock()?, cancel)?
+                    }
+                    Ok(motion) => motion,
+                },
+            )
+        } else {
+            None
+        };
+        let over = match &first {
+            Some(Some(motion)) => producer.over_the_work(motion)?,
+            _ => None,
+        };
         meter.report(plan.progress())?;
         send(&encode_operation_control(
             &manifest,
@@ -808,8 +849,17 @@ fn uncached<C: CancelSignal>(
             },
             DEFAULT_FRAME_LIMIT,
         )?)?;
+        if let Some(motion) = over {
+            // The run's own move; the operation is planned from its end.
+            let what = "the way over the work";
+            let mut out = |bytes: &[u8]| send(bytes);
+            push_between(producer, index, what, motion, true, cancel, &mut out)?;
+            plan = make(producer)?;
+            events = plan.take_events();
+            first = None;
+        }
+        let mut sent = events.clone();
         // Events due before the first motion (a canned cycle).
-        let events = plan.take_events();
         if !events.is_empty() {
             send(&encode_operation_control(
                 &manifest,
@@ -825,28 +875,24 @@ fn uncached<C: CancelSignal>(
         }
         let guard =
             crate::limits::LinkGuard::new(operation.limits(), tool, manifest.sweep.tolerance_mm)?;
-        // A move planned with the one before it, and its events.
-        let mut waiting = None;
-        loop {
-            let (motion, events) = match waiting.take() {
-                Some(planned) => planned,
-                None => {
-                    let stock = producer.stock().unwrap();
-                    let Some(motion) = plan.next_motion_with_stock(stock, cancel)? else {
-                        break;
-                    };
-                    let events = plan.take_events();
-                    if producer.climbs_out(&motion)
-                        && let Some(down) = plan.next_motion_with_stock(stock, cancel)?
-                    {
-                        let (over, down) = producer.over_the_work(motion, down);
-                        waiting = Some((down, plan.take_events()));
-                        (over, events)
-                    } else {
-                        (motion, events)
+        let mut cut = false;
+        while let Some(motion) = match first.take() {
+            Some(motion) => motion,
+            None => match plan.next_motion_with_stock(producer.stock()?, cancel) {
+                Err(e) if !cut => {
+                    plan = rejoin(producer, e.clone())?;
+                    let due = still_due(&sent, plan.take_events(), e)?;
+                    if !due.is_empty() {
+                        sent.extend(due.iter().cloned());
+                        send_events(producer, operation, due, &mut |bytes: &[u8]| send(bytes))?;
                     }
+                    plan.next_motion_with_stock(producer.stock()?, cancel)?
                 }
-            };
+                motion => motion?,
+            },
+        } {
+            cut |= !motion.kind.is_rapid();
+            let motion = joined(motion, producer.position());
             let motion = manifest.retract_policy(
                 motion,
                 producer.stock().unwrap(),
@@ -866,6 +912,10 @@ fn uncached<C: CancelSignal>(
                 if let Some(check) = check {
                     send(&check)?;
                 }
+            }
+            let events = plan.take_events();
+            if !cut {
+                sent.extend(events.iter().cloned());
             }
             if !events.is_empty() {
                 send(&encode_operation_control(
@@ -911,6 +961,61 @@ fn uncached<C: CancelSignal>(
     }
     send(&producer.finish(DEFAULT_FRAME_LIMIT)?)?;
     Ok(())
+}
+/// The plan of an operation that starts a rounding off the point it goes to
+/// first: the setup's start given as 35.245, the pierce computed as
+/// 35.245000000000005. The way there is shorter than a line can be, and has no
+/// direction. That point is learned from plans made a nanometre to the side,
+/// and the operation is planned from it: the tool stands there, and its first
+/// move is started where it stands to the bit (`joined`). Any other `refusal`
+/// is the operation's.
+fn plan_from_its_point(
+    refusal: String,
+    from: crate::motion::Vec3,
+    stock: &crate::stock::Stock,
+    cancel: &impl CancelSignal,
+    mut make: impl FnMut(crate::motion::Vec3) -> Result<OperationPlan, String>,
+) -> Result<OperationPlan, String> {
+    if !refusal.contains(crate::motion::TOO_SHORT) {
+        return Err(refusal);
+    }
+    let mut point = from;
+    // A plan is asked for its first move only (the next needs it made): the way
+    // over in the plane, or where a height comes first, that and then the way.
+    for aside in [[1e-6, 1e-6, 0.], [0., 0., 1e-6], [1e-6, 1e-6, 0.]] {
+        let beside = std::array::from_fn(|k| point[k] + aside[k]);
+        let motion = make(beside).and_then(|mut p| p.next_motion_with_stock(stock, cancel));
+        let Ok(Some(motion)) = motion else { continue };
+        let end = motion.curve.end();
+        if (0..3).all(|k| (end[k] - from[k]).abs() < crate::motion::MIN_LINE_MM) {
+            point = end;
+        }
+    }
+    if point == from {
+        return Err(refusal);
+    }
+    make(point)
+}
+/// The events a plan made again (`plan_from_its_point`) has due before its
+/// first move, without those the operation `sent` already: with no way to its
+/// point left, the beam that fires there is one. Where they do not begin with
+/// what was sent, the `refusal` stands.
+fn still_due(sent: &[Event], due: Vec<Event>, refusal: String) -> Result<Vec<Event>, String> {
+    if !due.starts_with(sent) {
+        return Err(refusal);
+    }
+    Ok(due.into_iter().skip(sent.len()).collect())
+}
+/// `motion`, started where the tool stands when its plan has it a rounding off
+/// (`plan_from_its_point`).
+fn joined(mut motion: Motion, position: crate::motion::Vec3) -> Motion {
+    let start = motion.curve.start();
+    if start != position
+        && (0..3).all(|k| (start[k] - position[k]).abs() < crate::motion::MIN_LINE_MM)
+    {
+        motion.curve = motion.curve.starting_at(position);
+    }
+    motion
 }
 /// The run's own moves after operation `index`'s last, before its end: the
 /// turn that stands the tool up again after an operation that left it tilted,
@@ -1001,7 +1106,8 @@ fn after_operation<C: CancelSignal>(
     }
     Ok(())
 }
-/// Check, commit and send one of the run's own moves after operation `index`.
+/// Check, commit and send one of the run's own moves before or after those
+/// operation `index` planned.
 /// `prove`: refuse it when it is not shown clear of the stock, whatever checks
 /// are configured (a move no person stated).
 fn push_between<C: CancelSignal>(
@@ -1193,24 +1299,35 @@ fn cached<C: CancelSignal>(
                 .find(|t| t.id == op.tool())
                 .ok_or("operation tool missing")?
                 .clone();
-            let mut plan = {
-                #[cfg(feature = "profile-planning")]
-                let _profile = crate::planning_profile::span("regeneration.plan.prepare");
+            let prepare = |producer: &StreamProducer, from, first_id| {
                 OperationPlan::prepare_in_run(
                     producer.manifest(),
                     index,
                     producer.stock()?,
-                    producer.position(),
-                    base.checked_add(1).ok_or("motion ID overflow")?,
+                    from,
+                    first_id,
                     cancel,
                 )
-                .map_err(|e| {
-                    if changed {
-                        producer.explain_tool_change(op.id(), e)
-                    } else {
-                        e
-                    }
-                })?
+            };
+            let (mut cut, mut sent) = (false, vec![]);
+            let mut plan = {
+                #[cfg(feature = "profile-planning")]
+                let _profile = crate::planning_profile::span("regeneration.plan.prepare");
+                let first_id = base.checked_add(1).ok_or("motion ID overflow")?;
+                let from = producer.position();
+                prepare(producer, from, first_id)
+                    .or_else(|e| {
+                        plan_from_its_point(e, from, producer.stock()?, cancel, |from| {
+                            prepare(producer, from, first_id)
+                        })
+                    })
+                    .map_err(|e| {
+                        if changed {
+                            producer.explain_tool_change(op.id(), e)
+                        } else {
+                            e
+                        }
+                    })?
             };
             meter.report(plan.progress())?;
             let begin = serde_json::to_value(plan.report()).map_err(|e| e.to_string())?;
@@ -1238,6 +1355,7 @@ fn cached<C: CancelSignal>(
                 &stats,
                 &mut send,
             )?;
+            sent.extend(recording.header.start_events.iter().cloned());
             if !recording.header.start_events.is_empty() {
                 send_events(
                     producer,
@@ -1254,8 +1372,30 @@ fn cached<C: CancelSignal>(
             while let Some(motion) = {
                 #[cfg(feature = "profile-planning")]
                 let _profile = crate::planning_profile::span("regeneration.plan.next");
-                plan.next_motion_with_stock(producer.stock()?, cancel)?
+                match plan.next_motion_with_stock(producer.stock()?, cancel) {
+                    Err(e) if !cut => {
+                        let first_id = producer.completed() + 1;
+                        plan = plan_from_its_point(
+                            e.clone(),
+                            producer.position(),
+                            producer.stock()?,
+                            cancel,
+                            |from| prepare(producer, from, first_id),
+                        )?;
+                        let due = still_due(&sent, plan.take_events(), e)?;
+                        // An entry has no place for them: it is not saved.
+                        recording.discard();
+                        if !due.is_empty() {
+                            sent.extend(due.iter().cloned());
+                            send_events(producer, &op, due, &mut send)?;
+                        }
+                        plan.next_motion_with_stock(producer.stock()?, cancel)?
+                    }
+                    motion => motion?,
+                }
             } {
+                cut |= !motion.kind.is_rapid();
+                let motion = joined(motion, producer.position());
                 let motion = producer.manifest().retract_policy(
                     motion,
                     producer.stock()?,
@@ -1265,6 +1405,9 @@ fn cached<C: CancelSignal>(
                     g.check(&motion)?;
                 }
                 let events = plan.take_events();
+                if !cut {
+                    sent.extend(events.iter().cloned());
+                }
                 if recording.needs_record() {
                     let (frame, check, delta) = producer.push_recorded_motion(
                         motion.clone(),

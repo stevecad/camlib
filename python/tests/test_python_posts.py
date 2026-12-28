@@ -1001,8 +1001,8 @@ class PythonPosts(unittest.TestCase):
         # Single-motion shortcut also follows arbitrary declared codes/addresses.
         d = replace(m.dialect, axes=('U', 'V', 'W'), feed_word='E').with_commands(linear='G101')
         chunks = list(post_program(p, replace(m, dialect=d)))
-        # V and W stay where the tool change placed them: no words (#367).
-        self.assertIn('G101 U10 E1200', chunks[1].text)
+        # V and W stand where the tool change placed them: the cut is made at their work positions.
+        self.assertIn('G101 V0 W3 E1200\nG101 U10 V0 W3 E1200\n', chunks[1].text)
         self.assertEqual(chunks[1].motions, (p.events[4],))
 
     def test_immutable_decoder_tables_and_custom_mutable_state_keep_batch_isolation(self):

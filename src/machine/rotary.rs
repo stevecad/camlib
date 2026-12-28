@@ -843,7 +843,7 @@ pub(super) struct Loose {
     turned: f64,
 }
 /// What the work offset's error does to a commanded position once the
-/// workpiece has turned (docs/multi-axis.md, 6.1). The error is the same
+/// workpiece has turned (docs/multi-axis.md, 6.4). The error is the same
 /// vector in both cases with every joint at zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Follows {
@@ -1018,9 +1018,9 @@ impl Loose {
         let e: [[f64; 2]; 3] = std::array::from_fn(|k| {
             // The interval over every way the axis may be put there: turned
             // with the workpiece, as the machine stands, not at all.
-            let over = |ways: [(bool, [f64; 2]); 3]| {
-                ways.into_iter()
-                    .filter_map(|(may, r)| may.then_some(r))
+            let over = |ways: &[(bool, [f64; 2])]| {
+                ways.iter()
+                    .filter_map(|&(may, r)| may.then_some(r))
                     .reduce(hull)
                     .unwrap_or([0.; 2])
             };
@@ -1037,23 +1037,19 @@ impl Loose {
                     let w = |own, straight| carried(turned, &self.work, k, own, straight);
                     let g = |own| carried(spindle, &self.gauge, k, own, 0.);
                     (
-                        over([
+                        over(&[
                             (turns, w(by + own, 0.)),
                             (stands, w(own, by)),
                             (untouched, w(own, 0.)),
                         ]),
-                        over([
-                            (commanded, g(by - tip)),
-                            (unmeasured, g(-tip)),
-                            (false, [0.; 2]),
-                        ]),
+                        over(&[(commanded, g(by - tip)), (unmeasured, g(-tip))]),
                     )
                 }
                 None => {
                     let (p, q) = (farthest(&self.work), farthest(&self.gauge));
                     let within = |r: f64| [-r, r];
                     (
-                        over([
+                        over(&[
                             (turns, within((by + own).abs() * p)),
                             (
                                 stands,
@@ -1061,10 +1057,9 @@ impl Loose {
                             ),
                             (untouched, within(own.abs() * p)),
                         ]),
-                        over([
+                        over(&[
                             (commanded, within((by - tip).abs() * q)),
                             (unmeasured, within(tip.abs() * q)),
-                            (false, [0.; 2]),
                         ]),
                     )
                 }
