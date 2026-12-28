@@ -7,6 +7,10 @@ References, by printed page:
   same G00, G04, G32, G50, G61, T and M rules).
 - [LPW] Haas Lathe Programming Workbook, Haas Automation, copyright 2015:
   the decimals of each address (p. 24-26).
+- [MOM] Haas Mill Operator's Manual, Next Generation Control, 96-8210
+  revision T, March 2023: the unit of G187's E (p. 334).
+- [LOM05] Haas Lathe Operator's Manual, 96-8700 revision L, June 2005 (the
+  control before this one): how a tapered thread's leads are measured (p. 128).
 
 Live tools, the C axis and Y are examples/haas_millturn_post.py's, for the
 same control. See docs/haas-lathe-post.md.
@@ -18,6 +22,7 @@ Program shape:
     G21 G18 G40 G80 G97 G98 G61    one code a block
     M5, M9, G54                    one M code a block (LOM p. 405)
     T0101                          tool 01 with offset 01 (LOM p. 171)
+    G0 X.. Z..                     to the start position
     G50 S3000 / G96 S200 M3        constant surface speed with its limit
     (or G50 S4000 / G97 S600 M3)
     G99 F0.25                      feed per revolution
@@ -34,15 +39,21 @@ What the manual says, and what this post does about it:
   Setting 335 can make it one, p. 474): rapids move one axis at a time.
 - G61: "Rapid and interpolated moves will decelerate to an exact stop before
   another block is processed" (LOM p. 328). Without it the control may round
-  a corner by up to Setting 85, 0.05 in as delivered (p. 452). G187 E bounds
-  that rounding too, but the manual does not say in which unit E is read.
+  a corner by up to Setting 85, 0.05 in as delivered (p. 452). G187 E, in the
+  program's unit ("E0.002 (inch) or E0.05 (metric)", MOM p. 334), would bound
+  that rounding instead of removing it. It is not written: the rounding comes
+  on top of what the check has already allowed the words, and at an E of a
+  turned part's tolerance the control may "operate as if it is in exact stop
+  mode" all the same (LOM p. 379). See docs/haas-lathe-post.md, Exact stop.
 - G50 S: "The control will not allow the spindle to exceed the S address
   value", and "To cancel this command, use another G50 and specify the
   maximum spindle RPM for the machine" (LOM p. 326-327). So the limit of a
   constant surface speed cut would hold back a later drill: a spindle speed
   above the limit in force gets a new G50 first.
 - G32: "G99 (Feed per Revolution) must be active", F is the lead, and on a
-  taper "set the feedrate to the larger of the two leads" (LOM p. 323).
+  taper "set the feedrate to the larger of the two leads" (LOM p. 323), the
+  one along X a "Radius value" (LOM05 p. 128, the same rule and figure with
+  its legend): the lead along Z up to 45 degrees a side.
 - F takes six decimals in inches and in millimetres: "on this control you can
   specify F to six place accuracy" (LPW p. 24; 12 threads an inch are
   F.083333, p. 109). X, Z, I and K take four in inches and three in
@@ -57,6 +68,11 @@ What the manual says, and what this post does about it:
   work offsets" (p. 171). The new tool's tip is then not where the old one's
   was. An unclamping turret comes toward the spindle "a tiny amount (perhaps
   .1-.2")" (p. 385): keep the tool change position that much further clear.
+- So after its first T word too the program goes to its start position
+  before anything else, X and Z in one rapid. The first T word finds the
+  turret where the last part left it, with the last tool's tip at the start
+  position: the first tool's is off it by the difference of the two offsets,
+  and a move along one axis alone would run at whatever the other then is.
 - S is a whole number (LOM p. 169, "Snnnn"): a speed that is not one in the
   program's units is refused, naming the nearest.
 - G41/G42 start in the block of a straight X or Z move and G40 ends them in
@@ -149,7 +165,8 @@ def _dialect(dwell_max_s=None):
         x_diameter=True,
         tool_change="lathe_t",
         thread_lead_word="F",
-        # LOM p. 323: on a taper F is "the larger of the two leads".
+        # LOM p. 323: on a taper F is "the larger of the two leads"; LOM05
+        # p. 128: "Lx = Lead along X axis (Radius value)".
         thread_taper_lead="long_axis",
         # LOM p. 179: G41/G42 with the approach move, G40 with the departure
         # move; the T word's offset holds the nose radius (p. 326).
@@ -266,7 +283,14 @@ class HaasLathePost(GCodePost):
     def on_tool_change(self, event):
         # G99 was for the thread alone: the new tool feeds per minute.
         self._feed_per_minute_again()
+        first = not getattr(self, "_lathe_tool_mounted", False)
         super().on_tool_change(event)
+        if first:
+            # The program's own start, stated: nothing before this block says
+            # where the axes stand (the generic post leaves an axis that its
+            # first moves keep without a word).
+            d, p = self.machine.dialect, event.position_after_mm
+            self.emit(d.code("rapid"), *self.words((d.axes[0], d.axes[2]), (p[0], p[2])))
 
     def _feed_per_minute_again(self):
         if self._per_rev and not getattr(self, "_feed_rev", None):
@@ -307,17 +331,9 @@ class HaasLathePost(GCodePost):
         c = motion.curve
         if c.start[1] != 0 or c.end[1] != 0:
             raise ValueError("two-axis turning has no Y: every move stays at y = 0")
-        across, along = abs(c.end[0] - c.start[0]), abs(c.end[2] - c.start[2])
-        if motion.kind in ("rapid", "shift") and across != 0 and along != 0:
+        if motion.kind in ("rapid", "shift") and c.end[0] != c.start[0] and c.end[2] != c.start[2]:
             raise ValueError("G00 may run each axis to its own end: a lathe rapid moves along X or Z only")
         if motion.kind == "thread":
-            if across > 1e-9 and 2 * across > along:
-                # Past this the diameter's lead is the larger, the radius's
-                # is not, and the manual's figure does not say which it means.
-                raise ValueError(
-                    f"{motion.operation}: a tapered thread this steep (more than 26.57 degrees a side) has no stated F "
-                    'on this control ("the larger of the two leads", without saying whether X is a diameter)'
-                )
             if not self._per_rev:
                 self.emit(self.machine.dialect.code("feed_per_rev"))
                 self._per_rev = True
@@ -347,6 +363,8 @@ class HaasLatheDecoder(NativeGCodeDecoder):
         self.opened = self.numbered = self.closed = False
         # G99 alone, for a thread in a program that feeds per minute.
         self.lead_mode = False
+        # The first T word is read and its rapid to the start is not yet.
+        self.start_due = False
         self._axis_decimals = _AXIS_DECIMALS[machine.output_units]
 
     def validate_initialized(self):
@@ -394,6 +412,8 @@ class HaasLatheDecoder(NativeGCodeDecoder):
             return []
         self._check_words(text)
         words = text.split(" ")
+        if self.start_due:
+            return self._read_start(words)
         if text == d.code("feed_per_rev"):
             self.lead_mode = True
             return []
@@ -434,4 +454,25 @@ class HaasLatheDecoder(NativeGCodeDecoder):
         if text == d.code("end"):
             # The offset stays with the tool; the program ends.
             self.length = None
-        return super().read_line(line, context)
+        first = self.active is None
+        events = super().read_line(line, context)
+        self.start_due = first and self.active is not None
+        return events
+
+    def _read_start(self, words):
+        """The block after the first T word: the rapid of X and Z to where
+        the program starts, whatever the turret stood at. It is no move of
+        the plan, which starts there."""
+        self.validate_initialized()
+        d = self.machine.dialect
+        values = {w[0]: float(w[1:]) * self.units for w in words[1:]}
+        if (
+            words[0] != d.code("rapid")
+            or len(words) != 3
+            or set(values) != {"X", "Z"}
+            or abs(values["X"] / 2 - self.position[0]) > self.machine.tolerance_mm
+            or abs(values["Z"] - self.position[2]) > self.machine.tolerance_mm
+        ):
+            raise ValueError("the first T word is followed by the rapid of X and Z to the program's start position")
+        self.start_due = False
+        return []

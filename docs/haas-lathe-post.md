@@ -6,7 +6,7 @@ similar), two-axis turning: facing, roughing, finishing, grooving, parting
 off, threading, and drilling and boring on the centreline, in millimetres or
 inches. It reads its own output back for checking.
 
-Page numbers are the printed ones of two Haas documents:
+Page numbers are the printed ones of these Haas documents:
 
 - **LOM**: Lathe Operator's Manual, Next Generation Control, 96-8910
   revision T, March 2023 (haascnc.com, Service, operator's manuals; the
@@ -14,6 +14,10 @@ Page numbers are the printed ones of two Haas documents:
   `G61`, `T` and M rules).
 - **LPW**: [Lathe Programming Workbook](https://haascnc.com/content/dam/haascnc/en/service/reference/programming-workbooks/lathe---programming-workbook.pdf),
   Haas Automation, copyright 2015, for how many decimals each address takes.
+- **MOM**: Mill Operator's Manual, Next Generation Control, 96-8210 revision
+  T, March 2023, for the unit of `G187`'s E.
+- **LOM05**: Lathe Operator's Manual 96-8700 revision L, June 2005, the
+  control before this one, for how a tapered thread's leads are measured.
 
 ```python
 import math
@@ -53,7 +57,7 @@ nc = job.post_nc("lathe", machine=machine, post=h.HaasLathePost,
 | Header | `G21 G18 G40 G80 G97 G98 G61`, `M5 M9`, `G54`, one code a block | "Only one M-code is allowed per line of code" (p. 405). No `G90`: it is the turning cycle (p. 358), X and Z are absolute (p. 171) |
 | Units | `G21` or `G20` | They check Setting 9, they don't change it: "G20 in a program causes an alarm if Setting 9 is not set to inch" (p. 321) |
 | Exact stop | `G61` | Without it the control may round a corner by up to Setting 85, 0.05 in as delivered (p. 452). See [Exact stop](#exact-stop) |
-| Tool | `T<nn><oo>` (`T0101`) | "The Tnnoo code selects the next tool (nn) and offset (oo)" (p. 171). See [Tool change](#tool-change) |
+| Tool | `T<nn><oo>` (`T0101`), then `G0 X Z` to the start position | "The Tnnoo code selects the next tool (nn) and offset (oo)" (p. 171). See [Tool change](#tool-change) |
 | Spindle | `G97 S<rpm> M3`; `G50 S<max>` then `G96 S<speed> M3`, metres or feet a minute | p. 363. S is a whole number (p. 169). See [The G50 limit](#the-g50-limit) |
 | Feeds | `G99 F<per revolution>` with `TurningSetup(feed_per_rev=True)`, else `G98` and `F` per minute | p. 363. F takes six decimals: "on this control you can specify F to six place accuracy" (LPW p. 24) |
 | X, Z, I, K | X a diameter, I and K radius values from the start of the arc; 3 decimals of a millimetre, 4 of an inch | Setting 285 (p. 470); p. 313-315; "Minimum programmable dimension" (p. 443), LPW p. 24-26 |
@@ -61,7 +65,7 @@ nc = job.post_nc("lathe", machine=machine, post=h.HaasLathePost,
 | Rapids | `G0` along X or Z only | "Generally, rapid motion will not be in a straight line" (p. 305), unless Setting 335 says so (p. 474) |
 | Arcs | `G2`, `G3` | X+ up and Z+ to the right for a turret lathe (p. 314); the corner table on p. 310 gives the sense |
 | Threads | `G99`, then `G32 X Z F<lead>`, the lead to six decimals (`F0.076923` for 13 threads an inch) | "G99 (Feed per Revolution) must be active" (p. 323). `G76` and `G92` choose their own passes and end in a chamfer from Settings 95 and 96 (p. 346, 359), so the passes are written as they were checked |
-| Tapered threads | `F` the lead along Z | "set the feedrate to the larger of the two leads" (p. 323). A taper of more than 26.57 degrees a side is refused: the manual does not say whether the lead in X is of the radius or of the diameter |
+| Tapered threads | `F` the lead along Z (`TurnThread` tapers are flatter than 45 degrees, where it is the larger) | "set the feedrate to the larger of the two leads" (p. 323). The one along X is a radius value: "Lx = Lead along X axis (Radius value)", LOM05 p. 128, the same rule and figure with its legend |
 | Dwell | `G4 P<seconds>` with its point | "G04 P10. is a dwell of 10 seconds; G04 P10 is a dwell of 10 milliseconds" (p. 316). No longest dwell is stated: declare `dwell_max_s`, or a dwell is refused by name |
 | Coolant | `M8`, `M9` | p. 409. The manual names no mist: refused |
 | Nose compensation | `TurnFinish(compensation="wear")`: `G1 G42 X Z F` on the entry, `G1 G40 X Z F` on the retract (`G41` inside) | It starts and ends in the block of a straight X or Z move (p. 179); outside is `G42`, inside `G41` (p. 177) |
@@ -87,11 +91,22 @@ one of these:
 | Each tool's offset is stated to camlib too | `TurnToolChange.carriage_kept()` and each `TurnToolSetting.carriage_to_tip_mm` | each `ToolSetting.carriage_to_tip_mm` |
 | Settings 337 to 339 (Safe Tool Change Location) are set: the control moves the turret there "for every tool change" (p. 475) | `TurnToolChange.machine_position(radius_mm, z_mm)` and each `carriage_to_tip_mm` | `tool_change_position_mode="table"`, each `position_after_mm=change.tip_mm(setting)` |
 
-With the bound, each `T` word after the first is followed by one rapid of X
-and Z to the setup's start position (`T0202`, then `G0 X120. Z80.`), checked
-for every tool the bound allows ([the carriage kept within a stated
-bound](operations.md#the-carriage-kept-within-a-stated-bound)). Read back,
-any other block there is refused.
+With the bound, each `T` word is followed by one rapid of X and Z to the
+setup's start position (`T0202`, then `G0 X120. Z80.`). For every tool but the
+first it is checked everywhere the bound allows ([the carriage kept within a
+stated bound](operations.md#the-carriage-kept-within-a-stated-bound)). Read
+back, any other block there is refused.
+
+The first `T` word is followed by the same rapid, whichever way the change is
+declared. camlib starts a program with its first tool at the start position;
+on a turret that is only so once the tool is brought there. When the program
+runs again for the next part, `T0101` turns the turret where the last tool was
+put away, and the first tool's tip is off the start position by the difference
+of the two offsets. Without the rapid the first moves, one axis at a time,
+would run at whatever X (or Z) that happens to be. The rapid itself is not
+checked against the new bar: start where the first tool, too, clears it from
+anywhere within the bound, and bring the turret clear of the work before the
+first cycle start.
 
 An unclamping turret "moves towards the spindle a tiny amount (perhaps
 .1-.2")" (p. 385). camlib does not know it: keep the start position that much
@@ -125,11 +140,25 @@ the same one.
 ## Exact stop
 
 Under `G61` every move ends in a stop before the next starts. The manual
-warns that "This may cause deeper cutting where the tool stops" (p. 328). The
-other choice, `G187 E`, bounds the rounding instead of removing it (p. 379),
-but the manual does not say whether E is read in inches or in millimetres, so
-it is not written: read in the wrong unit it would be 25 times too large. A
-shop that knows its control's reading can subclass the post and write it.
+warns that "This may cause deeper cutting where the tool stops" (p. 328).
+
+The other choice is `G187 P<smoothness> E<rounding>`, which bounds the corner
+rounding instead of removing it (p. 379). E is in the program's unit: the
+mill manual of the same control suggests "E0.002 (inch) or E0.05 (metric)"
+(MOM p. 334), and the lathe manual lists E with the addresses it reads in
+ten-thousandths of an inch or thousandths of a millimetre by Setting 9
+(p. 461). The post writes `G61` all the same:
+
+- The path that is checked is the path as written. Each move of it may already
+  be off the plan by the declared tolerance, and what `G187` rounds is added to
+  that without being checked. `G61` adds nothing.
+- An E small enough for a turned part's tolerance gains little: "Changing
+  Setting 85 to a low value may make the machine operate as if it is in exact
+  stop mode" (p. 379), and at zero it is exact stop (p. 452).
+
+What `G187` would save is the stop where two blocks meet without a corner. A
+shop that prefers that on a wide tolerance can subclass the post and write it,
+with E taken off the tolerance it declares.
 
 ## Premises
 

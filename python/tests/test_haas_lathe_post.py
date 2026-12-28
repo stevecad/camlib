@@ -124,11 +124,12 @@ M5
 M9
 G54
 T0101
+G0 X60. Z20.
 G50 S3000
 G96 S200 M3
 G99 F0.15
 M8
-G0 Z0.
+G0 X60. Z0.
 G0 X22. Z0.
 G1 X0. Z0. F0.15
 G0 X0. Z2.
@@ -172,11 +173,12 @@ M5
 M9
 G54
 T0101
+G0 X2.4 Z0.8
 G50 S3000
 G96 S650 M3
 G99 F0.006
 M8
-G0 Z0.
+G0 X2.4 Z0.
 G0 X0.9 Z0.
 G1 X0. Z0. F0.006
 G0 X0. Z0.1
@@ -353,7 +355,8 @@ class HaasLathePostTest(unittest.TestCase):
     def assert_agrees(self, program, text, *, unit="mm", offsets=None, tolerance=0.0015):
         """What the reader finds in ``text`` is what ``program`` plans: every
         move's end reached in order by the same tool, at a rapid or its feed,
-        its arcs turned the same way, one axis a rapid but after a T word."""
+        its arcs turned the same way, one axis a rapid but after a T word.
+        (Each tool, the first too, is first brought to the start.)"""
         r = program.initial_position_mm
         moves = iter(Reader((r[0], r[2]), offsets=offsets, unit=unit).read(text))
         numbers = {t.id: i for i, t in enumerate(program.tools, 1)}
@@ -367,7 +370,7 @@ class HaasLathePostTest(unittest.TestCase):
             elif isinstance(event, FeedPerRev):
                 per_rev = event.mm_rev or None
             elif isinstance(event, ToolChange):
-                changed = event is not next(e for e in program.events if isinstance(e, ToolChange))
+                changed = True
             if not isinstance(event, Motion):
                 continue
             goal = (event.curve.end[0], event.curve.end[2])
@@ -377,7 +380,7 @@ class HaasLathePostTest(unittest.TestCase):
                 self.assertEqual((move["tool"], move["offset"]), (numbers[event.tool],) * 2)
                 self.assertTrue(move["exact"])
                 if changed:
-                    # The new tool's point is brought to the start first.
+                    # The tool's point is brought to the start first.
                     self.assertEqual(move["code"], 0)
                     self.assertLess(math.dist(move["end"], (r[0], r[2])), tolerance)
                     changed = False
@@ -567,11 +570,51 @@ class HaasLathePostTest(unittest.TestCase):
         with self.assertRaisesRegex(Exception, r"held to the last G50 S \(1500.*S2400 is above it"):
             posted(program, machine(program), post=Forgets)
 
+    def test_the_next_part_starts_where_the_last_tool_was_put_away(self):
+        # The program run again: T0101 finds the turret with tool 2's tip at
+        # the start, so tool 1's is off it by the two offsets' difference
+        # (here 6 mm nearer the axis as a radius, 15 mm further out along Z).
+        # The first move brings it to the start, X and Z, and every move is
+        # then what the plan has.
+        program = metric_by_hand()
+        offsets = {1: (-31.0, -40.0), 2: (-25.0, -55.0)}
+        first_part, next_part = (Reader((30, 20), offsets=offsets) for _ in range(2))
+        moves = first_part.read(METRIC_BY_HAND)
+        self.assertEqual(first_part.at, [30, 20])
+        next_part.tool, next_part.offset = first_part.tool, first_part.offset
+        again = next_part.read(METRIC_BY_HAND)
+        self.assertEqual((again[0]["start"], again[0]["end"]), ((24, 35), (30, 20)))
+        self.assertEqual([m["end"] for m in again], [m["end"] for m in moves])
+
+        # Left out, changed or replaced, the program is refused.
+        def without(line):
+            return None if line == "G0 X60. Z20." else line
+
+        def elsewhere(line):
+            return "G0 X58. Z20." if line == "G0 X60. Z20." else line
+
+        def one_axis(line):
+            return "G0 Z20." if line == "G0 X60. Z20." else line
+
+        for edit in (without, elsewhere, one_axis):
+
+            class Edited(HAAS.HaasLathePost):
+                def on_tool_change(self, event, edit=edit):
+                    super().on_tool_change(event)
+                    if event.tool == "cnmg":
+                        self._lines = [line for line in map(edit, self._lines) if line is not None]
+
+            with (
+                self.subTest(edit.__name__),
+                self.assertRaisesRegex(Exception, "first T word is followed by the rapid of X and Z"),
+            ):
+                posted(program, machine(program), post=Edited)
+
     def test_a_t_word_moves_no_axis(self):
         plan = within().plan()
         # The bound for the turret: one rapid of both axes to the start.
         lines = posted(plan.program, machine(plan.program)).splitlines()
-        self.assertEqual(lines[lines.index("T0202") + 1], "G0 X120. Z80.")
+        self.assertEqual([lines[lines.index(t) + 1] for t in ("T0101", "T0202")], ["G0 X120. Z80."] * 2)
         # Nothing is assumed of where the new tip is.
         bare = tuple(ToolSetting.for_tool(t, number=i, length_register=i) for i, t in enumerate(plan.program.tools, 1))
         with self.assertRaisesRegex(ValueError, "tool_change_tip_within_mm"):
@@ -635,7 +678,7 @@ class HaasLathePostTest(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "dwell"):
             posted(program, machine(program))
 
-    def test_a_tapered_thread_writes_the_larger_lead_and_a_steep_one_is_refused(self):
+    def test_a_tapered_thread_writes_the_larger_lead_the_one_along_x_a_radius(self):
         start = (30.0, 0.0, 20.0)
 
         def threaded(rise):
@@ -656,11 +699,21 @@ class HaasLathePostTest(unittest.TestCase):
                 start=start,
             )
 
-        program = threaded(0.625)  # 1 in 16 on the diameter
-        text = posted(program, machine(program))
-        self.assertIn("G32 X21.25 Z-15. F2.", text.splitlines())
-        with self.assertRaisesRegex(Exception, "tapered thread this steep"):
-            posted(steep := threaded(11), machine(steep))
+        # 1 in 16 on the diameter; 28.8 degrees a side, where the diameter's
+        # lead (2.2) is the larger and the radius's (1.1) is not; and past 45
+        # degrees, where the radius's is (LOM05 p. 128: "Lx = Lead along X
+        # axis (Radius value)").
+        for rise, block in (
+            (0.625, "G32 X21.25 Z-15. F2."),
+            (11, "G32 X42. Z-15. F2."),
+            (25, "G32 X70. Z-15. F2.5"),
+        ):
+            with self.subTest(rise=rise):
+                program = threaded(rise)
+                text = posted(program, machine(program))
+                self.assertIn(block, text.splitlines())
+                (cut,) = [m for m in Reader((30, 20)).read(text) if m["code"] == 32]
+                self.assertAlmostEqual(cut["feed"] * 20 / max(20, rise), 2)
 
     # The decoder, on programs with a word taken away or changed.
 
