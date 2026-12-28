@@ -274,12 +274,7 @@ impl Carried {
     }
     /// The linear joints as a rigid image of the program's coordinates with
     /// the rotary joints at `rotary`, and what the tool adds.
-    pub fn placed(
-        &self,
-        prepared: &Prepared,
-        rotary: &[f64; 2],
-        gauge: Vec3,
-    ) -> (WorkFrame, Vec3) {
+    pub fn placed(&self, prepared: &Prepared, rotary: &[f64; 2], gauge: Vec3) -> (WorkFrame, Vec3) {
         let rig = &prepared.rig;
         rig.placement(&self.frame, rotary, rig.tip_zero(&self.tool, gauge))
     }

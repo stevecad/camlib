@@ -262,7 +262,12 @@ impl Session {
             if opening.cut_down && (0..2).any(|k| dot(off, columns[k]).abs() > 1e-6) {
                 let at = self.stands_at(stand.axes, &first)?;
                 let start = self.stands_at(stand.first_axes, &first)?;
-                self.tell("program", Status::Uncertain, story.astray(&at, &start), mark)?;
+                self.tell(
+                    "program",
+                    Status::Uncertain,
+                    story.astray(&at, &start),
+                    mark,
+                )?;
             }
         }
         Ok(())
@@ -472,7 +477,14 @@ impl Session {
         if self.known(mark, &bodies, status, &detail) {
             return Ok(());
         }
-        self.finding(status, second_run::KIND, bodies, 0., detail, &on_second_run())
+        self.finding(
+            status,
+            second_run::KIND,
+            bodies,
+            0.,
+            detail,
+            &on_second_run(),
+        )
     }
     /// The findings after `from`, which a check of a route made, in the
     /// second run's words. `sure`: the machine certainly goes there.
@@ -543,13 +555,15 @@ impl Session {
             .reduce(f64::max)
             .map(|z| z + longest);
         let ceiling = m.axes[2].max_mm - f.origin_mm[2] - m.work_error_max_mm[2];
-        Ok(if height.is_some_and(|z| f.z == [0., 0., 1.] && z >= ceiling) {
-            let over = opening.goes_to().unwrap_or(start);
-            second_run::remedy(None, Some((over, second_run::NO_ROOM)))
-        } else {
-            let over = (!opening.goes_over_first()).then_some((start, second_run::GOES_DOWN));
-            second_run::remedy(height, over)
-        })
+        Ok(
+            if height.is_some_and(|z| f.z == [0., 0., 1.] && z >= ceiling) {
+                let over = opening.goes_to().unwrap_or(start);
+                second_run::remedy(None, Some((over, second_run::NO_ROOM)))
+            } else {
+                let over = (!opening.goes_over_first()).then_some((start, second_run::GOES_DOWN));
+                second_run::remedy(height, over)
+            },
+        )
     }
     /// The machine from where it stands to `to`, its axes off by what put
     /// each of them there (`Session::error`). `apart`: Goal's.

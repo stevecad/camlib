@@ -137,8 +137,8 @@ impl Opening {
     pub fn new(definition: &Value, manifest: &StreamManifest) -> Option<Self> {
         let machine = definition.get("machine")?;
         let dialect = machine.get("dialect")?;
-        let beam = (manifest.tools.iter())
-            .any(|t| matches!(t.cutter.shape, CutterShape::Beam { .. }));
+        let beam =
+            (manifest.tools.iter()).any(|t| matches!(t.cutter.shape, CutterShape::Beam { .. }));
         if manifest.turning.is_some() || beam || crate::first_descent::is_lathe(dialect) {
             return None;
         }
@@ -290,7 +290,11 @@ impl Opening {
     }
     /// Blocks outside the plan's moves that send the spindle to a machine Z.
     fn stand(&mut self, lines: &[Line]) {
-        for z in lines.iter().filter_map(|line| self.machine_z(line)) {
+        let raised: Vec<f64> = lines
+            .iter()
+            .filter_map(|line| self.machine_z(line))
+            .collect();
+        for z in raised {
             if self.first.is_none() {
                 self.raised = Some(z);
             } else {
@@ -300,7 +304,9 @@ impl Opening {
     }
     fn has(&self, line: &Line, codes: &[String]) -> bool {
         let words = self.words(&line.text);
-        words.split_whitespace().any(|w| codes.iter().any(|c| c == w))
+        words
+            .split_whitespace()
+            .any(|w| codes.iter().any(|c| c == w))
     }
     fn push(&mut self, way: Way) {
         if self.settled || way.named == [false; 3] && way.joints == [false; 2] {
@@ -636,8 +642,8 @@ fn search(
             return Ok(Some((piece.tip, part, legs.is_none())));
         }
         pieces += 1;
-        let fine = piece.half <= FINE_MM
-            && (legs.is_some() || piece.high - piece.low <= 2. * FINE_MM);
+        let fine =
+            piece.half <= FINE_MM && (legs.is_some() || piece.high - piece.low <= 2. * FINE_MM);
         if fine || pieces > MAX_PIECES {
             near.get_or_insert((piece.tip, part, false));
             if legs.is_some() || pieces > MAX_PIECES {
@@ -922,7 +928,11 @@ impl Story<'_> {
                 ""
             },
             part_name(met.part),
-            if met.certain { "is in it" } else { "may be in it" },
+            if met.certain {
+                "is in it"
+            } else {
+                "may be in it"
+            },
             spot(met.tip),
             self.remedy
         )
@@ -1464,11 +1474,7 @@ mod tests {
     fn the_last_tool_may_not_stand_in_the_next_blank() {
         let end = [15., 8., 12.];
         // The holder's 8 mm reach the rib at X 20, at 9 mm above the tip.
-        let found = found(
-            manifest(30., None),
-            vec![],
-            program("t1", "t1", end, false),
-        );
+        let found = found(manifest(30., None), vec![], program("t1", "t1", end, false));
         let text = detail(&found);
         assert!(text.contains("t1 stands in the next blank"), "{text}");
         assert!(text.contains("its holder"), "{text}");
@@ -1554,7 +1560,10 @@ mod tests {
         };
         let met = around.met(None, &tool, &way, &NEVER).unwrap();
         assert_eq!(met.len(), 1, "{met:?}");
-        assert_eq!((met[0].id.as_str(), met[0].part), ("clamp", ToolPart::Holder));
+        assert_eq!(
+            (met[0].id.as_str(), met[0].part),
+            ("clamp", ToolPart::Holder)
+        );
         assert!(met[0].certain);
     }
 
@@ -1612,14 +1621,23 @@ mod tests {
     fn a_canned_cycle_names_x_and_y_and_returns_to_its_own_height() {
         let (lines, mut checked) = records(&[
             ("T1 M6", change("t1", [45., 8., 40.])),
+            ("G98\nG81 X40 Y30 Z4 R11 F100", Event::Dwell { seconds: 1. }),
             (
-                "G98\nG81 X40 Y30 Z4 R11 F100",
-                Event::Dwell { seconds: 1. },
+                "",
+                went("t1", MoveKind::Rapid, [45., 8., 40.], [40., 30., 40.]),
             ),
-            ("", went("t1", MoveKind::Rapid, [45., 8., 40.], [40., 30., 40.])),
-            ("", went("t1", MoveKind::Rapid, [40., 30., 40.], [40., 30., 11.])),
-            ("", went("t1", MoveKind::Plunge, [40., 30., 11.], [40., 30., 4.])),
-            ("", went("t1", MoveKind::Rapid, [40., 30., 4.], [40., 30., 40.])),
+            (
+                "",
+                went("t1", MoveKind::Rapid, [40., 30., 40.], [40., 30., 11.]),
+            ),
+            (
+                "",
+                went("t1", MoveKind::Plunge, [40., 30., 11.], [40., 30., 4.]),
+            ),
+            (
+                "",
+                went("t1", MoveKind::Rapid, [40., 30., 4.], [40., 30., 40.]),
+            ),
             (
                 "G80\nG0 X45 Y30 Z12",
                 went("t1", MoveKind::Rapid, [40., 30., 40.], [45., 30., 12.]),
