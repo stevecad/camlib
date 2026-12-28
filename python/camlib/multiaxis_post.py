@@ -2483,14 +2483,13 @@ class RotaryPostEngine(PostEngine):
 
     def _parts_after(self, motion):
         """Whether the moves up to this one may be lowered without those that follow. Which whole turn the joint next to
-        the work is on is chosen with the tool along that joint's axis only, for all the moves up to the next such place:
-        where the joint has an end they are lowered together, or it runs out on a turn chosen without them."""
+        the work is on, and which way the other tilts, are chosen with the tool along that joint's axis only, for all the
+        moves up to the next such place: where either has an end they are lowered together, or it runs out on a way
+        chosen without them."""
         joints = self.kin.joints
-        if len(joints) < 2:
+        if len(joints) < 2 or all(j.travel_deg is None for j in joints):
             return True
         outer = joints[1] if joints[1].side == 'work' else joints[0]
-        if outer.travel_deg is None:
-            return True
         axis = _axis_end(motion, self, 1.0)
         for place in (self.program.frame, self.kin.part_to_machine):
             axis = [sum(axis[i] * v[k] for i, v in enumerate((place.x, place.y, place.z))) for k in range(3)]

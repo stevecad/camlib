@@ -768,6 +768,37 @@ class Records(unittest.TestCase):
         for m in moves:
             self.assertEqual(m.operation, 'rough' if m.curve.end[0] < 10 + 1e-6 else 'line')
 
+    def test_a_tilt_that_would_run_out_later_goes_the_other_way_from_the_start(self):
+        # The tool leans over the part's +Y, a tenth of a degree a move, to 40. The cradle gets there by A-40, past its
+        # end at -30, or by A40 with the table half way round. Through the first 299 moves the way by A- has the room, and
+        # the table needn't turn for it: chosen by fewer moves than all of them it runs out.
+        lean = [math.radians(k / 10) for k in range(401)]
+        at = [0.0]
+        for k in range(400):
+            at.append(at[-1] + (0.1, 0.12)[k % 2])
+        moves = [
+            Motion(
+                k + 1,
+                'lean',
+                't1',
+                Line((at[k], 0.0, 0.0), (at[k + 1], 0.0, 0.0)),
+                600,
+                'cut',
+                AxisTurn((0.0, math.sin(lean[k]), math.cos(lean[k])), (-1.0, 0.0, 0.0), lean[k + 1] - lean[k]),
+            )
+            for k in range(400)
+        ]
+        done = post_setups(
+            [(program('lean', WorkFrame(), moves, start=(0, 0, 0)), RotarySetup(start_rotary_deg=(0, 0)))],
+            lathe_or_mill(trunnion(), words()),
+        )
+        read = [e.axis for e in done.setups[0]['events'] if isinstance(e, Motion) and isinstance(e.axis, AxisJoints)]
+        angles = [[math.degrees(v) for v in axis.to_rad] for axis in read]
+        self.assertGreater(min(a for a, _ in angles), -0.01)
+        self.assertAlmostEqual(angles[-1][0], 40, delta=0.01)
+        self.assertAlmostEqual(abs(math.remainder(angles[-1][1], 360)), 180, delta=0.01)
+        self.assertEqual(done.report['repositions'], 1)
+
     def test_a_tool_back_at_another_place_starts_a_stretch(self):
         from camlib.jobs import _cut_records, _stretches
 
