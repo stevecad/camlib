@@ -1451,6 +1451,27 @@ impl ObliqueSurface {
                 if mid_depth + size <= deep.0 + 1e-6 {
                     continue;
                 }
+                // The distance is the greatest from any plane beside the solid
+                // (`Solid::separation`), and a point's from the one met at the
+                // middle is known all over the triangle: it comes in no deeper
+                // than under that. A facet that a flat end runs along is so
+                // told by its corners, where the search below takes thousands
+                // of points.
+                let out = (middle[0] * middle[0] + middle[1] * middle[1]).sqrt();
+                let (_, n) = solid.separation([out, middle[2]]);
+                let way = if out > 0. {
+                    [middle[0] / out, middle[1] / out]
+                } else {
+                    [1., 0.]
+                };
+                let most = [a, b, c]
+                    .map(|p| sub(p, middle))
+                    .map(|d| -(n[0] * (way[0] * d[0] + way[1] * d[1]) + n[1] * d[2]))
+                    .into_iter()
+                    .fold(0., f64::max);
+                if mid_depth + most <= deep.0 + 1e-6 {
+                    continue;
+                }
                 // Concave over the triangle, so over the lines across it too.
                 // Distance is 1-Lipschitz, so stopping once the parameter span
                 // corresponds to <= 1e-8 mm bounds the remaining error to 1e-8 mm.
