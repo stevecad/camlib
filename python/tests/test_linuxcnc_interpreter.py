@@ -616,6 +616,9 @@ class RotaryProgramsTest(unittest.TestCase):
             done.text, tool_length_mm=posts.LENGTH, offset_mm=(0, 0, 0), start=(5, 5, 215)
         )
         linuxcnc.compare_rotary(self, done, moves, "A")
+        # The machine stood 5 mm off in X and Y: before the first cut it is sent to the work, at a feed.
+        (sent,) = [m for m in moves[:-2] if m["kind"] == "feed"]
+        self.assertEqual((sent["words"][:3], sent["end"][:3]), ((0, 0, 100), (0, 0, 160)))
         self.assertAlmostEqual(moves[-2]["seconds"], 30, delta=0.01)
         self.assertAlmostEqual(moves[-1]["seconds"], 20, delta=0.01)
 
