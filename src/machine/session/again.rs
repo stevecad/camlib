@@ -210,6 +210,7 @@ impl Session {
             );
             let ends = landings(stood, to.rotary_rad, turns);
             let sure = ends.len() == 1;
+            let turning = ends.iter().any(|end| *end != stood);
             for end in ends {
                 (self.axes, self.exact, self.how) = held;
                 if let Some(c) = &mut self.carried {
@@ -230,7 +231,7 @@ impl Session {
                     to.rotary_rad[k].unwrap_or(stood[k])
                 }));
             }
-            self.retell(mark, from, &story, sure);
+            self.retell(mark, from, &story, sure, turning);
             first_rotary = std::array::from_fn(|k| to.rotary_rad[k].unwrap_or(first_rotary[k]));
         }
 
@@ -275,7 +276,7 @@ impl Session {
             if !kept {
                 let from = self.report.findings.len();
                 self.mount(&first, &mut on_second_run(), true, cancel)?;
-                self.retell(mark, from, &story, true);
+                self.retell(mark, from, &story, true, false);
             }
             story.start = self.stands_at(self.axes, &first)?;
             let mut stand = Stand {
@@ -425,7 +426,7 @@ impl Session {
             self.check_path(&path, on_second_run(), !turning, cancel)?;
             false
         };
-        self.retell(mark, from, story, !story.skipped);
+        self.retell(mark, from, story, !story.skipped, turns);
         if turning {
             // Its bodies are all there is to a lathe.
             return Ok(());
@@ -474,7 +475,7 @@ impl Session {
             let found = self.report.findings.split_off(from);
             self.report.findings.extend(found.into_iter().filter(stock));
             self.settle_status();
-            self.retell(mark, from, story, true);
+            self.retell(mark, from, story, true, false);
             return Ok(());
         }
         let ends = [self.how; 2];
@@ -489,7 +490,7 @@ impl Session {
                 self.check_stock(&body, &path, &on_second_run(), &mut work)?;
             }
         }
-        self.retell(mark, from, story, true);
+        self.retell(mark, from, story, true, false);
         if turning {
             return Ok(());
         }
@@ -544,8 +545,9 @@ impl Session {
         )
     }
     /// The findings after `from`, which a check of a route made, in the
-    /// second run's words. `sure`: the machine certainly goes there.
-    fn retell(&mut self, mark: usize, from: usize, story: &Story<'_>, sure: bool) {
+    /// second run's words. `sure`: the machine certainly goes there. `turning`:
+    /// its rotary joints turn on that route.
+    fn retell(&mut self, mark: usize, from: usize, story: &Story<'_>, sure: bool, turning: bool) {
         let found = self.report.findings.split_off(from);
         for mut f in found {
             // An axis out of its travel on the first run is told already.
@@ -556,7 +558,7 @@ impl Session {
             if !sure {
                 f.status = Status::Uncertain;
             }
-            f.detail = story.route(&f.bodies, &f.detail);
+            f.detail = story.route(&f.bodies, &f.detail, turning);
             if self.known(mark, &f.bodies, f.status, &f.detail) {
                 continue;
             }

@@ -930,6 +930,9 @@ pub(crate) const NO_ROOM: &str =
 /// What keeps a lathe's second run clear.
 pub(crate) const PUT_AWAY: &str = "Put the tools away further from the work: they are parked at the setup's initial_position_mm, or where a machine_position tool change has them";
 
+/// What keeps the turn back of rotary axes clear.
+pub(crate) const TURN_CLEAR: &str = "Turn them back clear of it: a first setup whose index_position_mm is higher, or further from what stands on the table, or another place for it (RotarySetup.opening)";
+
 /// What keeps a second run clear. `gauge_mm`: a spindle gauge height above
 /// everything declared, where one is known and can be reached. `over`: the
 /// program's start, and why it has to end over it, where it has to.
@@ -1018,14 +1021,20 @@ impl Story<'_> {
             self.remedy
         )
     }
-    /// What a check of the machine's bodies found on the way.
-    pub fn route(&self, bodies: &[String; 2], detail: &str) -> String {
+    /// What a check of the machine's bodies found on the way, or `turning`
+    /// the rotary joints back.
+    pub fn route(&self, bodies: &[String; 2], detail: &str, turning: bool) -> String {
         format!(
-            "run again for the next part, {} / {} on the way to where the program starts: {}. {detail}. {}",
+            "run again for the next part, {} / {} {}: {}. {detail}. {}",
             bodies[0],
             bodies[1],
+            if turning {
+                "as the rotary axes turn back to where the program starts"
+            } else {
+                "on the way to where the program starts"
+            },
             self.begins(),
-            self.remedy
+            if turning { TURN_CLEAR } else { &self.remedy }
         )
     }
     /// The last tool where the run before left it, or on its way up from

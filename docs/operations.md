@@ -1778,7 +1778,16 @@ the stock top.
 Left out, it is a millimetre above the top of the stock. In a setup aslant of a
 shared block (`Job(stock=...)`), where that top is only the block's highest corner,
 it is a millimetre above what stands under the holes, so depth, flutes and pecks
-are counted from the side the holes are in.
+are counted from the side the holes are in, and high enough for the holder beside
+them.
+
+The other hole operations go by the same rule there. The layers of `Bore`, and the
+depth `Reaming` and `ThreadMilling` hold to their tools' reach, are counted from
+what stands under the holes; the shank and the holder are held to stock that is
+higher beside them. With neither `retract_z_mm` nor `feed_z_mm` given, these and
+`Tapping` feed from a millimetre above it (a canned reaming cycle, which travels
+between the holes at that height, from `clearance_z_mm`). Rapids between the holes
+stay over the whole block.
 
 ## Bore milling: `Bore`
 
@@ -4757,6 +4766,10 @@ Before the tool first comes down the program names every rotary joint, so that a
 this one leaves turned. It does so where that turn is shown clear of the machine and the new blank: at the first setup's
 index position, at the top of Z over it, or after the tool change; where it is at none of them, `premises` says which
 joint to put back by hand ([Postprocessors](posts.md)).
+`post` and `post_nc` write the program as they plan it and do not know yet where it ends: they name the joints at the
+index position, or else at the top of Z, and try no other place. A turn back that is not shown clear there is refused.
+Use `post_program`, which also takes a job of one setup, or say the place: `Machine.rotary_setup=RotarySetup(opening="top")`,
+`"tool_change"`, or `"none"` to turn it back by hand.
 `on_operation` and `on_progress` give each setup's planning as it goes. `on_replay` gives what a player shows: every move
 of the program as read back, index moves included, with the stock after it (`state.changed_rays(update)`: only what the
 move changed), its line in the program and its time; also for a program that is then refused.

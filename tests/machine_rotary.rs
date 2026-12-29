@@ -1377,7 +1377,9 @@ fn a_second_run_turns_the_table_back_where_the_program_names_it() {
         assert!(
             r.findings.iter().all(|f| f.kind == "second_run"
                 && f.route.as_deref() == Some("second_run")
-                && f.bodies == ["clamp", "head"]),
+                && f.bodies == ["clamp", "head"]
+                && f.detail.contains("as the rotary axes turn back to where the program starts: the run before ends with t1")
+                && f.detail.contains("index_position_mm is higher")),
             "{r:?}"
         );
         // Asked of the opening alone, from where the run ends, it is the same.

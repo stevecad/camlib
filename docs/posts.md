@@ -969,7 +969,8 @@ declares neither. The turn a second run makes there, with a new blank on the
 table, is checked with a crash model ([Machine checking](machine.md)), and
 `Job.post_program` takes the first of the three places where it is shown clear.
 Where there is none, `report["premises"]` says which axis has to be put back
-before each run.
+before each run. `Job.post` and `Job.post_nc` plan while they write, so they try
+only the first; there `opening` is yours to say.
 
 Which way an axis turns back is the control's own reading of the word, and the
 check goes that way:

@@ -1,7 +1,12 @@
 //! Declared spot/pilot dependencies; ordinary motion and stock checks retain authority.
 //! Spot-angle practice: ISCAR Drilling Handbook, printed p.186 (spot drilling).
 use super::{DepthReference, DrillingOperation};
-use crate::{pocket::Operation, stock::CancelSignal, stream::StreamManifest, tool::CutterShape};
+use crate::{
+    pocket::Operation,
+    stock::{CancelSignal, Stock},
+    stream::{RunStockSpec, StreamManifest},
+    tool::CutterShape,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -124,6 +129,30 @@ pub fn preparation_report(
     index: usize,
     cancel: &impl CancelSignal,
 ) -> Result<Option<PreparationReport>, String> {
+    preparation_on(m, index, None, cancel)
+}
+/// How much higher than it is the height view of a setup aslant of the block
+/// may show a side square to its Z: a ray's box reaches over the side by its
+/// cell's width along each stock axis, and a column by its own
+/// (`dexel/view.rs`), each by as much as that axis rises along Z.
+fn shown_over(m: &StreamManifest, stock: &Stock) -> Option<f64> {
+    let (Some(setup), RunStockSpec::Dexel(block)) = (&m.indexed, &m.stock) else {
+        return None;
+    };
+    let (f, step) = (&setup.frame, stock.cell_widths_mm());
+    let side = |k: usize| step[0] / 2. * f.x[k].abs() + step[1] / 2. * f.y[k].abs();
+    Some((0..3).map(|k| f.z[k].abs() * (block.cell_size_mm + side(k))).sum())
+}
+/// `preparation_report` with the stock the drill meets. In a setup aslant of
+/// the block the holes start on no top of it: a spot of the diameter asked
+/// for says how high its side is, and the stock round each hole has to stand
+/// there, as far as it can show.
+pub(crate) fn preparation_on(
+    m: &StreamManifest,
+    index: usize,
+    stock: Option<&Stock>,
+    cancel: &impl CancelSignal,
+) -> Result<Option<PreparationReport>, String> {
     let Some(Operation::Drilling(drill)) = m.operations.get(index) else {
         return Ok(None);
     };
@@ -156,7 +185,39 @@ pub fn preparation_report(
         Ok((i, op))
     };
     let d = cone(m, drill)?;
-    let top = m.view_spec()?.max_mm[2];
+    let mut top = m.view_spec()?.max_mm[2];
+    if m.indexed.as_ref().is_some_and(|s| s.slanted()) {
+        let width = p.spot_diameter_mm.unwrap_or(2. * d.radius);
+        // The highest stock round hole `c`, past what was cut in it.
+        let round = |stock: &Stock, c: [f64; 2]| {
+            let [wx, wy] = stock.cell_widths_mm();
+            stock.top_under_disk(c, width / 2. + wx.hypot(wy))
+        };
+        if let Some(id) = &p.spot {
+            let (_, op) = get(id)?;
+            let c = cone(m, op)?;
+            top = c.tip + width / 2. / c.slope;
+            let slack = 16. * op.tolerance_mm.max(drill.tolerance_mm);
+            if let Some((stock, over)) = stock.and_then(|s| Some((s, shown_over(m, s)?))) {
+                for (i, at) in drill.centers_mm.iter().enumerate() {
+                    let shown = round(stock, *at);
+                    if !(shown - over - slack..=shown + slack).contains(&top) {
+                        return Err(format!(
+                            "spot {id} leaves {width} mm in a side at Z{top:.3}, and the stock round hole {i} ({}, {}) stands at Z{shown:.3}: a spot starts from the side it is made in, so set its depth_z_mm to {:.3}",
+                            at[0],
+                            at[1],
+                            op.depth_z_mm + shown - top
+                        ));
+                    }
+                }
+            }
+        } else if let Some(stock) = stock {
+            top = (drill.centers_mm.iter())
+                .map(|c| round(stock, *c))
+                .fold(f64::NEG_INFINITY, f64::max);
+        }
+    }
+    let top = top;
     let mut first_angle = d.angle;
     let mut first_tip = d.tip;
     let mut pilot_index = None;

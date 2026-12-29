@@ -296,6 +296,34 @@ impl OperationPlan {
             other => Self::prepare(other, tool, stock.spec(), initial, first_id, cancel),
         }
     }
+    /// `prepare_with_stock` for holes with no stock over `top` in them, in a
+    /// setup where stock stands higher beside them (`crate::holes::under`).
+    fn prepare_on_side(
+        op: Operation,
+        tool: &ToolAssembly,
+        stock: &Stock,
+        top: f64,
+        initial: Vec3,
+        first_id: u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        let cancel = &Signal(cancel);
+        let (op, spec, top) = (hole_limits(op, tool)?, stock.spec(), Some(top));
+        probe_only_probes(&op, tool)?;
+        match op {
+            Operation::Bore(p) => Ok(Self::Bore(Box::new(BorePlan::prepare_from(
+                p, tool, spec, top, initial, first_id, cancel,
+            )?))),
+            Operation::Reaming(p) => Ok(Self::Reaming(Box::new(ReamingPlan::prepare_from(
+                p, tool, spec, top, initial, first_id, cancel,
+            )?))),
+            Operation::ThreadMill(p) => Ok(Self::ThreadMill(Box::new(
+                ThreadMillPlan::prepare_from(p, tool, spec, top, initial, first_id, cancel)?,
+            ))),
+            // Drilling and tapping are held to the stock itself.
+            other => Self::prepare_with_stock(other, tool, stock, initial, first_id, cancel),
+        }
+    }
     /// Resolve declared drilling dependencies from the complete source run.
     pub(crate) fn prepare_in_run(
         manifest: &crate::stream::StreamManifest,
@@ -310,7 +338,7 @@ impl OperationPlan {
             .get(index)
             .ok_or("operation index missing")?
             .clone();
-        let report = crate::holes::preparation_report(manifest, index, cancel)?;
+        let report = crate::holes::preparation_on(manifest, index, Some(stock), cancel)?;
         let tool = manifest
             .tools
             .iter()
@@ -318,11 +346,13 @@ impl OperationPlan {
             .ok_or("operation tool missing")?;
         if let Operation::Drilling(d) = &mut op {
             d.preparation = None;
-            if d.retract_z_mm.is_none()
-                && manifest.indexed.as_ref().is_some_and(|s| s.slanted())
-            {
-                d.retract_z_mm = crate::holes::plane_over(d, tool, stock);
-            }
+        }
+        // Holes in a side the block is tilted for start from that side.
+        let under = (manifest.indexed.as_ref())
+            .filter(|s| s.slanted())
+            .and_then(|_| crate::holes::under(&op, tool, stock));
+        if let Some(under) = under {
+            op.feed_from(under.plane);
         }
         let lifts = manifest.lifts(&op);
         let id = op.id().to_string();
@@ -336,7 +366,12 @@ impl OperationPlan {
                 &Signal(cancel),
             )
             .map(|plan| Self::Swarf(Box::new(plan))),
-            op => Self::prepare_with_stock(op, tool, stock, initial, first_id, cancel),
+            op => match under {
+                Some(under) => {
+                    Self::prepare_on_side(op, tool, stock, under.top, initial, first_id, cancel)
+                }
+                None => Self::prepare_with_stock(op, tool, stock, initial, first_id, cancel),
+            },
         };
         let mut plan = made.map_err(|refusal| {
             // A cancelled plan is no refusal of the operation.
