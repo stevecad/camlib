@@ -181,7 +181,8 @@ pub enum Blocked {
     Cutter,
     /// The machine cannot point the tool that way.
     Machine(String),
-    /// The cutting part would cut the part elsewhere, by this much (mm).
+    /// The cutting part would cut the part elsewhere, this deep square to its
+    /// own side (mm).
     Gouge(f64),
     /// The neck, shank or holder comes nearer the part than the clearance,
     /// or the cutter enters it away from the contact.
@@ -227,6 +228,22 @@ pub struct Placed {
     /// alone puts it, to keep the cutter out of the mesh (mm).
     pub lift_mm: f64,
 }
+
+/// A tool set on a contact, before its proof.
+struct Seat {
+    placed: Placed,
+    /// The cutter is deeper in the mesh than its facets explain; `placed` is
+    /// then where the contact alone puts it.
+    sunk: bool,
+}
+
+/// Of the path error: how far a contact may be off its pass (`finish` lays
+/// them out within a quarter of it, its `BETWEEN`).
+const ASIDE: f64 = 0.25;
+/// Of the path error: how deep the facets may stand in a cutter that is set on
+/// a contact, whatever the mesh's error. The proof allows all of it, over the
+/// moves between contacts too, and they need some.
+const WITHIN: f64 = 0.9;
 
 /// Budget of one move's proof. A move that needs more is split, never
 /// passed.
@@ -308,12 +325,14 @@ impl Placer {
             contact.feed,
         )
     }
+    /// The tool set on `contact` along `axis` by the smooth normal and raised
+    /// off the mesh's facets, not proven yet.
     fn seat(
         &self,
         contact: &Contact,
         axis: Vec3,
         cancel: &impl CancelSignal,
-    ) -> Result<Result<(Placed, bool, f64), Blocked>, String> {
+    ) -> Result<Result<Seat, Blocked>, String> {
         if cancel.is_cancelled() {
             return Err("multi-axis planning cancelled".into());
         }
@@ -327,29 +346,120 @@ impl Placer {
                 .map_or_else(String::new, |m| m.unreachable(axis));
             return Ok(Err(Blocked::Machine(why)));
         }
-        // How deep the cutter, set by the smooth normal, is in the mesh.
-        // The mesh and the surface it stands for differ by the mesh's error,
-        // so up to that (and the path error) it is the mesh's facets that
-        // stick out, and the cutter is raised onto them. More is the next
-        // wall, or the cutter's heel (8.2, 8.4).
+        // The cutter is set by the smooth normal, the facets it is held
+        // against lie off the smooth surface by up to the mesh's error, and so
+        // some of them may stand in it. Where a small lift along the axis
+        // takes it out of them altogether it gets that. Beside a steep wall
+        // the lift says nothing of how deep the cutter is (8.4).
+        let cutter = self.tool.cutter();
+        let clear = self
+            .part
+            .drop(cutter, tip, axis, self.allowance_mm)?
+            .map_or(0., |c| c.lift_mm.max(0.));
+        let lift = if clear <= self.most_lift() {
+            Some(clear)
+        } else if self.undercuts() {
+            // The query brings the cutter down its axis from outside, as if
+            // it went on up: for one that narrows above its widest section
+            // what is over the contact may be no obstacle, and the proof
+            // decides.
+            None
+        } else {
+            self.lift_beside_a_wall(tip, axis, clear, cancel)?
+        };
+        let lift_mm = lift.unwrap_or(0.);
+        Ok(Ok(Seat {
+            placed: Placed {
+                tip: super::along(tip, axis, lift_mm),
+                axis,
+                lift_mm,
+            },
+            sunk: lift.is_none(),
+        }))
+    }
+    /// The most a cutter is raised: what it leaves standing under it is no
+    /// more than the cut and the mesh together may be off.
+    fn most_lift(&self) -> f64 {
+        self.path_error_mm + self.surface_error_mm
+    }
+    /// How deep, measured square to the cutter's side, the facets may stand in
+    /// a cutter set on a contact: the mesh's error, and what the contact itself
+    /// may be off its pass by; in all less than the proof of a move allows.
+    fn most_depth(&self) -> f64 {
+        self.explained().min(WITHIN * self.path_error_mm)
+    }
+    /// Deeper than this it is the part, not its facets.
+    fn explained(&self) -> f64 {
+        self.surface_error_mm + ASIDE * self.path_error_mm
+    }
+    fn undercuts(&self) -> bool {
+        self.tool.cutter().definition().shape.undercuts()
+    }
+    /// How far to raise a cutter that only `clear`, more than `most_lift`,
+    /// would take out of the mesh along its axis: the least that leaves the
+    /// facets no deeper in it than `most_depth`. None: no lift does.
+    ///
+    /// Where `clear` is little more than `most_lift` the cutter is raised more
+    /// than it need be, so that the lift does not jump where `clear` grows past
+    /// `most_lift` along a pass.
+    fn lift_beside_a_wall(
+        &self,
+        tip: Vec3,
+        axis: Vec3,
+        clear: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<f64>, String> {
+        let most = self.most_lift();
+        let admits = |lift: f64| {
+            let pose = (super::along(tip, axis, lift), axis);
+            self.part.admits(
+                self.tool.cutter(),
+                &straight(pose, pose)?,
+                self.allowance_mm,
+                self.most_depth(),
+                cancel,
+            )
+        };
+        let mut least = 0.;
+        if !admits(0.)? {
+            if !admits(most)? {
+                return Ok(None);
+            }
+            // To a thousandth of the most.
+            let mut low = 0.;
+            least = most;
+            for _ in 0..10 {
+                let middle = (low + least) / 2.;
+                if admits(middle)? {
+                    least = middle;
+                } else {
+                    low = middle;
+                }
+            }
+        }
+        let eased = 2. * most - clear;
+        Ok(Some(if eased > least && admits(eased)? {
+            eased
+        } else {
+            least
+        }))
+    }
+    /// Why a cutter that is `sunk` cannot stand there: how deep it cuts, or
+    /// `otherwise` where that is no more than the facets explain.
+    fn gouge(
+        &self,
+        placed: &Placed,
+        otherwise: impl FnOnce(f64) -> Blocked,
+    ) -> Result<Blocked, String> {
+        let cutter = self.tool.cutter();
         let deep = self
             .part
-            .drop(self.tool.cutter(), tip, axis, self.allowance_mm)?
-            .map_or(0., |c| c.lift_mm.max(0.));
-        let far = deep > self.path_error_mm + self.surface_error_mm;
-        // The query brings the cutter down its axis from outside, as if it
-        // went on up: for one that narrows above its widest section what is
-        // over the contact may be no obstacle, and the proof below decides.
-        if far && !self.tool.cutter().definition().shape.undercuts() {
-            return Ok(Err(Blocked::Gouge(deep)));
-        }
-        let lift = if far { 0. } else { deep };
-        let placed = Placed {
-            tip: super::along(tip, axis, lift),
-            axis,
-            lift_mm: lift,
-        };
-        Ok(Ok((placed, far, deep)))
+            .depth(cutter, placed.tip, placed.axis, self.allowance_mm)?;
+        Ok(if deep > self.explained() {
+            Blocked::Gouge(deep)
+        } else {
+            otherwise(deep)
+        })
     }
     /// The tool set on `contact` along `axis`, or why it cannot be.
     pub fn place(
@@ -361,13 +471,21 @@ impl Placer {
         if let Some(groove) = &self.groove {
             return groove.place(self, contact, axis, cancel);
         }
-        let (placed, far, deep) = match self.seat(contact, axis, cancel)? {
+        let Seat { placed, sunk } = match self.seat(contact, axis, cancel)? {
             Ok(seated) => seated,
             Err(why) => return Ok(Err(why)),
         };
+        if sunk && !self.undercuts() {
+            return Ok(Err(self.gouge(&placed, |deep| {
+                Blocked::Unproven(format!(
+                    "its facets stand {deep:.4} mm in the cutter beside the contact, and with the mesh's error {} mm that is not told from a cut deeper than path_error_mm {} mm allows; use a finer mesh with a smaller surface_error_mm, or a larger path_error_mm",
+                    self.surface_error_mm, self.path_error_mm
+                ))
+            })?));
+        }
         Ok(match self.stands(&placed, cancel)? {
             PoseClearance::Clear => Ok(placed),
-            PoseClearance::Gouge { .. } if far => Err(Blocked::Gouge(deep)),
+            PoseClearance::Gouge { .. } if sunk => Err(self.gouge(&placed, |_| Blocked::Assembly)?),
             PoseClearance::Gouge { .. } => Err(Blocked::Assembly),
             PoseClearance::Unproven { reason, .. } => Err(Blocked::Unproven(reason)),
         })
@@ -383,9 +501,12 @@ impl Placer {
         if let Some(groove) = &self.groove {
             return Ok(groove.place(self, contact, axis, cancel)?.ok());
         }
-        let Ok((placed, _, _)) = self.seat(contact, axis, cancel)? else {
+        let Ok(Seat { placed, sunk }) = self.seat(contact, axis, cancel)? else {
             return Ok(None);
         };
+        if sunk && !self.undercuts() {
+            return Ok(None);
+        }
         Ok(self
             .clear((placed.tip, placed.axis), (placed.tip, placed.axis), cancel)?
             .then_some(placed))

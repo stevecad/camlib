@@ -1718,6 +1718,58 @@ A move that is not proven is reported as today (`unproven`, with its
 reason); it is never dropped. Proven and unproven are per move of the law
 the controller runs (3.1).
 
+**Setting the cutter on a mesh** (`Placer::seat`, `src/multiaxis/field.rs`).
+The tip of (8.3) comes from the smooth normal, the proof is against the
+facets, and these lie off the smooth surface by up to the mesh's error `e`.
+So a cutter that fits may have facets standing in it, and one that has
+something standing in it may be cutting the part. What tells them apart is
+how deep it is, square to the surface, and not how far it would have to be
+raised along its axis:
+
+> **The lift is no measure of the depth (Proven).** A plane whose normal is at
+> the angle `φ` to the axis and that a ball enters by `d` is cleared by a lift
+> of `d / cos φ`, without bound toward a wall along the axis. In a half-round
+> groove a ball of the groove's own radius `R` meets walls all the way to 90
+> degrees. A facet `d` inside the ball there is cleared only by
+>
+>     lift = √(2 R d − d²)                                        (8.6a)
+
+Proof. The plane: the lift moves the ball off it by `lift · cos φ`. The
+groove: the facet's point is `R − d` from the ball's centre, square to the
+axis; raised by `l` the centre is `√((R − d)² + l²)` from it, which is `R` at
+(8.6a). With `R = 3` and a facet 0.003 mm in, the lift is 0.134 mm: 45 times
+the depth.
+
+The *depth* `D` is the greatest distance from a point of the mesh inside the
+cutter to the cutter's side (`ObliqueSurface::depth`; with stock to leave, the
+cutter grown by it). Let `p` be `path_error_mm`.
+
+1. *What is refused is a cut.* Every point of the mesh is within `e` of the
+   part's surface and a distance changes no faster than its point moves, so the
+   part itself is cut at least `D − e` deep. The facets explain `e`, and setting
+   the contact on its pass a quarter of `p`: with `D > e + p/4` the cutter is in
+   the part, on a level bottom and on a steep wall alike, and the refusal gives `D`.
+2. *What is accepted is proven as before.* The cutter may stand with
+   `D <= min(e + p/4, 0.9 p)`. That is less than `p`, which is all that the
+   proof above lets into the mesh; and that proof is made of every such pose and of every
+   move between them, unchanged. This rule accepts nothing by itself. Where the
+   mesh is too coarse for `p`, so that `0.9 p < D <= e + p/4`, the place is refused
+   for that reason.
+3. *Nothing more is left standing.* Where a lift of at most `p + e` takes
+   the cutter out of the mesh altogether it is raised by that. Where it would
+   need more it is raised only until 2 holds, by `p + e` at most, and not at all
+   where 2 holds already: a ball in its own groove stays on the bottom. (Between
+   once and twice `p + e` the lift goes evenly from the one rule to the other, for a
+   step in it would be a step in the pass.)
+
+At a sharp corner of the cutter `D` is less than how far the corner itself is
+under the surface, by up to `√2` at a right angle. Nothing is accepted on it: 2 is
+decided on the cutter's core, as the proof is, which takes a corner by its whole depth.
+
+What a mesh cannot give is the normal to better than its facets do, and a
+normal off by `δ` moves the ball sideways by `R δ`, into the wall of a groove
+that is its own size. A curve down such a groove has its normals given.
+
 ### 8.5 Tool-axis fields and their smoothing
 
 A field gives each contact sample a wanted axis `a*`:
