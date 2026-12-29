@@ -2758,6 +2758,8 @@ class RotaryPostEngine(PostEngine):
         placed = self.post._placed
         if self.mode != 'joints' or not any(placed) or motion.kind in _TRAVERSES:
             return
+        # The table may stand at another angle than where this run of moves began: a turn on the way to the work.
+        self._map = self._word_map()
         row = _Row([])
         # At the cut's feed: with the real work offset off the declared one there may be stock on the way.
         axes = tuple(i for i in range(3) if placed[i])
