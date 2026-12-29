@@ -1,5 +1,5 @@
 //! Explicit drilling/peck and full-interior bore milling. No canned-cycle dialect
-//! assumptions. Depth/coverage/reentry contract is in docs/operations.md.
+//! assumptions. Depth/coverage/reentry contract is in docs/operations/holes.md.
 use crate::{
     Point,
     motion::{Coolant, Curve, DrillCycle, Event, Motion, MoveKind, Plane, SpindleDirection, Vec3},

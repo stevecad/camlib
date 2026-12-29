@@ -1,7 +1,7 @@
 """Climb or conventional milling along the part's walls (#618), measured on the moves.
 
 With a clockwise spindle (M3) a wall on the right of the travel is climb milled, on the left conventional
-(docs/operations.md, Parallel finishing; G41 is climb with M3). Each cut along a wall is classified by which
+(docs/operations/surface-finishing.md; G41 is climb with M3). Each cut along a wall is classified by which
 side of it the wall lies on, independently of the flags that chose it.
 """
 

@@ -644,7 +644,7 @@ class CompiledSetup:
 
     @property
     def rotary(self):
-        """The rotary joints this setup runs at, and why (docs/operations.md, *Several setups on one stock*):
+        """The rotary joints this setup runs at, and why (docs/operations/setups.md):
         ``rotary_deg``, ``index_time_s`` from the setup before, the machine X, Y, Z range over its stock
         (``linear_mm``) and whether that whole range is inside the travel (``whole_stock_in_travel``), the turn of its
         X from machine X (``x_turn_deg``), and in ``others`` the solutions not taken, each with its ``reason``. None
@@ -704,7 +704,7 @@ class CompiledSetup:
         Indices are zero based: motion_index within chunk.motions, profile_segment
         within this operation's outside or bore profile. Errors are radial mm
         relative to the straight drawing segment at Z. The query covers only
-        the interior flank of this move. See docs/operations.md.
+        the interior flank of this move. See docs/operations/turning-tools.md.
         """
         from ._buffers import native
 

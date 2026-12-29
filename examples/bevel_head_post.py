@@ -1,6 +1,6 @@
 """Bevel programs (``BevelCut``) for a beam on a rotator and a tilt: LinuxCNC 2.9 with ``5axiskins``, for a plasma torch
 or a laser head, and Hypertherm EDGE Connect with a tilt-rotator. See docs/multi-axis-controllers.md, sections 4 and 6,
-and docs/operations.md. A laser on a SINUMERIK 840D sl is ``siemens840d_bevel_laser_post.py``.
+and docs/operations/bevel-cutting.md. A laser on a SINUMERIK 840D sl is ``siemens840d_bevel_laser_post.py``.
 
 Both are lowered by the engine (``native.lower_pose_motions``) and written, read back and compared by the rotary posting
 path (``camlib.multiaxis_post``). What a beam adds to it is in :class:`BevelEngine`: the joints of a whole cut are
