@@ -547,7 +547,7 @@ class DeburrTest(unittest.TestCase):
         block = cq.Workplane("XY").polyline(outline).close().extrude(8)
         # The same block on a plate, its corners ending on the plate's top.
         plate = cq.Workplane("XY").box(38, 26, 2, centered=False).translate((1, 1, -2))
-        r4 = dict(diameter=4, flute_length=10, overall_length=50)
+        r4 = dict(diameter=4, flute_length=10, overall_length=50, shank_diameter=4, center_cutting=True)
         bull, square = BullEndMill("r4", corner_radius=0.5, **r4), EndMill("sq4", **r4)
         for solid, cutter, floor in ((block, bull, -1), (block, square, -1), (plate.union(block), square, 0)):
             with self.subTest(cutter=cutter.id, floor=floor):

@@ -35,7 +35,16 @@ FED = dict(plunge_mm_min=200, **CUTTING)
 def mill(slimmer_mm=0, stickout=34, flutes=10, make=camlib.EndMill, **end):
     """An 8 mm end mill; above its flutes its shank, or a neck this much slimmer on each side."""
     neck = Neck(8 - 2 * slimmer_mm, 22) if slimmer_mm else None
-    cutter = make("e8", diameter=8, flute_length=flutes, overall_length=80, shank_diameter=8, neck=neck, **end)
+    cutter = make(
+        "e8",
+        diameter=8,
+        flute_length=flutes,
+        overall_length=80,
+        shank_diameter=8,
+        neck=neck,
+        center_cutting=True,
+        **end,
+    )
     holder = (camlib.HolderSection(stickout, stickout + 40, 12, 12),)
     return camlib.ToolAssembly("d8", cutter, stickout, stickout + 40, holder)
 

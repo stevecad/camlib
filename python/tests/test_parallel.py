@@ -894,7 +894,9 @@ class RoofTest(unittest.TestCase):
             # (On its own plane, not the next one's where they meet.)
             points = [(x, y, float(height(np.float64(x), np.float64(y)))) for x, y in plan]
             triangles += [(points[0], points[i], points[i + 1]) for i in range(1, len(points) - 1)]
-        size = dict(diameter=2 * radius, flute_length=25, overall_length=70)
+        size = dict(
+            diameter=2 * radius, flute_length=25, overall_length=70, shank_diameter=2 * radius, center_cutting=True
+        )
         cutter = camlib.BullEndMill("t", corner_radius=corner, **size) if corner else EndMill("t", **size)
         tool = ToolAssembly("t", cutter, 40, 80, (HolderSection(40, 80, 8, 16),))
         op = camlib.Parallel(
