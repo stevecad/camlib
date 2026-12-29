@@ -5806,6 +5806,7 @@ mode says what happens to the carriage meanwhile.
 | No axis moves: the T word only applies the new tool's offset, and the holder is swapped where the carriage stands (a quick-change tool post) | `TurnToolChange.carriage_kept()` | old point - old tool's `carriage_to_tip_mm` + new tool's | `"preserve_carriage"`, each `ToolSetting.carriage_to_tip_mm` |
 | The same machine, the tools' offsets only in the control's offset table | `TurnToolChange.carriage_kept(tip_within_mm=(radius, z))` | somewhere within the stated bound of the old point; then the start position, by a rapid the program makes ([below](#the-carriage-kept-within-a-stated-bound)) | `"preserve_carriage"` with `tool_change_tip_within_mm=(radius, z)` |
 | The carriage goes to one fixed machine position | `TurnToolChange.machine_position(radius_mm, z_mm)` | that position + the new tool's `carriage_to_tip_mm` | `"table"`, each `ToolSetting.position_after_mm` its own point (`change.tip_mm(setting)`) |
+| The same, the tools' offsets only in the control's offset table | `TurnToolChange.machine_position(tip_at_mm=(radius, z), tip_within_mm=(radius, z))` | somewhere within the stated bound of `tip_at_mm`; then the start position, by a rapid the program makes ([below](#a-machine-position-within-a-stated-bound)) | `"machine_position"` with `tool_change_tip_at_mm` and `tool_change_tip_within_mm` |
 
 ```python
 change = camlib.turning.TurnToolChange.carriage_kept()
@@ -5848,7 +5849,8 @@ Before a tool change the program puts the old tool away with checked rapids
 to move. A `machine_position` setup starts at the first tool's change point
 (`initial_position_mm=change.tip_mm(first_setting)`, refused otherwise) and
 ends at the last tool's. The path a tool-change macro takes on its own is
-never part of the program and is not checked.
+never part of the program and is not checked, except where the change is stated
+[within a bound](#a-machine-position-within-a-stated-bound).
 
 #### The carriage kept within a stated bound
 
@@ -5935,6 +5937,61 @@ two declared offsets further apart than the bound are refused, since the
 bound is then false. Without `tip_within_mm`, `carriage_kept()` is the
 exact form above and nothing about it changes.
 
+#### A machine position within a stated bound
+
+Many lathes' controls take the carriage to a place of their own at every tool
+change, before they change the tool: a macro's `G28` or `G30`, LinuxCNC's
+`TOOL_CHANGE_AT_G30`, a Haas with its Safe Tool Change Location set.
+`machine_position(radius_mm, z_mm)` places every tool there by its measured
+`carriage_to_tip_mm`. Where the offsets are only in the control, state where the
+tips are instead:
+
+```python
+change = camlib.turning.TurnToolChange.machine_position(
+    tip_at_mm=(110, 130), tip_within_mm=(30, 40))
+lathe = camlib.Setup(
+    "lathe", stock=stock, operations=operations, initial_position_mm=(60, 0, 80),
+    tools=(camlib.TurnToolSetting(turning_tool, 1, 1), camlib.TurnToolSetting(blade, 2, 2)),
+    tool_change=change, turning=turning)
+machine = centroid_lathe_post.define_machine(
+    "Lathe", tools, tool_change_position_mode="machine_position",
+    tool_change_tip_at_mm=(110, 130), tool_change_tip_within_mm=(30, 40), **declared)
+```
+
+`tip_at_mm` is where one tool's controlled point is with the carriage there, in the
+setup's coordinates (X as a radius): what the control shows right after a change,
+with that tool's offset in force. It is a tool's own point, not the carriage
+reference of the exact form. `tip_within_mm` is how far any other tool's can be from
+it. Neither is assumed. Where a change moves only one axis there, the other is
+wherever the program parked it: state a box that holds that too.
+
+At a `T` word three things happen, and each is checked over the whole box, like a
+rapid (against the stock as it then is, the part, the chuck face and a grip's
+jaws):
+
+1. The control takes the old tool from the start position, where the program put
+   it away, to its place. Each axis runs one way, in whatever order and at its own
+   rate (a premise about the control), so its point stays in the rectangle that holds
+   the start position and the box.
+2. The new tool's point is somewhere in the box, and nothing more is known.
+3. The program's next block is the rapid of X and Z to the start position. The new
+   tool stays in that same rectangle.
+
+The old tool and the new one are each swept over the rectangle whole. The place is
+the control's, not where the last tool stopped, so the program's first tool comes
+from it as well: on the first run and every other, whether or not the program has a
+second tool. Before a new bar the last run's last tool is checked on its way there
+too.
+
+Read back, the block after every `T` word must be that rapid and nothing else, and
+the replay asks both ways again. The place itself is within the machine's own travel;
+`tip_travel_mm` is held to where the program goes. Setup and machine state the same
+place and bound, or posting is refused.
+
+A place that is not clear is refused before any program is written, naming the tool
+that would meet something. Start further from the work, change tools further from
+it, or state a smaller bound if every tool is within it.
+
 #### The first tool on the next part
 
 The program's first tool starts with its point at the start position. Its `T`
@@ -5964,7 +6021,7 @@ run](machine.md#the-second-run)). Live tools have the same rule
 
 Nothing is asked where nothing differs: a program that ends with the tool it began
 with, a tool change that brings every tool to the start position (`tip_kept`) or the
-carriage to its own (`machine_position`). The very first run begins wherever the
+carriage to its own (`machine_position` by each tool's offset). The very first run begins wherever the
 machine stands: bring it clear of the work first.
 
 The seat's angles are the holder catalogue's, with its signs: a negative

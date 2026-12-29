@@ -36,12 +36,15 @@ Premises (declared, not checked on the machine):
   tool_change_position_mode="table" (each ToolSetting.position_after_mm is
   the tool's controlled point after its change: the job's start position
   for every tool, or each tool's own point when the macro goes to a machine
-  position), or "preserve_carriage" (the macro moves no axis and only
+  position), "machine_position" (the macro goes to a machine position and the
+  offsets are only in the control's Offset Library: where a tool's tip is
+  there, tool_change_tip_at_mm, and how far any other tool's can be from it,
+  tool_change_tip_within_mm), or "preserve_carriage" (the macro moves no axis and only
   applies the new offset: a quick-change tool post; each
   ToolSetting.carriage_to_tip_mm, or, when the offsets are only in the
   control's Offset Library, one bound for the tool post,
-  tool_change_tip_within_mm: the T word is then followed by one rapid of X
-  and Z to the start position). The T word written is the same. After the
+  tool_change_tip_within_mm). With such a bound the T word is followed by one
+  rapid of X and Z to the start position. The T word written is the same. After the
   program's first T word the same rapid is written whichever way the change
   is declared: run again for the next part, the change finds the carriage
   where the last run left it, with another tool's offset in force.
@@ -122,14 +125,15 @@ class CentroidLatheMachine(Machine):
         if self.dialect != _dialect() or self.planes != ('xz',):
             raise ValueError('dialect differs from the CNC12 lathe subset (XZ arcs, diameter X, T<tt><oo>)')
         if (
-            self.tool_change_position_mode not in ('table', 'preserve_carriage')
+            self.tool_change_position_mode not in ('table', 'preserve_carriage', 'machine_position')
             or self.traverse_feed_mm_min is not None
         ):
             raise ValueError(
                 'a new T number runs the tool-change macro: declare each tool\'s position after the change '
                 '(tool_change_position_mode="table"), or that the macro moves no axis '
                 '("preserve_carriage", with each ToolSetting.carriage_to_tip_mm or the tool post\'s '
-                'tool_change_tip_within_mm); rapids are G0'
+                'tool_change_tip_within_mm), or goes to a place of its own ("machine_position", with '
+                'tool_change_tip_at_mm and tool_change_tip_within_mm); rapids are G0'
             )
 
 
@@ -138,7 +142,9 @@ def define_machine(name, tools, **settings):
     = oo), position_after_mm where the tool change leaves the tool; with
     tool_change_position_mode="preserve_carriage" (the change moves no
     axis) each tool's carriage_to_tip_mm instead, or
-    tool_change_tip_within_mm=(x radius, z) for the tool post."""
+    tool_change_tip_within_mm=(x radius, z) for the tool post; with
+    "machine_position" (the macro goes to a place of its own first)
+    tool_change_tip_at_mm=(x radius, z) and that bound."""
     return CentroidLatheMachine(
         name, tuple(tools), dialect=_dialect(), planes=('xz',), **{'tool_change_position_mode': 'table', **settings}
     )

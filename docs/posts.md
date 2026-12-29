@@ -147,7 +147,14 @@ Key settings:
   about where the previous tool stopped and the rectangle to the start
   position) is checked against `tip_travel_mm` under the travel rule.
   Plan with `TurnToolChange.carriage_kept(tip_within_mm=...)`, the same
-  value. `job.post` and
+  value. `tool_change_position_mode="machine_position"` declares a lathe
+  whose control takes the carriage to a place of its own at every `T` word:
+  `tool_change_tip_at_mm=(x radius, z)`, where a tool's controlled point is
+  there, and `tool_change_tip_within_mm`, how far any other tool's can be
+  from it. The same rapid follows every `T` word, and is required. Plan with
+  `TurnToolChange.machine_position(tip_at_mm=..., tip_within_mm=...)`
+  ([a machine position within a stated
+  bound](operations.md#a-machine-position-within-a-stated-bound)). `job.post` and
   `job.post_nc` refuse a setup whose tool-change pose disagrees with the
   machine's, before planning.
 - **`diameter_register`** (per `ToolSetting`): the D register holding the

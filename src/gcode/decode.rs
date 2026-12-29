@@ -248,7 +248,7 @@ pub struct Decoder {
     holding: bool,
     /// The program's declared start, and the tool change whose regroup
     /// rapid is still to be read (a lathe's `preserve_carriage` with
-    /// `tool_change_tip_within_mm`, #421): until that block is read the new
+    /// `tool_change_tip_within_mm`, #421, or its `machine_position`): until that block is read the new
     /// tool's point is known only within the bound, and every other block
     /// is refused.
     start: Vec3,
@@ -309,7 +309,10 @@ impl Decoder {
         Ok(Self {
             position: if !beam_tools.is_empty() {
                 stand_on_words(machine, initial_position)?
-            } else if d.is_lathe() && machine.tool_change_position_mode == "preserve_carriage" {
+            } else if d.is_lathe()
+                && ["preserve_carriage", "machine_position"]
+                    .contains(&machine.tool_change_position_mode.as_str())
+            {
                 stand_on_lathe_words(machine, initial_position)?
             } else {
                 initial_position
@@ -1921,6 +1924,18 @@ impl Decoder {
             Some(Event::ToolChange { tool, .. }) => tool.as_str(),
             _ => "",
         };
+        if let Some([r, z]) = self.machine.tool_change_tip_at_mm {
+            return format!(
+                "after the tool change to {tool:?} its tip is only known to be within radius ±{} mm, z ±{} mm (tool_change_tip_within_mm) of radius {r}, z {z} mm, where the machine changes tools (tool_change_tip_at_mm), so the next block must be the rapid of both axes to the start position, radius {}, z {} mm ({} {}.. {}..), and nothing else; ",
+                within[0],
+                within[1],
+                self.regroup_at[0],
+                self.regroup_at[2],
+                d.code("rapid").unwrap_or("G0"),
+                d.axes[0],
+                d.axes[2]
+            );
+        }
         if self.first_due {
             return format!(
                 "the first T word is followed by the rapid of X and Z to the program's start position, radius {}, z {} mm ({} {}.. {}..), and nothing else (run again, the program finds the turret with the last tool's offset in force, and the tip of {tool:?} is off the start by the difference of the two); ",
@@ -2069,7 +2084,11 @@ impl Decoder {
             // within it of where the old one's was, and nothing more is
             // known until the regroup rapid is read. No offset is read.
             // The first tool starts at the program's declared position.
-            "preserve_carriage" if self.machine.tool_change_tip_within_mm.is_some() => {
+            // The same where the control takes the carriage to a place of
+            // its own first: the bound is then about that place.
+            "preserve_carriage" | "machine_position"
+                if self.machine.tool_change_tip_within_mm.is_some() =>
+            {
                 regroup = self.active.is_some();
             }
             "preserve_carriage" => {

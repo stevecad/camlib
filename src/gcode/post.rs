@@ -738,7 +738,8 @@ impl DefaultPost {
                     // A lathe's preserve_carriage moves no axis and puts
                     // each under the new tool's offset: no block has
                     // commanded them in the new tool's coordinates (#416).
-                    "table" | "preserve_carriage" => &[0, 1, 2],
+                    // Nor where its change goes to a place of its own.
+                    "table" | "preserve_carriage" | "machine_position" => &[0, 1, 2],
                     _ => &[],
                 };
                 for (i, line) in self.lines.iter().enumerate() {
@@ -876,9 +877,10 @@ impl DefaultPost {
                     }
                     self.emit(&[&format!("{}{number:02}{length_register:02}", d.tool_word)])?;
                     if self.machine.tool_change_tip_within_mm.is_some() && self.lathe_tool_mounted {
-                        // The T word moved no axis and the new tool's point
-                        // is known only to be within the machine's stated
-                        // bound of where the old one's was (#421): regroup.
+                        // The new tool's point is known only to be within
+                        // the machine's stated bound (#421), of where the
+                        // old one's was (the T word moved no axis) or of
+                        // where the control changes tools: regroup.
                         // One rapid of X and Z to where the plan starts this
                         // tool (the start position), both words written
                         // whatever the last block said.

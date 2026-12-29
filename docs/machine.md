@@ -146,7 +146,8 @@ requires measured `carriage_to_tip_mm` offsets and a complete declared route
 for each tool. With only `tip_within_mm`, the tool-and-stock check can bound
 the new tip's rapid back to the start. The machine model needs the carriage
 position to sweep the turret and its other tools along that rapid, so this
-combination is refused before posting.
+combination is refused before posting, and so is a `machine_position` stated
+only within a bound.
 
 ## What is checked
 

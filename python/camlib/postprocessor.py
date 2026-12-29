@@ -253,8 +253,14 @@ _BORE_CYCLES = frozenset(('bore_cycle', 'bore_dwell_cycle', 'bore_stop_cycle', '
 # tool-change pose (TOOL_CHANGE_POSITION, G30). A lathe's preserve_carriage
 # moves no axis and puts every axis under the new tool's offset: each stands
 # where the controller holds it, at a work position no block has commanded
-# (#416). The other modes move no axis to a machine position.
-_TOOL_CHANGE_PLACES = {'z_home': (2,), 'table': (0, 1, 2), 'preserve_carriage': (0, 1, 2)}
+# (#416); its machine_position takes both there first. The other modes move no
+# axis to a machine position.
+_TOOL_CHANGE_PLACES = {
+    'z_home': (2,),
+    'table': (0, 1, 2),
+    'preserve_carriage': (0, 1, 2),
+    'machine_position': (0, 1, 2),
+}
 
 
 def _uncommented(line, parentheses):
@@ -1178,7 +1184,10 @@ class Machine:
     # 'preserve_carriage' (the T word only applies the new offset and no axis
     # moves: the controlled point moves by the new tool's
     # ToolSetting.carriage_to_tip_mm minus the old one's; or, with
-    # tool_change_tip_within_mm, to somewhere within that bound).
+    # tool_change_tip_within_mm, to somewhere within that bound) or
+    # 'machine_position' (the control takes the carriage to a place of its own
+    # at every T word: each tool's controlled point is then somewhere within
+    # tool_change_tip_within_mm of tool_change_tip_at_mm).
     tool_change_position_mode: str = field(kw_only=True)
     tool_xy_offsets_mm: dict | None = field(default=None, kw_only=True)
     tool_change_home_z_mm: float | None = None
@@ -1198,7 +1207,14 @@ class Machine:
     # rapid of X and Z to the program's start position, and no
     # ToolSetting.carriage_to_tip_mm is read. Never assumed: None (the
     # default) is the exact form, placed by each tool's carriage_to_tip_mm.
+    # With 'machine_position', how far any tool's can be from
+    # tool_change_tip_at_mm there.
     tool_change_tip_within_mm: tuple | None = None
+    # With tool_change_position_mode='machine_position': (x radius, z) mm in
+    # work coordinates, where a tool's controlled point is with the carriage
+    # where the control changes tools. The next block after a T word must be
+    # the rapid of X and Z to the program's start position. Never assumed.
+    tool_change_tip_at_mm: tuple | None = field(default=None, kw_only=True)
     # Decimals of the thread lead word (G32/G33 F or K), where the control
     # reads a lead finer than its axis words: FANUC lathes read the G32 lead
     # to 4 decimals of a millimetre and 6 of an inch at increment system
@@ -1257,8 +1273,8 @@ class Machine:
                 'tip_travel_mm is one box of tip positions, which a turning table or head has not: declare the '
                 "machine's own axis travel, gauge_travel_mm"
             )
-        if self.tool_change_position_mode == 'preserve_carriage':
-            raise ValueError('preserve_carriage is a lathe turret without rotary kinematics')
+        if self.tool_change_position_mode in ('preserve_carriage', 'machine_position'):
+            raise ValueError(f'{self.tool_change_position_mode} is a lathe turret without rotary kinematics')
         if self.schedule_post_feeds:
             raise ValueError(
                 'schedule_post_feeds is three-axis: with rotary axes the lowering holds every block to the joint limits'
@@ -1344,10 +1360,12 @@ class Machine:
             'preserve_tip',
             'preserve_spindle',
             'preserve_carriage',
+            'machine_position',
             'z_home',
         ):
             raise ValueError(
-                'tool_change_position_mode must be table, preserve_tip, preserve_spindle, preserve_carriage or z_home'
+                'tool_change_position_mode must be table, preserve_tip, preserve_spindle, preserve_carriage, '
+                'machine_position or z_home'
             )
         if self.tool_change_position_mode == 'preserve_carriage':
             # A lathe whose T word only applies the new tool's offset: the
@@ -1376,11 +1394,37 @@ class Machine:
                     or not all(math.isfinite(v) and abs(v) <= 1e6 for v in offset)
                 ):
                     raise ValueError(f'tool {t.tool!r}: carriage_to_tip_mm must be finite (x radius, z) values')
-        if self.tool_change_tip_within_mm is not None:
-            if self.tool_change_position_mode != 'preserve_carriage':
+        travels = self.tool_change_position_mode == 'machine_position'
+        if travels and (self.dialect.tool_change != 'lathe_t' or self.tool_change_tip_within_mm is None):
+            raise ValueError(
+                'tool_change_position_mode machine_position is a lathe whose control takes the carriage to a place of '
+                "its own at every T<nn><oo> word: state tool_change_tip_at_mm, where a tool's tip is there (x radius, "
+                'z), and tool_change_tip_within_mm, how far any other tool\'s can be from it; camlib assumes neither '
+                '(with each tool\'s own position known, declare "table")'
+            )
+        if travels or self.tool_change_tip_at_mm is not None:
+            try:
+                at = tuple(self.tool_change_tip_at_mm)
+            except TypeError:
+                at = ()
+            if (
+                not travels
+                or len(at) != 2
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in at)
+                or not all(math.isfinite(v) and abs(v) <= 1e6 for v in at)
+            ):
                 raise ValueError(
-                    'tool_change_tip_within_mm bounds where a tool change that moves no axis leaves the new '
-                    'tool: it belongs to tool_change_position_mode "preserve_carriage", and only to it'
+                    "tool_change_tip_at_mm is (x radius, z), two finite values in millimetres: where a tool's tip is "
+                    'with the carriage where the control changes tools. tool_change_position_mode "machine_position" '
+                    'needs it, and only it'
+                )
+            object.__setattr__(self, 'tool_change_tip_at_mm', (float(at[0]), float(at[1])))
+        if self.tool_change_tip_within_mm is not None:
+            if self.tool_change_position_mode != 'preserve_carriage' and not travels:
+                raise ValueError(
+                    "tool_change_tip_within_mm bounds where a lathe's tool change leaves the new tool: it belongs to "
+                    'tool_change_position_mode "preserve_carriage" (no axis moves) or "machine_position" (the control '
+                    'takes the carriage to a place of its own), and only to them'
                 )
             try:
                 bound = tuple(self.tool_change_tip_within_mm)
@@ -1559,6 +1603,7 @@ class Machine:
             'crash_model',
             'gauge_travel_mm',
             'tool_change_tip_within_mm',
+            'tool_change_tip_at_mm',
             'thread_lead_decimals',
             'kinematics',
             'rotary_setup',
@@ -2660,9 +2705,10 @@ class GCodePost(PostProcessor):
             if getattr(self.machine, 'tool_change_tip_within_mm', None) is not None and getattr(
                 self, '_lathe_tool_mounted', False
             ):
-                # The T word moved no axis and the new tool's point is known
-                # only to be within the machine's stated bound of where the
-                # old one's was (#421): regroup. One rapid of X and Z to
+                # The new tool's point is known only to be within the
+                # machine's stated bound (#421), of where the old one's was
+                # (the T word moved no axis) or of where the control changes
+                # tools: regroup. One rapid of X and Z to
                 # where the plan starts this tool (the start position), both
                 # words written whatever the last block said: nothing has
                 # commanded either axis under the new offset. Each axis runs
@@ -3526,7 +3572,8 @@ class GCodeDecoder(_TransactionCopy):
         program's start position. The program's first tool, whose change
         finds the turret as the last run left it, and every later one under
         the machine's ``tool_change_tip_within_mm`` (a lathe whose tool
-        change moves no axis, #421). That one rapid may
+        change moves no axis, #421, or goes to a place of its own). That one
+        rapid may
         move both axes off a straight line (the tool was checked over the
         whole box holding every such path), so a decoder that refuses
         two-axis rapids lets it through to ``GCodeDecoder.read_line``, which
@@ -3537,6 +3584,15 @@ class GCodeDecoder(_TransactionCopy):
         """What a program owes after a lathe's first tool change, or a T
         word under ``tool_change_tip_within_mm``, for a refusal."""
         d = self.machine.dialect
+        if (place := getattr(self.machine, 'tool_change_tip_at_mm', None)) is not None:
+            at, within = self._regroup_at, self.machine.tool_change_tip_within_mm
+            return (
+                f'after the tool change to {self._regroup.tool!r} its tip is only known to be within radius '
+                f'±{within[0]:g} mm, z ±{within[1]:g} mm (tool_change_tip_within_mm) of radius {place[0]:g}, z '
+                f'{place[1]:g} mm, where the machine changes tools (tool_change_tip_at_mm), so the next block must be '
+                f'the rapid of both axes to the start position, radius {at[0]:g}, z {at[2]:g} mm '
+                f'({d.code("rapid")} {d.axes[0]}.. {d.axes[2]}..), and nothing else; '
+            )
         if self._first_due:
             at = self._regroup_at
             return (
@@ -4153,10 +4209,13 @@ class GCodeDecoder(_TransactionCopy):
         return (*(self.word_place(i, point[i]) if may[i] else point[i] for i in (0, 1)), point[2])
 
     def stand_where_written(self, point):
-        """Where a lathe's program starts whose T words move no axis (``preserve_carriage``): every tool, the first
-        too, is brought to the start position by its words, X as the control reads it, so the start is where they put
+        """Where a lathe's program starts whose T words move no axis (``preserve_carriage``), or take the carriage to
+        a place of the control's own (``machine_position``): every tool, the first too, is brought to the start position by its words, X as the control reads it, so the start is where they put
         it (#424), and what each change is checked from."""
-        if not self._turns_work() or self.machine.tool_change_position_mode != 'preserve_carriage':
+        if not self._turns_work() or self.machine.tool_change_position_mode not in (
+            'preserve_carriage',
+            'machine_position',
+        ):
             return tuple(point)
         x = 2 if self.machine.dialect.x_diameter else 1
         return (self.word_place(0, x * point[0]) / x, point[1], self.word_place(2, point[2]))
@@ -4942,7 +5001,7 @@ class GCodeDecoder(_TransactionCopy):
             self.position = (x, y, z + (old.gauge_length_mm - self.active.gauge_length_mm))
         regroup = False
         if (
-            self.machine.tool_change_position_mode == 'preserve_carriage'
+            self.machine.tool_change_position_mode in ('preserve_carriage', 'machine_position')
             and old is not None
             and self.machine.tool_change_tip_within_mm is not None
         ):
@@ -4952,7 +5011,9 @@ class GCodeDecoder(_TransactionCopy):
             # one's was. Nothing more is known until the next block, which
             # must be the regroup rapid to the start position
             # (_read_regroup). No offset is read. The first tool starts at
-            # the program's declared position.
+            # the program's declared position. The same where the control
+            # takes the carriage to a place of its own first: the bound is
+            # then about that place.
             regroup = True
         elif self.machine.tool_change_position_mode == 'preserve_carriage' and old is not None:
             # A lathe T word that only applies the new offset (#416): the
@@ -5437,10 +5498,13 @@ class PostEngine:
             'max_normal_accel_mm_s2',
             'max_axis_feed_mm_min',
             'gauge_travel_mm',
-            'tool_change_tip_within_mm',
         ):
             if getattr(m, key) is not None:
                 settings[key] = getattr(m, key)
+        if m.tool_change_tip_within_mm is not None and m.tool_change_tip_at_mm is None:
+            # (The control's own place to change tools is within its travel:
+            # only where the program goes on from there is checked.)
+            settings['tool_change_tip_within_mm'] = m.tool_change_tip_within_mm
         if getattr(m, 'compensation_unwritten', False):
             # Declared by the machine's owner: its controller applies a
             # whole compensation amount from its own setup, with no word.

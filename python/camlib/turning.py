@@ -1061,8 +1061,9 @@ class TurnToolSetting:
     ``carriage_to_tip_mm``: the tool's controlled point from the carriage
     reference, (radius, z) along the work axes, as the tool is held. Only a
     ``TurnToolChange`` that places tools by it reads it (``carriage_kept()``,
-    ``machine_position``), and refuses a tool without one: camlib never
-    assumes an offset. ``carriage_kept(tip_within_mm=...)`` reads none."""
+    ``machine_position(radius_mm, z_mm)``), and refuses a tool without one:
+    camlib never assumes an offset. A change that states ``tip_within_mm``
+    reads none."""
 
     tool: TurningTool
     number: int = 1
@@ -1136,25 +1137,51 @@ class TurnToolChange:
       the new tool's ``carriage_to_tip_mm``; each tool is put away at its
       own such point before a change, and the setup starts at the first
       tool's.
+    - ``TurnToolChange.machine_position(tip_at_mm=(radius, z),
+      tip_within_mm=(radius, z))``: the control takes the carriage to a place
+      of its own at every tool change, and the tools' offsets are only in the
+      control's offset table. What is stated is where the tips are then: with
+      the carriage there, one tool's controlled point is at ``tip_at_mm`` and
+      no other tool's is further from that than ``tip_within_mm``. No
+      ``carriage_to_tip_mm`` is read. Every tool is put away at the start
+      position and starts there: the change takes it from there to its place,
+      and the program's next block after the T word is a rapid of the new
+      tool's point back to the start. camlib checks the old tool on its way
+      there and the new one everywhere in that box and on that rapid, the
+      program's first and last tools before a new bar too, and refuses the
+      change if either is not clear. Neither value is ever assumed.
 
     See docs/operations.md (Lathe tool changes)."""
 
     mode: str = "tip_kept"
     position_mm: tuple | None = None
     tip_within_mm: tuple | None = None
+    tip_at_mm: tuple | None = None
 
     def __post_init__(self):
         if self.mode not in ("tip_kept", "carriage_kept", "machine_position"):
             raise ValueError("a lathe tool change is tip_kept, carriage_kept or machine_position")
-        if (self.mode == "machine_position") != (self.position_mm is not None):
+        if (self.mode == "machine_position") != (self.position_mm is not None or self.tip_at_mm is not None):
             raise ValueError("position_mm (radius, z) belongs to a machine_position tool change, and only to it")
+        if self.tip_at_mm is not None:
+            if self.position_mm is not None or self.tip_within_mm is None:
+                raise ValueError(
+                    "a machine_position tool change states the carriage's position (radius_mm, z_mm), with each tool's "
+                    "carriage_to_tip_mm, or where the tools' tips are there, tip_at_mm=(radius, z) with "
+                    "tip_within_mm=(radius, z), how far any tool's can be from it"
+                )
+            at = _radius_z(self.tip_at_mm, "tip_at_mm")
+            if not all(math.isfinite(v) and abs(v) <= 1e6 for v in at):
+                raise ValueError(f"tip_at_mm is (radius, z), two finite values in millimetres, not {self.tip_at_mm!r}")
+            object.__setattr__(self, "tip_at_mm", tuple(at))
         if self.position_mm is not None:
             object.__setattr__(self, "position_mm", tuple(_radius_z(self.position_mm, "position_mm")))
         if self.tip_within_mm is not None:
-            if self.mode != "carriage_kept":
+            if self.mode != "carriage_kept" and self.tip_at_mm is None:
                 raise ValueError(
-                    "tip_within_mm (radius, z) belongs to a carriage_kept tool change: how far any tool's tip can "
-                    "be from any other's on a tool post whose T word moves no axis"
+                    "tip_within_mm (radius, z) belongs to a carriage_kept tool change, how far any tool's tip can "
+                    "be from any other's on a tool post whose T word moves no axis, or to a machine_position one "
+                    "with tip_at_mm, how far any tool's can be from there"
                 )
             object.__setattr__(self, "tip_within_mm", _bound(self.tip_within_mm))
 
@@ -1173,7 +1200,20 @@ class TurnToolChange:
         return cls("carriage_kept", tip_within_mm=tip_within_mm)
 
     @classmethod
-    def machine_position(cls, radius_mm, z_mm):
+    def machine_position(cls, radius_mm=None, z_mm=None, *, tip_at_mm=None, tip_within_mm=None):
+        """The control takes the carriage to a place of its own. With
+        ``radius_mm`` and ``z_mm``, the carriage reference there, each tool is
+        placed by its ``carriage_to_tip_mm``. With ``tip_at_mm`` and
+        ``tip_within_mm``, both (radius, z), no offset is read: one tool's
+        controlled point is at ``tip_at_mm`` there and any other's within
+        ``tip_within_mm`` of it."""
+        if tip_at_mm is not None or tip_within_mm is not None:
+            if radius_mm is not None or z_mm is not None or tip_at_mm is None or tip_within_mm is None:
+                raise ValueError(
+                    "machine_position takes the carriage's radius_mm and z_mm, or tip_at_mm with tip_within_mm: "
+                    "one or the other, and whole"
+                )
+            return cls("machine_position", tip_within_mm=tip_within_mm, tip_at_mm=tip_at_mm)
         return cls("machine_position", (radius_mm, z_mm))
 
     def tip_mm(self, setting):
@@ -1186,6 +1226,11 @@ class TurnToolChange:
                 "only a machine_position tool change places a tool by itself: tip_kept starts every tool at the "
                 "setup's start, carriage_kept where the tool before it stopped"
             )
+        if self.position_mm is None:
+            raise ValueError(
+                "this machine_position tool change says only within what bound each tool's tip is (tip_within_mm): "
+                "every tool starts at the setup's start"
+            )
         if setting.carriage_to_tip_mm is None:
             raise ValueError(
                 f"tool {setting.tool.id!r} has no carriage_to_tip_mm: camlib assumes no offset; declare "
@@ -1195,6 +1240,10 @@ class TurnToolChange:
         return (self.position_mm[0] + radius, 0.0, self.position_mm[1] + z)
 
     def to_dict(self):
+        if self.tip_at_mm is not None:
+            return dict(
+                mode="machine_position_within", tip_at_mm=list(self.tip_at_mm), tip_within_mm=list(self.tip_within_mm)
+            )
         if self.tip_within_mm is not None:
             # The engine's name for the carriage kept within a stated bound.
             return dict(mode="carriage_kept_within", tip_within_mm=list(self.tip_within_mm))
@@ -1803,7 +1852,7 @@ class TurningSetup:
         if self.bore is not None:
             result["bore"] = dict(points=[list(p) for p in self.bore])
         if tool_change is not None and tool_change.tip_within_mm is not None:
-            # The carriage kept within a stated bound: no offset is read.
+            # A stated bound stands in for the offsets: none is read.
             result["tool_change"] = tool_change.to_dict()
         elif tool_change is not None and tool_change.mode != "tip_kept":
             # Refused here, by name, before anything is planned (the engine

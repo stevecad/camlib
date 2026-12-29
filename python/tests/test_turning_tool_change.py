@@ -5,6 +5,7 @@ posting and the decoded program all start each tool from that point."""
 
 import hashlib
 import math
+import re
 from types import SimpleNamespace
 import unittest
 from dataclasses import replace
@@ -761,6 +762,231 @@ class LatheToolChangeWithinABoundTest(unittest.TestCase):
         state = run.states["lathe"]
         self.assertEqual(state.tool_change_tip("groove2", position=FAR_START, previous="cnmg"), FAR_START)
         self.assertEqual(state.tool_change_tip("cnmg", position=FAR_START, previous="cnmg"), FAR_START)
+
+
+# Where the control takes the carriage to change tools: a tool's tip is then at
+# (110, 130), any other's within BOUND of it: radius 80..140, z 90..170.
+PLACE = (110.0, 130.0)
+
+
+def placed(at=PLACE, bound=BOUND, start=FAR, **changes):
+    values = dict(tools=bare_tools(), initial_position_mm=start)
+    values.update(changes)
+    return two_tools(TurnToolChange.machine_position(tip_at_mm=at, tip_within_mm=bound), **values)
+
+
+def going(module, plan, at=PLACE, bound=BOUND, **settings):
+    """The post's machine for a control that goes to a place of its own at every T word."""
+    settings = dict(tool_change_tip_at_mm=at, tool_change_tip_within_mm=bound, **settings)
+    return machine(module, plan, mode="machine_position", **settings)
+
+
+def lathe_posts():
+    h = example("haas_lathe_post")
+    return (*posts(), (h, h.HaasLathePost, h.HaasLatheDecoder))
+
+
+def played(text, place, tips, at):
+    """A lathe as its text runs it, X a diameter: at a T word the control takes the carriage to ``place`` with the old
+    tool's offset in force, and the new tool's tip is at its own of ``tips`` from there. ``at``: where the last run
+    left its last tool's tip, by number. Returns every way a tip goes, (tool, start, end, by a T word)."""
+    ways, (tool, tip) = [], at
+    for line in text.splitlines():
+        change = re.fullmatch(r"T(\d\d)\d\d", line)
+        if change:
+            ways.append((tool, tip, tuple(p + t for p, t in zip(place, tips[tool])), True))
+            tool = int(change[1])
+            tip = tuple(p + t for p, t in zip(place, tips[tool]))
+            continue
+        said = dict(re.findall(r"([XZ])(-?\d*\.?\d+)", line)) if line[:1] in "GXZ" and line[:3] != "G52" else {}
+        if said:
+            to = (float(said["X"]) / 2 if "X" in said else tip[0], float(said.get("Z", tip[1])))
+            ways.append((tool, tip, to, False))
+            tip = to
+    return ways
+
+
+class LatheToolChangeAtAPlaceOfItsOwnTest(unittest.TestCase):
+    """The control takes the carriage to a place of its own at every tool change (a macro's G28 or G30, a safe tool
+    change location), and the tools' offsets are known only to it: where a tool's tip is there, and one bound."""
+
+    def test_every_t_word_is_followed_by_the_rapid_to_the_start(self):
+        lathe = placed()
+        config = lathe.job.compile().setup("lathe").config
+        self.assertEqual(
+            config["turning"]["tool_change"],
+            {"mode": "machine_position_within", "tip_at_mm": [110.0, 130.0], "tip_within_mm": [30.0, 40.0]},
+        )
+        plan = lathe.plan()
+        self.assertEqual(planned_changes(plan), [("cnmg", FAR_START), ("groove2", FAR_START)])
+        kept = two_tools(None, tools=bare_tools(), initial_position_mm=FAR).plan()
+        self.assertEqual([e.to_dict() for e in plan.program.events], [e.to_dict() for e in kept.program.events])
+        about = within().plan()
+        for module, post, decoder in lathe_posts():
+            with self.subTest(post=module.__name__):
+                m = going(module, plan)
+                self.assertEqual(m.to_dict()["tool_change_tip_at_mm"], PLACE)
+                text = nc(plan, m, post, decoder)
+                # The words are the ones of a turret that turns where it stands: what was checked differs.
+                self.assertEqual(text, nc(about, bounded(module, about), post, decoder))
+                changes, motions = decoded(plan, m, post, decoder)
+                self.assertEqual([(c.tool, tuple(c.position_after_mm)) for c in changes], planned_changes(plan))
+                self.assertEqual(tuple(next(e for e in motions if e.tool == "groove2").curve.start), FAR_START)
+
+    def test_the_program_runs_right_wherever_the_tips_are_within_the_bound(self):
+        # The text alone, run by a lathe that knows its own offsets. Every way of the two tools to and from the place
+        # is in the rectangle camlib checks, and from the start on the tips go where the plan has them.
+        plan = placed().plan()
+        start = (FAR_START[0], FAR_START[2])
+        # (A move back to where the tool stands is in the plan and not in the text.)
+        motions = [e for e in plan.program.events if isinstance(e, Motion) and e.curve.start != e.curve.end]
+        numbers = {t.id: i for i, t in enumerate(plan.program.tools, 1)}
+        ends = [(numbers[e.tool], e.curve.end[0], e.curve.end[2]) for e in motions]
+        corners = ((-30, -40), (30, 40), (-30, 40), (30, -40), (0, 0))
+        for module, post, decoder in lathe_posts():
+            text = nc(plan, going(module, plan), post, decoder)
+            for a in corners:
+                for b in corners:
+                    ways = played(text, PLACE, {1: a, 2: b}, (2, start))
+                    for tool, begins, to, by_control in ways:
+                        for r, z in (begins, to) if by_control else ():
+                            self.assertTrue(60 <= r <= 140 and 80 <= z <= 170, (tool, r, z))
+                    moves = [w for w in ways if not w[3]]
+                    back = [i for i, w in enumerate(ways) if w[3]]
+                    self.assertEqual(len(back), 2)
+                    for i in back:
+                        self.assertEqual(ways[i + 1][2], start)  # the rapid back, X and Z in one block
+                    self.assertEqual(ways[back[1]][1], start)  # the first tool was put away at the start
+                    # What follows is the plan, arcs by their ends, to the output's resolution.
+                    rapids = [ways[i + 1] for i in back]
+                    got = [w for w in moves if w[1] != w[2] and not any(w is rapid for rapid in rapids)]
+                    self.assertEqual(len(got), len(ends), module.__name__)
+                    for (tool, _, to, _), (number, r, z) in zip(got, ends):
+                        self.assertEqual(tool, number)
+                        self.assertLess(math.dist(to, (r, z)), 0.0011)
+
+    def test_what_is_not_clear_on_the_way_is_refused_before_any_program(self):
+        # Beside the bar (radius 20) the box spans radius 15..75: the first tool comes from there on every run, one
+        # tool alone too.
+        beside = dict(at=(45, -20), bound=(30, 20))
+        first = (
+            'face: the program\'s first tool "cnmg" is not clear on its way to the start position: .*'
+            r"within radius ±30 mm, z ±20 mm \(tip_within_mm\) of radius 45, z -20 \(tip_at_mm\).*against the new bar"
+        )
+        for changes in (dict(), dict(operations=FIRST_TOOL_LAST[:2], tools=bare_tools()[:1])):
+            lathe = placed(**beside, **changes)
+            with self.assertRaisesRegex(Exception, first):
+                lathe.plan()
+            header = SimpleNamespace(program=lathe.job.compile().setup("lathe").program_header())
+            for module, post, decoder in lathe_posts():
+                m = going(module, header, **beside)
+                with self.assertRaisesRegex(Exception, first):
+                    lathe.job.post_nc("lathe", machine=m, post=post, decoder=decoder, accept={"unchecked_machine"})
+        placed(at=(55, -20), bound=(30, 20)).plan()
+        # Its own start, close in front of the bar, does not matter to where the control goes; what is between does.
+        placed(start=(30, 20)).plan()
+        with self.assertRaisesRegex(Exception, "is not clear"):
+            placed(at=(60, -70), bound=(5, 5)).plan()  # behind the chuck face (z -50)
+
+    def test_the_replay_of_the_posted_program_checks_the_way_again(self):
+        # Planned for one place, read back for a lathe that changes its tools beside the bar.
+        from camlib.posted import PostedRun
+
+        plan = placed().plan()
+        beside = dict(at=(45.0, -20.0), bound=(30.0, 20.0))
+        config = placed(**beside).job.compile().setup("lathe").config
+        for module, post, decoder in lathe_posts():
+            read_back = "first tool .cnmg. is not clear.*as the posted program was read back"
+            with self.assertRaisesRegex(Exception, read_back):
+                with PostedRun(
+                    replace(plan.program, revision=config["revision"]),
+                    machine=going(module, plan, **beside),
+                    stock=config["stock"],
+                    post=post,
+                    decoder=decoder,
+                    sweep=config["sweep"],
+                    turning=config["turning"],
+                ) as run:
+                    run.export(None, accept={"unchecked_machine"})
+
+    def test_a_program_without_the_rapid_is_refused_when_read_back(self):
+        plan = placed().plan()
+        for module, post, decoder in lathe_posts():
+            block = regroup_block(module) if module.__name__ != "haas_lathe_post" else "G0 X120. Z80."
+            rapid, x, z = block.split(" ")
+            cases = {
+                "without": lambda lines: lines[:1],
+                "x only": lambda lines: [lines[0], f"{rapid} {x}", f"{rapid} {z}"],
+                "elsewhere": lambda lines: [lines[0], block.replace(x, x.replace("120", "100"))],
+                "late": lambda lines: [lines[0], "M8", lines[1]],
+            }
+            for tool_id in ("cnmg", "groove2"):
+                for name, change in cases.items():
+
+                    class Edited(post):
+                        def on_tool_change(self, event, tool_id=tool_id, change=change):
+                            super().on_tool_change(event)
+                            if event.tool == tool_id:
+                                self._lines = change(list(self._lines))
+
+                    with self.subTest(post=module.__name__, tool=tool_id, case=name):
+                        with self.assertRaises(Exception) as refused:
+                            nc(plan, going(module, plan), Edited, decoder)
+                        for part in (
+                            f"after the tool change to '{tool_id}' its tip is only known to be within",
+                            "radius ±30 mm, z ±40 mm (tool_change_tip_within_mm) of radius 110, z 130 mm",
+                            "to the start position, radius 60, z 80 mm",
+                        ):
+                            self.assertIn(part, str(refused.exception))
+
+    def test_the_place_is_declared_on_both_sides_and_never_assumed(self):
+        at = TurnToolChange.machine_position
+        change = at(tip_at_mm=[110, 130], tip_within_mm=[30, 40])
+        self.assertEqual(
+            (change.mode, change.tip_at_mm, change.tip_within_mm, change.position_mm),
+            ("machine_position", PLACE, BOUND, None),
+        )
+        # The exact form reads as it did.
+        self.assertEqual(at(55, 60).to_dict(), {"mode": "machine_position", "position_mm": [55.0, 60.0]})
+        for bad in (
+            dict(tip_at_mm=PLACE),
+            dict(tip_within_mm=BOUND),
+            dict(radius_mm=1, z_mm=2, tip_within_mm=BOUND),
+            dict(radius_mm=1, z_mm=2, tip_at_mm=PLACE, tip_within_mm=BOUND),
+        ):
+            with self.assertRaisesRegex(ValueError, "one or the other, and whole"):
+                at(**bad)
+        for bad in ((1,), (math.nan, 1), "ab"):
+            with self.assertRaisesRegex(ValueError, "tip_at_mm is .radius, z."):
+                at(tip_at_mm=bad, tip_within_mm=BOUND)
+        with self.assertRaisesRegex(ValueError, "two finite distances"):
+            at(tip_at_mm=PLACE, tip_within_mm=(-1, 40))
+        with self.assertRaisesRegex(ValueError, "every tool starts at the setup's start"):
+            change.tip_mm(bare_tools()[0])
+        plan, about = placed().plan(), within().plan()
+        kept = two_tools(None, tools=bare_tools(), initial_position_mm=FAR).plan()
+        for module, post, decoder in lathe_posts():
+            with self.assertRaisesRegex(ValueError, "camlib assumes neither"):
+                machine(module, plan, mode="machine_position", tool_change_tip_at_mm=PLACE)
+            with self.assertRaisesRegex(ValueError, "tool_change_tip_at_mm is .x radius, z."):
+                machine(module, plan, mode="machine_position", tool_change_tip_within_mm=BOUND)
+            with self.assertRaisesRegex(ValueError, "needs it, and only it"):
+                bounded(module, plan, tool_change_tip_at_mm=PLACE)
+            m = going(module, plan)
+            for other in (about, kept):
+                with self.assertRaisesRegex(ValueError, "takes the carriage to a place of its own at every tool change"):
+                    nc(other, m, post, decoder)
+            for other in (bounded(module, plan), machine(module, plan)):
+                with self.assertRaisesRegex(ValueError, "says the control takes the carriage to a place of its own"):
+                    nc(plan, other, post, decoder)
+            for other in (dict(at=(111, 130)), dict(bound=(30, 41))):
+                with self.assertRaisesRegex(ValueError, "one lathe changes tools at one place"):
+                    nc(plan, going(module, plan, **other), post, decoder)
+            # The place itself is the control's: the travel is asked of where the program goes.
+            inside = ((-5.0, -10.0, -50.0), (60.0, 10.0, 80.0))
+            nc(plan, going(module, plan, tip_travel_mm=inside), post, decoder)
+            with self.assertRaisesRegex(ValueError, "travel"):
+                nc(plan, going(module, plan, tip_travel_mm=((-5.0, -10.0, -50.0), (59.0, 10.0, 80.0))), post, decoder)
 
 
 class LatheToolChangeTipTravelTest(unittest.TestCase):

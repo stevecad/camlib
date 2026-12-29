@@ -7,7 +7,7 @@
 //! of the module's own geometry is used. Other checks are numbers worked by
 //! hand, or the ordinary move kernel run with an exact insert.
 use super::{
-    ops::{TurnReplay, TurningJob},
+    ops::{TurnReplay, TurnToolChange, TurningJob},
     range::{InsertRange, MoveBounds, RangeDatum, RangeReplay, SideTurns, bounds},
     stock::TurnSide,
     tool::{Hand, Holder, Insert},
@@ -831,6 +831,62 @@ fn a_range_of_no_width_is_the_ordinary_replay_byte_for_byte() {
     }
     assert_eq!(ranged.stock().cells(), planned.cells());
     assert_eq!(ranged.stock().nose_rings(), planned.nose_rings());
+}
+
+/// Where the control takes a tool to a place of its own to change it, every
+/// insert of that tool's range is bounded on the way, whether or not the tool
+/// that follows has a range.
+#[test]
+fn the_tool_put_away_is_bounded_on_its_way_to_the_change() {
+    let (mut job, _, _) = program();
+    let mut other = job.tools[0].clone();
+    other.tool.id = "u".into();
+    (other.number, other.offset) = (2, 2);
+    job.tools.push(other);
+    let wide = || range([0.7, 0.9], Some([[-0.5, 0.5]; 2]), true);
+    let run = |place: P2, stopped: P2, ids: &[&str]| -> Result<Vec<String>, String> {
+        let mut job = job.clone();
+        job.tool_change = TurnToolChange::MachinePositionWithin {
+            tip_at_mm: place,
+            tip_within_mm: [5., 5.],
+        };
+        let limits = ids.iter().map(|id| (id.to_string(), wide())).collect();
+        let mut replay = RangeReplay::new(job, &limits).unwrap();
+        let rapid = |id, tool: &str, start: P2, end: P2| Motion {
+            id,
+            operation: "face".into(),
+            tool: tool.into(),
+            kind: MoveKind::Rapid,
+            curve: Curve::Line {
+                start: [start[0], 0., start[1]],
+                end: [end[0], 0., end[1]],
+            },
+            feed_mm_min: None,
+            axis: Default::default(),
+        };
+        let first = replay.motion(&rapid(1, "t", [60., 40.], stopped))?;
+        assert!(first.findings.is_empty(), "{:?}", first.findings);
+        let second = replay.motion(&rapid(2, "u", [60., 40.], [60., 30.]))?;
+        Ok(second.findings)
+    };
+    // The place is 40 off the bar (radius 20), 20 behind its face. From beside
+    // the start the tool goes there clear; from in front of the face, at
+    // radius 14, the way holds the corner through the bar.
+    for ids in [&["t", "u"][..], &["t"], &["u"], &[]] {
+        assert_eq!(run([60., -20.], [60., 35.], ids).unwrap(), Vec::<String>::new());
+    }
+    let found = run([60., -20.], [14., 20.], &["t", "u"]).unwrap();
+    assert!(
+        found.len() == 1
+            && found[0].contains("with an insert of the range \"t\" can reach")
+            && found[0].contains("on its way to where the control changes tools"),
+        "{found:?}"
+    );
+    // Without a range of its own it is the ordinary check that finds it.
+    for ids in [&["u"][..], &["t"], &[]] {
+        let error = run([60., -20.], [14., 20.], ids).unwrap_err();
+        assert!(error.contains("with \"t\" on its way"), "{ids:?}: {error}");
+    }
 }
 
 /// No false rubbing, contact or holder report on any move.

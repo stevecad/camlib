@@ -1034,6 +1034,19 @@ class MillTurnTest(unittest.TestCase):
             exact.plan().post(haas(tool_change_in_place=False))
         with self.assertRaisesRegex(ValueError, "TurnToolChange.machine_position"):
             job(*operations, on=on, tool_change=None).plan().post(haas(tool_change_in_place=False))
+        # The offsets only in the control: where a tip is there, and how far any other's can be from it.
+        within = at(tip_at_mm=(60, 45), tip_within_mm=(15, 20))
+        bounded = job(*operations, on=on, tool_change=within).plan()
+        self.assertEqual(bounded.post(haas(tool_change_in_place=False)).text, text)
+        with self.assertRaisesRegex(ValueError, "turns the turret where it stands"):
+            bounded.post(haas())
+        # Such a control goes there for the first tool too, whether or not another follows.
+        with self.assertRaisesRegex(ValueError, "takes the turret to a place of its own for each tool change"):
+            job(*turned(), on=on, tool_change=None).plan().post(haas(tool_change_in_place=False))
+        beside = at(tip_at_mm=(60, -20), tip_within_mm=(45, 5))
+        way = 'tool change to "cnmg".*from where the control changes tools.*tip_within_mm'
+        with self.assertRaisesRegex(ValueError, way):
+            job(*turned(), on=on, tool_change=beside).plan()
         with self.assertRaisesRegex(TypeError, "TurnToolChange"):
             job(*operations, tool_change="carriage_kept").plan()
 

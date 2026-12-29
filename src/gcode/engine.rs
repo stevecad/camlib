@@ -233,7 +233,11 @@ impl Engine {
             lowering: lowering.clone(),
             motion_scheduling: None,
             compensation_unwritten: false,
-            tool_change_tip_within_mm: m.tool_change_tip_within_mm,
+            // The control's own place to change tools is within its travel:
+            // only where the program goes on from there is checked.
+            tool_change_tip_within_mm: m
+                .tool_change_tip_within_mm
+                .filter(|_| m.tool_change_tip_at_mm.is_none()),
             beam_power_delay_s: m.dialect.beam_power_delay_s,
             rotary: None,
         };

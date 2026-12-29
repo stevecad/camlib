@@ -91,9 +91,11 @@ Premises (declared, not checked on the machine):
   program moves each tool's imaginary tip (TurningSetup
   controlled_point="tip").
 - Settings 337 to 339 (Safe Tool Change Location) are inactive, or the
-  machine is declared with tool_change_position_mode="table" and where each
-  tool is after its change: with them the control moves the turret itself at
-  every tool change (LOM p. 475).
+  machine is declared with tool_change_position_mode="machine_position", where
+  a tool's tip is there (tool_change_tip_at_mm) and how far any other tool's
+  can be from it (tool_change_tip_within_mm); or with "table" and where each
+  tool is after its change. With them the control moves the turret itself
+  "for every tool change" (LOM p. 475).
 - X+ points from the spindle axis toward the tool, as on a turret lathe (LOM
   p. 314).
 - Tool-nose compensation (compensation="wear"): the program is the nose path
@@ -187,13 +189,14 @@ class HaasLatheMachine(Machine):
         if self.dialect != _dialect(self.dialect.dwell_max_s) or self.planes != ("xz",):
             raise ValueError("dialect differs from the Haas lathe subset (XZ arcs, diameter X, T<nn><oo>)")
         if (
-            self.tool_change_position_mode not in ("table", "preserve_carriage")
+            self.tool_change_position_mode not in ("table", "preserve_carriage", "machine_position")
             or self.traverse_feed_mm_min is not None
         ):
             raise ValueError(
                 'a Haas T word moves no axis: declare tool_change_position_mode="preserve_carriage", with each '
-                "ToolSetting.carriage_to_tip_mm or the turret's tool_change_tip_within_mm (\"table\", each tool's "
-                "position after its change, where Settings 337 to 339 move the turret); rapids are G0"
+                "ToolSetting.carriage_to_tip_mm or the turret's tool_change_tip_within_mm (where Settings 337 to 339 "
+                'move the turret: "machine_position" with tool_change_tip_at_mm and tool_change_tip_within_mm, or '
+                '"table", each tool\'s position after its change); rapids are G0'
             )
         if type(self.program_number) is not int or not 1 <= self.program_number <= 99999:
             raise ValueError("Haas program numbers are O00001 to O99999")
@@ -217,7 +220,8 @@ def define_machine(name, tools, *, program_number=1001, dwell_max_s=None, mist=F
     tool_change_position_mode="preserve_carriage" unless said otherwise: state
     each tool's carriage_to_tip_mm, or, when the offsets are only in the
     control's offset table, tool_change_tip_within_mm=(x radius, z) for the
-    turret. ``dwell_max_s``: the longest dwell the program may ask for; the
+    turret. Where Settings 337 to 339 take the turret to a place of its own:
+    "machine_position", with tool_change_tip_at_mm too. ``dwell_max_s``: the longest dwell the program may ask for; the
     manual states none, so without it a dwell is refused by name."""
     return HaasLatheMachine(
         name,

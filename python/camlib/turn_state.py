@@ -85,12 +85,13 @@ class TurnStockState:
             # The tip kept: every tool starts at the start position.
             if value != tuple(self._manifest["initial_position_mm"]):
                 raise ProtocolError("a lathe tool change starts at the turret (start) position")
-        elif change["mode"] == "carriage_kept_within":
-            # The carriage kept within a stated bound: each change ends with
-            # its regroup rapid, at the start position.
+        elif change["mode"] in ("carriage_kept_within", "machine_position_within"):
+            # A stated bound: each change ends with its regroup rapid, at
+            # the start position.
             if value != tuple(self._manifest["initial_position_mm"]):
+                kept = "the carriage kept" if change["mode"] == "carriage_kept_within" else "the carriage"
                 raise ProtocolError(
-                    "a lathe tool change with the carriage kept within a stated bound ends at the start position "
+                    f"a lathe tool change with {kept} within a stated bound ends at the start position "
                     "(its regroup rapid)"
                 )
         elif not any(self.tool_change_tip(tool) == value for tool in sorted(self._tools)):
@@ -121,8 +122,8 @@ class TurnStockState:
     def tool_change_tip(self, tool, position=None, previous=None):
         """The controlled point after a change to ``tool``, by the setup's
         declared tool-change mode (``camlib.turning.TurnToolChange``): the
-        start position (the tip kept, the default, and the carriage kept
-        within a stated bound, whose change ends with a rapid there); the
+        start position (the tip kept, the default, and a change with a
+        stated bound, which ends with a rapid there); the
         last position moved by the new tool's offset minus the old one's (the
         carriage kept); or the stated carriage position plus the tool's
         offset. ``previous``:

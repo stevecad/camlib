@@ -199,7 +199,8 @@ that is, for turning and live tools alike, as a lathe setup does
 |---|---|---|
 | The turret turns where it stands | `TurnToolChange.carriage_kept(tip_within_mm=(radius, z))`: no tool's tip is further than that from any other's | nothing |
 | The same, placed exactly | `TurnToolChange.carriage_kept()` | `carriage_to_tip_mm` of `TurnToolSetting` and `LiveTool` |
-| The control takes the turret to a place of its own first | `TurnToolChange.machine_position(radius_mm, z_mm)` | the same |
+| The control takes the turret to a place of its own first | `TurnToolChange.machine_position(tip_at_mm=(radius, z), tip_within_mm=(radius, z))`: a tool's tip is at the first there, and no other tool's is further than the second from it ([how it is checked](operations.md#a-machine-position-within-a-stated-bound)) | nothing |
+| The same, placed exactly | `TurnToolChange.machine_position(radius_mm, z_mm)` | `carriage_to_tip_mm` of `TurnToolSetting` and `LiveTool` |
 
 The whole tool, its holder too, is then checked everywhere between there and where
 the program takes it, against the turned body, the chuck and every `RevolvedBody`.
@@ -218,12 +219,14 @@ Without a `tool_change` the plan is made and says nothing of this. A program wit
 more than one tool is then refused by `plan.post`, unless the job has a `crash_model`:
 that turns the turret where it stands with every tool at its calibrated place, on the
 second run as on the first, and asks nothing more. Where both state the tools'
-offsets they must agree.
+offsets they must agree. A `machine_position` known only within a bound is refused
+with a `crash_model`: its turret stands at one place, and its tools are measured.
 
 `HaasMillTurnMachine` knows that its turret turns where it stands (lathe manual,
 p. 172 and 385). With Settings 337 to 339 set the control goes to its Safe Tool
 Change Location "for every tool change" (p. 475): give `tool_change_in_place=False`
-and a `machine_position`. On LinuxCNC `TOOL_CHANGE_POSITION` and
+and a `machine_position`, in either form; such a machine is asked for it by a
+program with one tool too, since the control goes there at the first `T` word. On LinuxCNC `TOOL_CHANGE_POSITION` and
 `TOOL_CHANGE_AT_G30` decide, and the job alone says it.
 
 ## The declared machine

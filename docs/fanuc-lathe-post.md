@@ -71,6 +71,7 @@ declared on the setup and the machine (see
 | No axis moves and the new offset applies: the point moves by the difference of the two tools' offsets | `TurnToolChange.carriage_kept()` and each `TurnToolSetting.carriage_to_tip_mm` | `tool_change_position_mode="preserve_carriage"`, each `ToolSetting.carriage_to_tip_mm` |
 | The same, with the offsets only in the control's offset table | `TurnToolChange.carriage_kept(tip_within_mm=(radius, z))`: one bound on how far any tool's tip can be from any other's | `tool_change_position_mode="preserve_carriage"`, `tool_change_tip_within_mm=(radius, z)` |
 | The carriage is at a fixed machine position | `TurnToolChange.machine_position(radius_mm, z_mm)` and each `carriage_to_tip_mm` | `"table"`, each `position_after_mm=change.tip_mm(setting)` |
+| The same, with the offsets only in the control's offset table | `TurnToolChange.machine_position(tip_at_mm=(radius, z), tip_within_mm=(radius, z))` ([within a bound](operations.md#a-machine-position-within-a-stated-bound)) | `"machine_position"`, `tool_change_tip_at_mm` and `tool_change_tip_within_mm` the same |
 
 Which of these your control and turret do (how the geometry offset is
 applied, and whether the tool-change routine moves an axis) is in FANUC's

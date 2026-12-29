@@ -89,12 +89,14 @@ one of these:
 |---|---|---|
 | The offsets are only in the control's offset table | `TurnToolChange.carriage_kept(tip_within_mm=(radius, z))` | `tool_change_tip_within_mm=(radius, z)`, as above |
 | Each tool's offset is stated to camlib too | `TurnToolChange.carriage_kept()` and each `TurnToolSetting.carriage_to_tip_mm` | each `ToolSetting.carriage_to_tip_mm` |
-| Settings 337 to 339 (Safe Tool Change Location) are set: the control moves the turret there "for every tool change" (p. 475) | `TurnToolChange.machine_position(radius_mm, z_mm)` and each `carriage_to_tip_mm` | `tool_change_position_mode="table"`, each `position_after_mm=change.tip_mm(setting)` |
+| Settings 337 to 339 (Safe Tool Change Location) are set: the control moves the turret there "for every tool change" (p. 475) | `TurnToolChange.machine_position(tip_at_mm=(radius, z), tip_within_mm=(radius, z))` | `tool_change_position_mode="machine_position"`, `tool_change_tip_at_mm` and `tool_change_tip_within_mm` the same |
+| The same, each tool's offset stated to camlib too | `TurnToolChange.machine_position(radius_mm, z_mm)` and each `carriage_to_tip_mm` | `tool_change_position_mode="table"`, each `position_after_mm=change.tip_mm(setting)` |
 
-With the bound, each `T` word is followed by one rapid of X and Z to the
+With a bound, each `T` word is followed by one rapid of X and Z to the
 setup's start position (`T0202`, then `G0 X120. Z80.`), checked everywhere the
 bound allows ([the carriage kept within a
-stated bound](operations.md#the-carriage-kept-within-a-stated-bound)). Read
+stated bound](operations.md#the-carriage-kept-within-a-stated-bound), [a machine
+position within one](operations.md#a-machine-position-within-a-stated-bound)). Read
 back, any other block there is refused.
 
 The first `T` word is followed by the same rapid, whichever way the change is

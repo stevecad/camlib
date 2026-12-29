@@ -531,6 +531,11 @@ impl MillTurnJob {
             }
         }
         change.validate_bound(&stated)?;
+        if self.crash_model.is_some() && change.travels_within() {
+            // Its turret stands at one place at each change, which a bound
+            // does not say, and its tools' offsets are measured.
+            return Err("the machine model needs the one place the control changes tools at, and this tool change states it only within tip_within_mm: use machine_position with the turret's reference point there and each tool's carriage_to_tip_mm, which the model's gauge offsets measure".into());
+        }
         // The machine model measures the same tools the other way: from the
         // tip to the turret's reference point.
         let measured: Vec<_> = (self.crash_model.iter())
