@@ -328,7 +328,7 @@ impl OperationPlan {
     pub(crate) fn prepare_in_run(
         manifest: &crate::stream::StreamManifest,
         index: usize,
-        stock: &Stock,
+        (stock, solid): (&Stock, Option<&crate::dexel::DexelStock>),
         initial: Vec3,
         first_id: u64,
         cancel: &impl CancelSignal,
@@ -338,7 +338,7 @@ impl OperationPlan {
             .get(index)
             .ok_or("operation index missing")?
             .clone();
-        let report = crate::holes::preparation_on(manifest, index, Some(stock), cancel)?;
+        let report = crate::holes::preparation_on(manifest, index, Some((stock, solid)), cancel)?;
         let tool = manifest
             .tools
             .iter()

@@ -2782,9 +2782,14 @@ class RotaryPostEngine(PostEngine):
                 break
             if None not in (*b.rotary_start, *b.rotary_end):
                 turned |= {i for i, (x, y) in enumerate(zip(b.rotary_start, b.rotary_end)) if abs(x - y) > _SAME}
-        left = [
-            i for i, (x, y) in enumerate(zip(start, end)) if i not in turned and abs((y - x + 180) % 360 - 180) > _SAME
-        ]
+
+        def apart(i, x, y):
+            # Whole turns on it is at the same angle, but a control that takes the word on its endless scale unwinds
+            # them, in whatever block names the axis first.
+            linear = self.rw.reading_of(i) == 'linear'
+            return abs(y - x if linear else (y - x + 180) % 360 - 180) > _SAME
+
+        left = [i for i, (x, y) in enumerate(zip(start, end)) if i not in turned and apart(i, x, y)]
         if left:
             words = [self.kin.joints[i].word for i in left]
             self._premise(
@@ -4450,6 +4455,73 @@ def _close(a, b, slack=0.0):
             return False
         return abs(a - b) <= max(slack, 1e-9 * max(1, abs(b)))
     return a == b
+
+
+def turns_back(ends):
+    """Whether a program run again finds its rotary joints elsewhere than it began (``RotaryPostEngine.ends``)."""
+    return (
+        ends is not None
+        and None not in ends['machine_mm']
+        and any(abs(a - b) > _SAME for a, b in zip(ends['rotary_deg'], ends['start_deg']))
+    )
+
+
+def turn_places(machine, index, ends):
+    """Where else than the default a program may name its rotary joints (``RotarySetup.opening``), in the order they are
+    tried. ``index``: its first setup's index position. ``ends``: where it leaves the machine."""
+    places = []
+    if index is not None and machine.crash_model.axes[2].max_mm > index[2] + 1e-6:
+        places.append('top')
+    if machine.tool_change_position_mode in ('table', 'z_home') and ends and ends['start_deg'] == ends['opens_deg']:
+        places.append('tool_change')
+    return places
+
+
+def meets_again(ends, opened):
+    """What a program meets as it is run again, by its opening blocks: how many things from the angles it ends at, and how
+    many of them because it turns back, which it would not from the angles it began at. ``opened``: a new machine check
+    (``MachineCrashSession``) that has been given those blocks."""
+    if not turns_back(ends):
+        return 0, 0
+
+    def met(angles):
+        rotary = [math.radians(v) for v in angles] + [0.0] * (2 - len(angles))
+        found = json.loads(opened().opens_again(list(ends['machine_mm']), rotary, ends['tool']))
+        return {(f['kind'], *sorted(f['bodies'])) for f in found}
+
+    try:
+        found = met(ends['rotary_deg'])
+        return len(found), len(found - met(ends['start_deg'])) if found else 0
+    except ValueError:
+        # What stops the check of the opening stops that of the program, which says it.
+        return 0, 0
+
+
+def where_it_turns(first, places, write, meets, drop=lambda program: None):
+    """The program that names its rotary joints where the turn a second run makes there, from the angles the program ends
+    at, is shown clear of the machine and of the new blank: ``first`` (at the index position, or at the top of Z), else
+    ``write(place)`` for the next of ``places``. Where a second run meets something at each of them, the first where that
+    is not the turn's doing is taken, and the check of the program says it. Where it is the turn's at every one, the
+    program names no joint it does not turn, and says what it rests on. ``meets(program)`` is its `meets_again`;
+    ``drop`` lets go of one that is not taken. Every way to post a program chooses by this."""
+    apart, chosen = None, None
+    try:
+        for place in (None, *places):
+            at = first if place is None else write(place)
+            found, turning = meets(at)
+            if not found:
+                chosen = at
+                break
+            if not turning and apart is None:
+                apart = at
+            elif at is not first:
+                drop(at)
+        else:
+            chosen = write('none') if apart is None else apart
+    finally:
+        if apart is not None and apart is not first and apart is not chosen:
+            drop(apart)
+    return chosen
 
 
 @dataclass(frozen=True)
