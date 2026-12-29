@@ -532,6 +532,27 @@ class OneAnswer(unittest.TestCase):
         self.assertEqual({premises for _, _, premises, *_ in answers}, {answers[0][2]})
         self.assertEqual({tuple(lines) for _, lines, *_ in answers}, {tuple(answers[0][1])})
 
+    def test_a_player_opened_before_the_release_shows_the_program_that_is_released(self):
+        machine = replace(
+            on_linuxcnc(codes=None),
+            kinematics=self.kinematics,
+            crash_model=replace(bodies(self.LOW), kinematics=self.kinematics),
+        )
+        with self.job().post('round', machine=machine, executable=engine()) as run:
+            run.wait(120)
+            before = camlib.Player(run)
+            before.seek(camlib.Cursor(2))
+            first = [n['text'] for n in run.nc_lines(1, limit=12)]
+            run.export()
+            self.assertNotEqual([n['text'] for n in run.nc_lines(1, limit=12)], first)
+            after = camlib.Player(run)
+            last = run.status()['available']
+            before.seek(camlib.Cursor(1))
+            self.assertTrue(before.full_refresh)
+            for cursor in (camlib.Cursor(3), camlib.Cursor(last)):
+                self.assertEqual(before.seek(cursor).completed, after.seek(cursor).completed)
+                self.assertEqual((before.motion, before.posting), (after.motion, after.posting))
+
     def test_a_place_that_is_stated_is_kept(self):
         job = self.job()
         machine = replace(
