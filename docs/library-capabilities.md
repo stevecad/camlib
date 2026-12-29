@@ -45,7 +45,7 @@ See [Operations](operations.md) for parameters. Summary:
 | Trace / engrave | Open or closed line/arc paths at depth, no radius offset; or the cutter beside an open path (left/right side offset) |
 | Perfect Mondrian partition panel | A pattern: a square divided into 42 rectangles of equal area, no two the same shape (a published, machine-checked partition), its lines engraved (`mondrian_trace`) or marked on sheet (`mondrian_mark`), each line once; no machining benefit claimed |
 | Undercut | T-slot, keyseat, lollipop and dovetail cutters along paths at one depth under material, entering and leaving through proven-open columns; tri-dexel stock |
-| Several setups on one stock | A job's setups on one tri-dexel stock in the part's coordinates, turned by hand or by up to two rotary joints (3+1, 3+2): each starts from exactly what the ones before left; joint values solved with the travel, the alternatives reported; the index move between setups proven clear of the stock and the declared machine bodies; every move proven against the finished part and the finished stock compared with it once ([details](operations.md#several-setups-on-one-stock)) |
+| Several setups on one stock | A job's setups on one tri-dexel stock in the part's coordinates, turned by hand or by up to two rotary joints (3+1, 3+2): each starts from exactly what the ones before left; joint values solved with the travel, the alternatives reported; the index move between setups proven clear of the stock and the declared machine bodies; every move proven against the finished part and the finished stock compared with it once ([details](operations/setups.md)) |
 | Swarf milling | Ruled walls cut with the side of a cylindrical, bull-nose, ball, tapered or tapered-ball end mill whose axis follows the wall: from two guide curves or a face of the part (its rulings found, or refused with its distance from ruled); several walls in one pass round outside and inside corners, closed walls, either side, climb or conventional; middle, balanced or best placement with the deviation certified between the samples and refused above the tolerance; the end held at the foot or on a floor; passes in depth, allowance, arc leads, links along the axis; every move proven against the part with the certified deviation allowed on the wall alone |
 | Five-axis finishing and contouring | `MultiaxisFinish` (parallel, constant-stepover, morph and flow passes) and `MultiaxisContour` (edges and curves; with `depth_mm` engraved lines and V grooves by a pointed cutter, depth and both edges proven) with ball, bull-nose, flat, barrel, tapered ball and lollipop cutters; tool axis from lead and tilt, a point, a curve, fixed or interpolated directions, turned away from collisions by the least angle inside a declared limit and smoothed under the machine's rotary rates; stepover from curvature; every move proven against the part for the whole assembly; places no allowed axis reaches refused or left and reported; rest finishing from the stock; tri-dexel stock |
 | Wrapped work | `Wrap`: a pocket, adaptive pocket, contour, trace, chamfer or V-carve drawn in the unwrapped plane and cut round any line of the part, across any angle and more than once round; the cutter on centre with the outline never overcut, walls parallel to it with their deviation stated, or finished along radii off centre; the solid a pocket or trace leaves as a mesh to check against |
@@ -59,13 +59,13 @@ See [Operations](operations.md) for parameters. Summary:
 | Mill-turn ([mill-turn](mill-turn.md)) | Live radial and axial tools on a lathe with a C axis and optionally Y, turning and milling in any order on one stock: holes and tapped holes across and on the face, bolt circles, flats, polygons, keyways, face pockets, contours and engraving, work round the diameter; C held and clamped, C and X together within a stated tolerance and through the centre, or the control's polar and cylindrical modes; fine boring and tapping with live tools, both hands of thread; tools changed at a declared safe position; checked against the chuck and declared bodies of revolution, and on a declared machine with C turning the chuck and jaws and every other tool where the turret has it; streamed, played back, cancelled and saved like any run; posted for LinuxCNC and Haas lathes and read back |
 
 Turning uses the supplied insert profile for cutting and clearance checks.
-See the [turning insert premises](operations.md#turning-insert-premises).
+See the [turning insert premises](operations/turning-tools.md#turning-insert-premises).
 For an insert known only within a range of nose radii and side directions,
 `CompiledSetup.insert_range_bounds` bounds what a posted program does with every
 insert of the range ([insert ranges](insert-ranges.md)).
 
 A part turned in two chuckings is two lathe setups
-([second chucking](operations.md#second-chucking)): a declared grip
+([second chucking](operations/second-chucking.md)): a declared grip
 (`ChuckGrip`) lets the chuck face sit along the part and is checked against
 the stock; the second setup's stock is what the first left, turned end for
 end (`TurnStockSpec.from_turned`; a stepped blank is declared the same way,
@@ -297,7 +297,7 @@ a tool along any axis through it, fixed or turning during the move
 (`DexelStock::preview_sweep_pose`), within `SweepOptions.axis_error_mm`, and
 gives an indexed setup the stock's heights along its own Z
 (`DexelStock::setup_view`): a setup may cut it from any direction
-([several setups on one stock](operations.md#several-setups-on-one-stock)). Planners
+([several setups on one stock](operations/setups.md)). Planners
 and height-field checks read the run's height view (a valid height-field
 bound of the same material), so three-axis jobs plan the same toolpaths on
 either stock; the rays decide stock contact the height view leaves
@@ -358,7 +358,7 @@ each move against the part, bore, chuck and stock as it is planned or
 replayed, and the stock against the part (material) after each operation.
 
 The checks of the finished part (`SolidCheck`, `Job(part=...)`, a surface
-`MaterialCheck`) allow a [swarf](operations.md#swarf-milling-swarf) pass the
+`MaterialCheck`) allow a [swarf](operations/five-axis.md#swarf-milling-swarf) pass the
 deviation it was certified with, on its own walls alone, and say so.
 
 ## Tolerances
@@ -463,7 +463,7 @@ decoded G-code.
   placement and a cross-check of the model's insert against the declared
   one; `step_mesh(path, max_error_mm=)` for a milling holder's envelope
   (`camlib.tools.holder_sections_from_mesh`). See
-  [Tool bodies from a model](operations.md#tool-bodies-from-a-model).
+  [Tool bodies from a model](operations/turning-tools.md#tool-bodies-from-a-model).
 - The host application (any CadQuery program) supplies solids and persistent references;
   the engine never parses STEP itself (the CadQuery adapter reads it).
 

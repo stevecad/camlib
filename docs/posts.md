@@ -137,7 +137,7 @@ Key settings:
   controlled point moves by the new tool's `ToolSetting.carriage_to_tip_mm`
   (x as a radius, z) minus the old one's, which the mode requires of every
   tool. Plan with `Setup(tool_change=TurnToolChange.carriage_kept())` (see
-  [Lathe tool changes](operations.md#lathe-tool-changes)). Where the
+  [Lathe tool changes](operations/turning-tool-changes.md)). Where the
   offsets are only in the control, `tool_change_tip_within_mm=(x radius, z)`
   on the same mode states one bound instead (how far any tool's controlled
   point on the tool post can be from any other's): no `carriage_to_tip_mm`
@@ -154,7 +154,7 @@ Key settings:
   from it. The same rapid follows every `T` word, and is required. Plan with
   `TurnToolChange.machine_position(tip_at_mm=..., tip_within_mm=...)`
   ([a machine position within a stated
-  bound](operations.md#a-machine-position-within-a-stated-bound)). `job.post` and
+  bound](operations/turning-tool-changes.md#a-machine-position-within-a-stated-bound)). `job.post` and
   `job.post_nc` refuse a setup whose tool-change pose disagrees with the
   machine's, before planning.
 - **`diameter_register`** (per `ToolSetting`): the D register holding the
@@ -288,7 +288,7 @@ Key settings:
 | `compensation_register` | False for lathes: G41/G42 written without a register word (the T offset holds the nose radius and tip direction) |
 | `feed_per_rev` | Feed per revolution (`FeedPerRev` events): `G95 F<mm/rev>` (Centroid/FANUC lathes `G99`, with `feed_per_minute="G98"` and `cycle_return_initial=None`), back to `G94` at 0. The written F must keep the feed within `feed_tolerance_mm_min` at `max_spindle_rpm`, otherwise the post refuses and names the nearest feed the control writes (e.g. a metric feed in inch output: 0.15 mm is `F0.0059`, 0.14986 mm). A thread lead (`thread_synchronized`) is held the same way at the thread's spindle speed (#469), written at `Machine.thread_lead_decimals` where declared: a lead the word cannot hold is refused, never rounded to another thread (#493) |
 | `beam_s_max`, `beam_effect` | Plasma/laser: S at full power and the spindle code that fires the beam (`spindle_cw` M3, `spindle_ccw` M4); M5 turns it off. None refuses beam tools. Under `spindle_ccw` (GRBL dynamic laser power) the beam is off while the machine stands still, so the default post refuses a dwell with the beam fired (a pierce delay) and the decoder refuses to read one; the GRBL example post writes it at constant power instead |
-| `beam_mark` | How the machine marks with its beam ([`ThermalMark`](operations.md#plasma-and-laser-marking-thermalmark), `BeamMark` events), declared by its owner. `None` (default): a marking program is refused. `"power"`: the beam word at the marking power (a laser; GRBL v1.1 laser mode scales the laser power with S). `"mode"`: the controller has a marking process; its codes are declared with `with_commands(mark_mode="M..", cut_mode="M..")` and written with the beam off before the program's first marking beam, before its first cutting beam, and at every change. camlib knows no such code. See [Beam marking](#beam-marking) |
+| `beam_mark` | How the machine marks with its beam ([`ThermalMark`](operations/marking.md#plasma-and-laser-marking-thermalmark), `BeamMark` events), declared by its owner. `None` (default): a marking program is refused. `"power"`: the beam word at the marking power (a laser; GRBL v1.1 laser mode scales the laser power with S). `"mode"`: the controller has a marking process; its codes are declared with `with_commands(mark_mode="M..", cut_mode="M..")` and written with the beam off before the program's first marking beam, before its first cutting beam, and at every change. camlib knows no such code. See [Beam marking](#beam-marking) |
 | `beam_power_moving`, `beam_power_output`, `beam_power_output_max`, `beam_power_delay_s` | How the control changes the beam's power on the move, without stopping (`BeamPower` events: `ThermalCut`'s `corner_ramp` and `fly_cut`). `None` (default): refused. `"speed_word"`: S in the move's own block (GRBL 1.1 laser mode). `"analog_output"`: an output in step with the motion (LinuxCNC `M67 E- Q-`), its number, its value at full power and its longest delay. See [Beam power on the move](#beam-power-on-the-move) |
 | `height_control_word` | Word after the `height_control_on`/`off` codes (e.g. `P2` for QtPlasmaC `M63 P2`/`M62 P2`) |
 | `probing` | Probing back end: `None` (probing cycles are refused), `"g38"` (LinuxCNC G38.x) or `"inspection_plus"` (Renishaw Inspection Plus macros); see [Probing](#probing) |
@@ -301,7 +301,7 @@ conversion.
 ## Probing
 
 A probing cycle (`camlib.motion.Probe`, from the [probing
-operations](operations.md#probing-and-tool-setting)) covers its moves. The
+operations](operations/probing.md)) covers its moves. The
 post writes the whole cycle as the dialect's probing blocks; the decoder reads
 every move back from those blocks alone (only the feature description and the
 attribution come from the source), then each decoded move is compared with the
@@ -680,7 +680,7 @@ and the first tool's is off it by the difference of the two offsets. Both axes
 go in one rapid, and whatever their rates the tip stays in the rectangle between
 where the change left it and the start: the first tool is checked over it, against
 the new bar, before any program is written
-([Lathe tool changes](operations.md#the-first-tool-on-the-next-part)). The
+([Lathe tool changes](operations/turning-tool-changes.md#the-first-tool-on-the-next-part)). The
 decoder refuses any other block there.
 
 ```
@@ -849,7 +849,7 @@ and the finding asks for an end over the start.
 The program itself is the same whatever is found. Not followed are:
 
 - lathes without a crash model: the planner checks the first tool on the next bar
-  ([Operations](operations.md#the-first-tool-on-the-next-part)), and with one the
+  ([Operations](operations/turning-tool-changes.md#the-first-tool-on-the-next-part)), and with one the
   machine's other bodies are followed too ([more](machine.md#the-second-run)).
   Mill-turn jobs have [their own check](mill-turn.md#where-a-change-finds-the-new-tool);
 - plasma and laser tables: the head runs above the sheet between cuts, at a
@@ -917,7 +917,7 @@ control shows after the tool change, in those coordinates.
 `RotarySetup.index_position_mm`, machine X, Y and Z in `G53` words, Z first; a
 setup that has to turn and names no such place is refused. It must be clear of
 the part, the fixture and the machine for the whole turn: `Job(stock=...)`
-proves that against the stock (see [Operations](operations.md#several-setups-on-one-stock)). With
+proves that against the stock (see [Operations](operations/setups.md)). With
 `rotary_deg` left out the post takes the first angles that point the tool along
 the setup's Z. A control whose rapids do not run on a line turns one axis after
 the other.
@@ -1033,7 +1033,7 @@ Heads and the other modes are the Python posts'.
 
 ### Bevel heads
 
-`examples/bevel_head_post.py` posts [`BevelCut`](operations.md#plasma-and-laser-bevel-cutting-bevelcut)
+`examples/bevel_head_post.py` posts [`BevelCut`](operations/bevel-cutting.md#plasma-and-laser-bevel-cutting-bevelcut)
 for a torch or a laser on a rotator and a tilt. What the words mean is quoted in
 [Multi-axis controllers](multi-axis-controllers.md), sections 2.6, 4 and 6.
 
@@ -1100,7 +1100,7 @@ stays the planned one.
 - The focus is the head's: it stays where it is from the nozzle, so along the
   beam, at every tilt. Neither control documents a word for it.
 - The kerf of each pass is the head's at its angle
-  (`LaserHead(leaning_kerfs={30: 0.32})`, [operations](operations.md#plasma-and-laser-bevel-cutting-bevelcut)).
+  (`LaserHead(leaning_kerfs={30: 0.32})`, [operations](operations/bevel-cutting.md#plasma-and-laser-bevel-cutting-bevelcut)).
 - The decoder reads the beam, its power, its gas and its path mode from the
   words alone, and refuses a beam fired without its gas, a power on the way that
   does not belong to a move, a stop at a block end with the beam on, and a move

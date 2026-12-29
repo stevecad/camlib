@@ -56,9 +56,9 @@ and writes G-code through a postprocessor you can read and change.
 | Perfect Mondrian partition panel | A pattern: a square divided into 42 rectangles of equal area, no two the same shape (a published, machine-checked partition), its lines engraved (`mondrian_trace`) or marked on sheet (`mondrian_mark`), each line once; no machining benefit claimed |
 | Undercut | T-slot, keyseat, lollipop and dovetail cutters under material, on tri-dexel stock (3D stock that holds undercuts) |
 | Swarf milling | Ruled walls cut with the side of an end mill whose axis follows them, from guide curves or a face of the part; the deviation on a twisted wall certified and held to a stated tolerance |
-| Five-axis finishing, multi-axis contouring | Surfaces and edges with the tool's axis turning: lead and tilt, through a point or curve, tilted away from collisions, smoothed for the machine; ball, bull-nose, flat, barrel and tapered ball cutters, and V-bits for engraving and V grooves square to a curved surface, on tri-dexel stock ([how to choose](docs/operations.md#five-axis-finishing-multiaxisfinish-multiaxiscontour)) |
-| Several setups on one stock (3+1, 3+2) | The setups of a part cut one tri-dexel stock, turned by hand or by up to two rotary joints; joint values solved, the turn between setups proven clear, one program for the job ([details](docs/operations.md#several-setups-on-one-stock)) |
-| Wrapped and rotary work | Pockets, contours, traces, chamfers and V-carving wrapped onto a cylinder; roughing and finishing of a mesh round an axis ([details](docs/operations.md#round-a-rotary-axis-wrap-rotaryroughing-rotaryfinishing)) |
+| Five-axis finishing, multi-axis contouring | Surfaces and edges with the tool's axis turning: lead and tilt, through a point or curve, tilted away from collisions, smoothed for the machine; ball, bull-nose, flat, barrel and tapered ball cutters, and V-bits for engraving and V grooves square to a curved surface, on tri-dexel stock ([how to choose](docs/operations/five-axis.md#five-axis-finishing-multiaxisfinish-multiaxiscontour)) |
+| Several setups on one stock (3+1, 3+2) | The setups of a part cut one tri-dexel stock, turned by hand or by up to two rotary joints; joint values solved, the turn between setups proven clear, one program for the job ([details](docs/operations/setups.md)) |
+| Wrapped and rotary work | Pockets, contours, traces, chamfers and V-carving wrapped onto a cylinder; roughing and finishing of a mesh round an axis ([details](docs/operations/rotary.md#round-a-rotary-axis-wrap-rotaryroughing-rotaryfinishing)) |
 | Mill-turn | Live radial and axial tools with a C axis, and optionally Y, on one stock with the turning ([mill-turn](docs/mill-turn.md)) |
 | Supplied toolpath | Moves planned elsewhere, run unchanged as one operation of the job: same stock simulation, checks, export gate and posting; malformed moves refused by index |
 | Flat-area finishing | Horizontal faces at their exact heights, flat end mills |
@@ -75,7 +75,7 @@ and writes G-code through a postprocessor you can read and change.
 Turning uses the supplied insert profile for cutting and clearance checks.
 For a straight round-insert cut, a decoded move can also report the taper radius range at a drawing station.
 For an insert known only within a range of nose radii and side directions, the posted program's stock, clearance, gouge, rubbing and surface deviations are bounded over the whole range ([insert ranges](docs/insert-ranges.md)).
-See the [turning insert premises](docs/operations.md#turning-insert-premises).
+See the [turning insert premises](docs/operations/turning-tools.md#turning-insert-premises).
 
 Every setup (milling, plasma/laser and lathe) runs as one stream: each move
 arrives with the stock it removes, and playback can pause, seek (also

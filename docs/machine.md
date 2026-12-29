@@ -128,7 +128,7 @@ geometry shares the planner's hand,
 seat, bore and controlled-point transforms: a turning tool is checked as the
 convex solids it is made of, the insert with its clearance as its seat tilts it,
 the holder's outline over its width and a bar, or each slice of a holder given as a
-model ([Tool bodies from a model](operations.md#tool-bodies-from-a-model)). Each
+model ([Tool bodies from a model](operations/turning-tools.md#tool-bodies-from-a-model)). Each
 solid encloses its piece and passes none of its faces by more than
 `options.spatial_resolution_mm` (0.001 mm at the finest), so straight edges are where
 they are and a nose or a round insert has a few planes round it. A drill is its half
@@ -234,7 +234,7 @@ wall feeds through the stock beside it (#430). It feeds until the tool's
 lowest point is at the highest cell bound within reach of the tool, and the
 rest of the lift, which starts above every one of those cells, is a rapid
 that this rule decides (#441; see
-[Common parameters](operations.md#common-parameters)). A feed lift's cutter
+[Common parameters](operations/common.md#common-parameters)). A feed lift's cutter
 contact is decided by the exact stock kernel.
 
 Stock simulation reuses the existing native stock and turning kernels.
@@ -323,7 +323,7 @@ with that run's last tool, and the stock is the one the program began with:
 A lathe is followed the same way. Its turret stands where the last run put its last
 tool away, and turns there: the first tool's tip is off the start position by the
 difference of the two tools' offsets, and the program's first block takes it there
-([Operations](operations.md#the-first-tool-on-the-next-part)). The declared route
+([Operations](operations/turning-tool-changes.md#the-first-tool-on-the-next-part)). The declared route
 and index envelope are examined from there, and over that rapid every body: the
 turret with its other tools, what the slide carries, the tailstock, a steady rest,
 guards. The planner has held the tool's own shape to the new bar, the part and the

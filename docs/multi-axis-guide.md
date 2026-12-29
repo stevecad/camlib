@@ -449,7 +449,7 @@ polyhedron it is, the tool swinging at every edge. Put everything else the tool 
 keep off, clamps too, into `part=`; `avoid_tilt_deg=` then lets it turn away where it
 would touch, by the least angle that clears, to within 0.1 degree. How to choose
 the axis and the passes is in
-[Operations](operations.md#five-axis-finishing-multiaxisfinish-multiaxiscontour).
+[Operations](operations/five-axis.md#five-axis-finishing-multiaxisfinish-multiaxiscontour).
 
 ## 8. Run it, and write the program
 
@@ -515,7 +515,7 @@ def write(job, path):
 
 `accept={"unchecked_machine"}` says on purpose that the machine's bodies were not
 checked; what the release covers, and how to have them checked, is in
-[Programs](operations.md#programs). An `uncertain` or `violation` result refuses the
+[Programs](operations/setups.md#programs). An `uncertain` or `violation` result refuses the
 program, and nothing is written.
 
 Settings such as `wrapped`, the tool centre words and the wiring of the tool length
