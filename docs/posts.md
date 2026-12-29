@@ -932,7 +932,20 @@ and a program in which one is missing is refused.
 `RotarySetup.index_moves` is the way from the setup before as a job planned it
 and proved it clear (`Job.programs` gives it). The joints then turn in its
 order, the brakes are worked where it works them, and the program read back must
-have the tool at the planned places before and after each turn.
+have the tool at the planned places before and after each turn. Where a tool
+that turned left the table elsewhere than the way begins, each joint goes to its
+place from where it stands, those the way does not turn first; the tool must be
+at the planned place after the last turn.
+
+**An operation after one whose tool turned.** An operation is planned from the
+setup's own angles, and one whose tool turns ends with the table wherever its cut
+left it. Before the next operation of the setup the table is turned back: from
+the index position, or, after a tool change at a place of the machine's own
+(`tool_change_position_mode` `table` or `z_home`), where the change left the
+spindle when the table only turns under the tool. The tool then comes over the
+work from there. A joint without an end takes the nearest turn. Without an
+index position a table that only turns under an upright tool is turned with the
+spindle where it stands, and any other turn is refused.
 
 Where the joints stand as the program starts is a premise:
 `RotarySetup.start_rotary_deg`, or the crash model's `initial_rotary_deg`.

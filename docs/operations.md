@@ -1775,6 +1775,11 @@ pecks; over the stock top they are measured from the stock top, as before.
 Planned against the stock box alone (`DrillingPlan::prepare`), R must be above
 the stock top.
 
+Left out, it is a millimetre above the top of the stock. In a setup aslant of a
+shared block (`Job(stock=...)`), where that top is only the block's highest corner,
+it is a millimetre above what stands under the holes, so depth, flutes and pecks
+are counted from the side the holes are in.
+
 ## Bore milling: `Bore`
 
 Required: `centers_mm`, `diameter_mm`, `floor_z_mm`, `stepdown_mm`,

@@ -82,6 +82,28 @@ impl PeckSchedule {
         Ok(depths)
     }
 }
+/// The R plane of a drill that states none, in a setup aslant of the block:
+/// a millimetre over what stands under its holes. In any other setup it is a
+/// millimetre over the stock's top (`DrillingPlan::prepare`). Of a block that is
+/// tilted that top is a corner of it, which may be far above the side the drill
+/// starts in: the depth would be counted from there, against the flutes and in
+/// pecks through air. None where that is no lower, or over the clearance height.
+pub(crate) fn plane_over(
+    op: &DrillingOperation,
+    tool: &ToolAssembly,
+    stock: &Stock,
+) -> Option<f64> {
+    let radius = tool.cutter.diameter_mm / 2. + 16. * op.tolerance_mm;
+    let tops = op
+        .centers_mm
+        .iter()
+        .map(|c| stock.top_under_disk(*c, radius));
+    let top = tops.fold(f64::NEG_INFINITY, f64::max);
+    // On a tenth, as a person would write it.
+    let plane = ((top + 1.) * 10.).ceil() / 10.;
+    (plane.is_finite() && plane <= stock.spec().max_mm[2] && plane <= op.clearance_z_mm)
+        .then_some(plane)
+}
 #[derive(Debug, Serialize)]
 pub struct RPlaneTravelReport {
     pub z_mm: f64,

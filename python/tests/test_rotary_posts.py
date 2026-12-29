@@ -1323,6 +1323,32 @@ class ToolCentrePoint(unittest.TestCase):
         read = Arc((10.28, 3.971, 0), (5.096, 8.355, 0), (8.236, 6.811, 0), -2.651635327)
         self.assertLess(_curve_gap(plan, 0.0, 1.0, read), 0.0072)
 
+    def test_an_arc_whose_end_is_off_its_circle_is_lines_where_its_words_are_not_near_enough(self):
+        """A planner's arc may end some microns off its circle. The nearest words for this one are shown within 0.0099
+        mm of it at nine places and within 0.0104 at its two ends, which is what the program is held to."""
+        machine = lathe_or_mill(one_axis(), words(wrapped=(False,)))
+        center, start, sweep = (-17.9316, 8.5306, 0), (-24.3379, 20.5593, 0), 0.38919666897184224
+
+        def posted(end):
+            curve = Arc(start, end, center, sweep)
+            moves = (move(1, (*start[:2], 40), start), Motion(2, 'face', 't1', curve, 600, 'cut'))
+            p = replace(program('arc', WorkFrame(), moves, start=(*start[:2], 40)), tolerance_mm=0.01)
+            return post_setups([(p, RotarySetup(start_rotary_deg=(0,)))], machine)
+
+        off = (-28.4256, 17.2246, 0)
+        x, y = (a - b for a, b in zip(start[:2], center))
+        on = (
+            center[0] + x * math.cos(sweep) - y * math.sin(sweep),
+            center[1] + x * math.sin(sweep) + y * math.cos(sweep),
+            0,
+        )
+        self.assertGreater(math.dist(on, off), 0.004)
+        done = posted(off)
+        self.assertFalse([v for v in done.lines if v.startswith('G3 ')])
+        self.assertGreater(len([v for v in done.lines if v.startswith('G1 ')]), 5)
+        self.assertLessEqual(done.report['max_tip_deviation_mm'], machine.tolerance_mm)
+        self.assertEqual(len([v for v in posted(on).lines if v.startswith('G3 ')]), 1)
+
     def test_an_arc_is_held_to_the_normal_acceleration(self):
         # Half a turn of radius 0.502 at 200 mm/s2 is 60 sqrt(200 0.502) = 601.1988 mm/min. On two decimals its centre
         # is 0.5 away and its end 1: 60 sqrt(200 0.5) = 600. 602 is 200.533 mm/s2 as planned.

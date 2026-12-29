@@ -75,6 +75,10 @@ class BevelEngine(RotaryPostEngine):
     """The rotary posting path for a beam on a tilting head. It takes a cut as a whole, from the rapids that bring the
     torch to it to the beam's end, and refuses one that turns the head over one place with the beam on."""
 
+    # The joints of every move are chosen here, the head's place over the next
+    # cut with them.
+    turns_back = False
+
     def __init__(self, machine, post=None, *, decoder=None, lowering=None, setup_tolerance_mm=None):
         super().__init__(machine, post, decoder=decoder, lowering=lowering, setup_tolerance_mm=setup_tolerance_mm)
         joints = self.kin.joints

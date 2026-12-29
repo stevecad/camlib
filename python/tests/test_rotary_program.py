@@ -54,13 +54,17 @@ from test_rotary_posts import (
     changed,
     cutting,
     haas,
+    haas_machine,
+    haas_words,
     lathe_or_mill,
     linuxcnc,
     move,
+    numbers,
     one_axis,
     program,
     second,
     swap,
+    tool,
     trunnion,
     words,
 )
@@ -854,6 +858,167 @@ class Records(unittest.TestCase):
         self.assertEqual([m['linear_mm'] for m in moves], [[None, None, 200], [0, 0, 200], [0, 0, 200]])
         self.assertEqual([m['rotary_rad'] for m in moves], [[None, None], [None, None], [math.pi / 2, 0]])
         self.assertEqual([m['independent'] for m in moves], [False] * 3)
+
+
+class TableLeftTurned(unittest.TestCase):
+    """The tool leans 40 degrees toward the part's +X and stands up again. The cradle A tilts to -30 at most, so the
+    table C stands at 90 for it, and is there when the operation ends. What follows is planned at the setup's own C 0."""
+
+    INDEX = (0, 0, 200)
+    LEAN = math.radians(40)
+
+    def lean(self):
+        top = (math.sin(self.LEAN), 0.0, math.cos(self.LEAN))
+        down, up = AxisTurn((0, 0, 1), (0, 1, 0), self.LEAN), AxisTurn(top, (0, -1, 0), self.LEAN)
+        return (
+            Motion(1, 'lean', 't1', Line((0, 0, 20), (10, 0, 20)), 600, 'cut', down),
+            Motion(2, 'lean', 't1', Line((10, 0, 20), (20, 0, 20)), 600, 'cut', up),
+        )
+
+    def face(self, start, name='t1'):
+        """Over, down and along in the setup's own coordinates."""
+        ways = [
+            (3, start, (0, 0, start[2]), None, 'rapid'),
+            (4, (0, 0, start[2]), (0, 0, 2), None, 'rapid'),
+            (5, (0, 0, 2), (30, 0, 2), 600, 'cut'),
+            (6, (30, 0, 2), (30, 0, 20), None, 'rapid'),
+        ]
+        return tuple(replace(move(i, a, b, f, kind), tool=name) for i, a, b, f, kind in ways)
+
+    def machine(self, change=None, **more):
+        machine = lathe_or_mill(trunnion(), words(), **more)
+        if change is None:
+            return machine
+        other = replace(tool(), id='t2')
+        place = ToolSetting.for_tool(other, number=2, length_register=2, position_after_mm=change)
+        return replace(machine, tools=(*machine.tools, place))
+
+    def held_at_zero(self, done, moves):
+        """The operation's moves are read where they were planned, on a table at C 0; the ones the post added for it are
+        those that turn."""
+        (setup,) = done.setups
+        ends = [e.curve.end for e in moves]
+        read = [e for e in setup['events'] if isinstance(e, Motion) and e.operation == 'face']
+        planned = [e for e in read if any(math.dist(e.curve.end, end) < 0.002 for end in ends)]
+        self.assertEqual({e.axis for e in planned[-len(ends) :]}, {None})
+        self.assertEqual(setup['blocks'][-1].rotary_end, (0.0, 0.0))
+        for block, end in zip(setup['blocks'][-len(ends) :], ends):
+            self.assertLess(math.dist(block.end, trunnion().linear(end, (0, 0), LENGTH)), 0.002)
+
+    def test_it_turns_back_at_the_index_position(self):
+        moves = self.face((20, 0, 20))
+        header = program('part', WorkFrame(), (*self.lean(), *moves))
+        setup = RotarySetup(start_rotary_deg=(0, 0), index_position_mm=self.INDEX)
+        done = post_setups([(header, setup)], self.machine())
+        lines = done.lines
+        at = lines.index('G53 G0 Z200')
+        self.assertRegex(lines[at - 1] if lines[at - 1] != 'G94' else lines[at - 2], r'^G1 .*F')
+        self.assertEqual(lines[at + 1 : at + 3], ['G53 G0 X0 Y0', 'G0 C0'])
+        self.held_at_zero(done, moves)
+        # The operation that leant ends on the table it was cut on.
+        leant = [e for e in done.setups[0]['events'] if isinstance(e, Motion) and e.operation == 'lean']
+        self.assertAlmostEqual(leant[-1].axis.to_rad[1], math.pi / 2, places=6)
+
+    def test_without_an_index_position_it_turns_under_an_upright_tool(self):
+        moves = self.face((20, 0, 20))
+        header = program('part', WorkFrame(), (*self.lean(), *moves))
+        done = post_setups([(header, RotarySetup(start_rotary_deg=(0, 0)))], self.machine())
+        self.assertNotIn('G53', ' '.join(done.lines))
+        self.assertIn('G0 C0', done.lines)
+        self.held_at_zero(done, moves)
+
+    def test_after_a_change_at_the_changers_own_place_it_turns_there(self):
+        # The changer is 300 to the side. Seen from the part on a table at C 90 it is elsewhere, and the plan's first
+        # move would have started 420 from where the tool is.
+        place = (-300, 0, 150)
+        moves = self.face(place, 't2')
+        events = (*self.lean(), ToolChange('t2', 2, 2, place), Spindle(5000), *moves)
+        header = program('part', WorkFrame(), events)
+        header = replace(header, tools=(*header.tools, replace(tool(), id='t2')))
+        setup = RotarySetup(start_rotary_deg=(0, 0), index_position_mm=self.INDEX)
+        done = post_setups([(header, setup)], self.machine(place))
+        changed_at = [i for i, line in enumerate(done.lines) if line == 'M6'][1]
+        rest = picked(done.lines[changed_at:], 'G0|G1|G53')
+        self.assertEqual(rest[0], 'G0 C0')
+        self.assertNotIn('G53', ' '.join(rest))
+        # Straight from there over the work: nothing goes back to the changer.
+        self.assertEqual(numbers(rest[1])['X'], 0)
+        self.held_at_zero(done, moves)
+
+    def test_a_move_of_the_leaning_operation_says_where_the_table_stands(self):
+        # Upright moves of the same operation stay on the table as it is, and are read as made there.
+        up = replace(move(3, (20, 0, 20), (20, 0, 40)), operation='lean')
+        header = program('part', WorkFrame(), (*self.lean(), up))
+        setup = RotarySetup(start_rotary_deg=(0, 0), index_position_mm=self.INDEX)
+        done = post_setups([(header, setup)], self.machine())
+        self.assertNotIn('G0 C0', done.lines)
+        last = done.setups[0]['events'][-1]
+        self.assertEqual(last.axis.from_rad, last.axis.to_rad)
+        self.assertAlmostEqual(last.axis.to_rad[1], math.pi / 2, places=6)
+
+    def test_the_next_operation_that_leans_starts_from_the_setups_angles(self):
+        again = [replace(m, id=m.id + 2, operation='again') for m in self.lean()]
+        first, last = again
+        again = (
+            replace(first, curve=Line((20, 0, 20), (10, 0, 20))),
+            replace(last, curve=Line((10, 0, 20), (0, 0, 20))),
+        )
+        header = program('part', WorkFrame(), (*self.lean(), *again))
+        setup = RotarySetup(start_rotary_deg=(0, 0), index_position_mm=self.INDEX)
+        done = post_setups([(header, setup)], self.machine())
+        self.assertEqual(done.lines.count('G0 C0'), 1)
+        self.assertEqual(done.setups[0]['blocks'][-1].rotary_end[0], 0)
+
+    def test_a_control_that_starts_its_mode_at_zero(self):
+        kin = trunnion()
+        machine = haas_machine(kin, haas_words(kin))
+        moves = self.face((20, 0, 20))
+        header = program('part', WorkFrame(), (*self.lean(), *moves))
+        setup = RotarySetup(start_rotary_deg=(0, 0), index_position_mm=self.INDEX, mode='tool_centre_point')
+        done = post_setups([(header, setup)], machine, **HAAS)
+        self.assertEqual(done.lines.count('G234 H1'), 2)
+        self.held_at_zero(done, moves)
+
+    def test_the_way_to_the_next_setup_starts_where_the_table_stands(self):
+        first = program('top', WorkFrame(), self.lean())
+        placed = RotarySetup(start_rotary_deg=(0, 0), index_position_mm=self.INDEX)
+        for frame, angles, turns in (
+            # The job turns A alone, from C 0: here C goes there first.
+            (FRONT, (90, 0), ['G0 C0', 'G0 A90']),
+            (COMPOUND, (30, 45), ['G0 A30 C45']),
+        ):
+            ends = [trunnion().pose(self.INDEX, r, LENGTH)[0] for r in ((0, 0), angles)]
+            turn = Motion(
+                9,
+                'index',
+                't1',
+                Line(*ends),
+                None,
+                'rapid',
+                AxisJoints((0.0, 0.0), tuple(math.radians(v) for v in angles), False),
+            )
+            side = program('side', frame, cutting(), change=False)
+            after = RotarySetup(rotary_deg=angles, index_position_mm=self.INDEX, index_moves=(turn,))
+            with self.subTest(angles=angles):
+                done = post_setups([(first, placed), (side, after)], self.machine())
+                at = done.lines.index('G53 G0 Z200')
+                turned = [line for line in done.lines[at + 2 :] if re.match('G0 [AC]', line)]
+                self.assertEqual(turned[: len(turns)], turns)
+                self.assertEqual(done.setups[1]['blocks'][-1].rotary_end, tuple(float(v) for v in angles))
+                # A place it was not planned for is still found.
+                with self.assertRaisesRegex(ValueError, 'from where the job planned it'):
+                    moved = replace(after, index_position_mm=(0, 0, 190))
+                    post_setups([(first, placed), (side, moved)], self.machine())
+
+    def test_an_endless_table_is_not_wound_back(self):
+        engine = PostEngine(self.machine())
+        self.assertEqual(engine._nearest((0.0, 312.0), (0.0, 2000.0)), (0.0, 2112.0))
+        self.assertEqual(engine._nearest((0.0, 312.0), (0.0, -47.0)), (0.0, -48.0))
+        kin = trunnion()
+        ends = replace(kin.joints[1], wraps=False, travel_deg=(-360, 360))
+        limited = lathe_or_mill(replace(kin, joints=(kin.joints[0], ends)), words(wrapped=(False, False)))
+        self.assertEqual(PostEngine(limited)._nearest((0.0, 90.0), (0.0, 300.0)), (0.0, 90.0))
+        self.assertEqual(PostEngine(limited)._nearest((0.0, 90.0), (0.0, -300.0)), (0.0, -270.0))
 
 
 class LeaningFromTheTop(unittest.TestCase):

@@ -318,18 +318,34 @@ impl OperationPlan {
             .ok_or("operation tool missing")?;
         if let Operation::Drilling(d) = &mut op {
             d.preparation = None;
+            if d.retract_z_mm.is_none()
+                && manifest.indexed.as_ref().is_some_and(|s| s.slanted())
+            {
+                d.retract_z_mm = crate::holes::plane_over(d, tool, stock);
+            }
         }
         let lifts = manifest.lifts(&op);
         let id = op.id().to_string();
-        let mut plan = Self::prepare_with_stock(op, tool, stock, initial, first_id, cancel)
-            .map_err(|refusal| {
-                // A cancelled plan is no refusal of the operation.
-                if cancel.is_cancelled() {
-                    refusal
-                } else {
-                    named_refusal(&id, refusal)
-                }
-            })?;
+        let made = match op {
+            Operation::Swarf(p) => crate::multiaxis::swarf::SwarfPlan::prepare_in(
+                p,
+                tool,
+                stock.spec(),
+                (initial, first_id),
+                manifest.indexed.as_ref(),
+                &Signal(cancel),
+            )
+            .map(|plan| Self::Swarf(Box::new(plan))),
+            op => Self::prepare_with_stock(op, tool, stock, initial, first_id, cancel),
+        };
+        let mut plan = made.map_err(|refusal| {
+            // A cancelled plan is no refusal of the operation.
+            if cancel.is_cancelled() {
+                refusal
+            } else {
+                named_refusal(&id, refusal)
+            }
+        })?;
         if let Self::Drilling(d) = &mut plan {
             d.set_preparation_report(report);
         }

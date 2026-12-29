@@ -72,6 +72,9 @@ _PLANE_OF_NORMAL = ('yz', 'xz', 'xy')
 _SAME = 1e-9
 # Numeric safety: a tip worked out again from joints that did not move.
 _SAME_TIP_MM = 1e-10
+# Numeric safety: two places of a point a metre off, worked out through the
+# machine's joints at two angles.
+_SAME_PLACE_MM = 1e-6
 # The turn of the table in one tool centre point block while the tool stands
 # clear: the tip's chord then stays within 0.1 % of its distance from the
 # joint's axis, R (1 - cos 2.5 deg).
@@ -319,6 +322,9 @@ class RotaryDecoder:
         self._cols = None
         # X and Y some block read has named, and some block before the last.
         self.said = self.said_before = (False, False)
+        # The rotary angles the setup's upright moves are planned at (`stands_as`), when it has such.
+        self.upright_deg = None
+        self._as_upright = {}
         self._per_minute = None
         if self.feed_mode is None:
             code = machine.dialect.code('feed_per_minute')
@@ -329,9 +335,34 @@ class RotaryDecoder:
         """The setup whose moves follow: only its place in the part and its declared start."""
         self.frame = program.frame
         self.start_tip = tuple(program.initial_position_mm)
+        self.upright_deg, self._as_upright = None, {}
         self._place()
 
     # Where things are.
+
+    def stands_as(self, rotary, wanted):
+        """Whether the rotary angles ``rotary`` hold the setup and the tool on the machine as ``wanted`` do: whole turns
+        of a joint, and a head turned about its own upright tool, change nothing."""
+        if all(abs((a - b + 180) % 360 - 180) <= _SAME for a, b in zip(rotary, wanted)):
+            return True
+        f = self.frame
+        # Four points of the setup a metre apart and a second tool length say where every tip is.
+        points = [f.origin_mm, *(_add(f.origin_mm, tuple(1000 * v for v in e)) for e in _axes(f))]
+        asked = [(p, 0.0) for p in points] + [(points[0], 1000.0)]
+        return all(
+            math.dist(self.kin.linear(p, rotary, gauge), self.kin.linear(p, wanted, gauge)) <= _SAME_PLACE_MM
+            for p, gauge in asked
+        )
+
+    def _turned_from_upright(self):
+        """Whether the table stands elsewhere than the setup's upright moves are planned at: a move that names no angle
+        would be taken to be there (``IndexedSetup::check_travel``)."""
+        if self.upright_deg is None or None in self.rot:
+            return False
+        key = tuple(self.rot)
+        if key not in self._as_upright:
+            self._as_upright[key] = self.stands_as(key, self.upright_deg)
+        return not self._as_upright[key]
 
     def _columns(self):
         """The machine's X, Y and Z directions as the part sees them at the present table angles (2.3)."""
@@ -868,7 +899,8 @@ class RotaryDecoder:
 
     def _axis_law(self, before_rot, law):
         start, end = self.setup_axis(before_rot), self.setup_axis()
-        if math.dist(start, (0, 0, 1)) <= _SAME and all(abs(a - b) <= _SAME for a, b in zip(before_rot, self.rot)):
+        still = all(abs(a - b) <= _SAME for a, b in zip(before_rot, self.rot))
+        if math.dist(start, (0, 0, 1)) <= _SAME and still and not self._turned_from_upright():
             return None
         if law == 'great_circle':
             angle = _between(start, end)
@@ -1629,6 +1661,11 @@ class RotaryPostEngine(PostEngine):
     rests on. A refusal ends the run: what was written before it is a prefix, not a program.
     """
 
+    # Whether each operation starts from the setup's own rotary angles
+    # (`_back_to_setup`); an engine that chooses every move's joints itself
+    # says no.
+    turns_back = True
+
     def __init__(self, machine, post=None, *, decoder=None, lowering=None, setup_tolerance_mm=None):
         if post is None or post is GCodePost:
             post = RotaryGCodePost
@@ -1649,6 +1686,7 @@ class RotaryPostEngine(PostEngine):
         _brake_codes(self.kin)
         self._brakes = tuple(j.word for j in self.kin.joints if j.clamp_codes is not None)
         self._begun = False
+        self._at_work = None
         self._events_seen = 0
         self._lines_out = 0
         self._motion_id = 0
@@ -1821,6 +1859,13 @@ class RotaryPostEngine(PostEngine):
         # A mode that starts with the joints at zero turns them to the
         # setup's own angles after it has started.
         self._goal = self.angles
+        # What the setup's upright moves are planned at, unless it stands on
+        # a tilted axis of its own, or the part turns as its face or its round
+        # is cut.
+        upright = math.dist(d.setup_axis(self.angles), (0, 0, 1)) <= math.radians(rw.axis_tolerance_deg)
+        upright = upright and self.turns_back and mode not in ('polar', 'cylindrical')
+        self._setup_deg = d.upright_deg = self.angles if upright else None
+        self._at_work = None
         if mode == 'tool_centre_point' and rw.tool_centre_at_zero:
             self.angles = (0.0,) * n
         hold = mode in ('joints', 'plane')
@@ -1854,7 +1899,14 @@ class RotaryPostEngine(PostEngine):
         if not turns or any(abs(a - b) > _SAME for a, b in zip(goals[-1], self.angles)):
             # Nothing was planned, or the mode starts with the joints at zero
             # and turns them itself.
+            if way and not turns and self._goal == self.angles:
+                # The setups stand alike, and a turning tool left the table elsewhere.
+                self.angles = self._nearest(self.angles, d.rot)
             self._turn(row, self.angles)
+            return
+        start = tuple(post.grid_angle(math.degrees(v)) for v in turns[0].axis.from_rad[:n])
+        if None not in d.rot and any(abs(a - b) > _SAME for a, b in zip(d.rot, start)):
+            self._index_from_here(row, start, goals, turns[-1], before)
             return
         brakes = any(isinstance(e, RotaryClamp) for e in way)
         goals = iter(goals)
@@ -1867,6 +1919,36 @@ class RotaryPostEngine(PostEngine):
                 self._stands(event.curve.start, before)
                 self._turn(row, next(goals), brakes=not brakes)
                 self._stands(event.curve.end, before)
+
+    def _index_from_here(self, row, start, goals, last, before):
+        """The way to a setup for a table that a turning tool left elsewhere than at ``start``, where the job planned
+        the way from: each joint goes to its goal from where it stands, in the planned order, and first those the plan
+        does not turn, so that the rest is the way that was planned. An endless joint takes the nearest turn. The
+        replay holds every one of these moves to the stock and the machine, as all the post adds."""
+        d = self.decoder
+        turned = [i for i, (a, b) in enumerate(zip(start, goals[-1])) if abs(a - b) > _SAME]
+        aim = self._nearest(goals[-1], d.rot)
+        steps, now = [[i for i in range(len(aim)) if i not in turned]], start
+        for goal in goals:
+            steps.append([i for i, (a, b) in enumerate(zip(now, goal)) if abs(a - b) > _SAME])
+            now = goal
+        for step in steps:
+            target = tuple(aim[i] if i in step else v for i, v in enumerate(d.rot))
+            if any(abs(a - b) > _SAME for a, b in zip(target, d.rot)):
+                self._turn(row, target)
+        self.angles = tuple(d.rot)
+        self._stands(last.curve.end, before)
+
+    def _nearest(self, target, now):
+        """``target`` a whole number of turns on, for each joint as near ``now`` as its travel allows."""
+        out = []
+        for joint, goal, at in zip(self.kin.joints, target, now):
+            turns = round((at - goal) / 360)
+            low, high = joint.travel_deg or (-math.inf, math.inf)
+            while turns and not low - _SAME <= goal + 360 * turns <= high + _SAME:
+                turns -= 1 if turns > 0 else -1
+            out.append(self.post.grid_angle(goal + 360 * turns))
+        return tuple(out)
 
     def _stands(self, tip, before):
         """The program has the tool where the job planned it on the way: ``tip`` in the setup ``before``'s
@@ -2470,6 +2552,7 @@ class RotaryPostEngine(PostEngine):
             if isinstance(event, Motion) and event.axis is not None:
                 if turning and (
                     turning[0][0].tool != event.tool
+                    or self._starts_upright(event, turning[-1][0])
                     or len(turning) >= 256
                     and not _goes_on(turning[-1][0], event)
                     and self._parts_after(turning[-1][0])
@@ -2480,6 +2563,16 @@ class RotaryPostEngine(PostEngine):
             yield from self._flush_turning(turning)
             yield from self._numbered(lambda e=event: self._event(e), data)
         yield from self._flush_turning(turning)
+
+    def _starts_upright(self, motion, before):
+        """Whether another operation starts here with the tool standing along the setup's Z, on a table that may have to
+        be turned back first (``_back_to_setup``)."""
+        return (
+            motion.operation != before.operation
+            and len(self.kin.joints) > 1
+            and isinstance(motion.axis, AxisTurn)
+            and math.dist(motion.axis.start, (0, 0, 1)) <= _SAME
+        )
 
     def _parts_after(self, motion):
         """Whether the moves up to this one may be lowered without those that follow. Which whole turn the joint next to
@@ -2505,8 +2598,14 @@ class RotaryPostEngine(PostEngine):
         turning.clear()
 
         def work():
+            begins, axis = self._begins(motions[0]), motions[0].axis
+            self._at_work = motions[-1].operation
+            upright = isinstance(axis, AxisTurn) and math.dist(axis.start, (0, 0, 1)) <= _SAME
+            if begins and upright:
+                self._back_to_setup()
             if not self.entered:
-                self._first_pose(motions[0])
+                if not upright or self._setup_deg is None:
+                    self._first_pose(motions[0])
                 self._ready(motions[0].curve.start)
             self._pose_blocks(self._lower(motions))
 
@@ -2515,6 +2614,7 @@ class RotaryPostEngine(PostEngine):
     def _given_pose(self, block):
         if not self.entered:
             self._turn_to_start(block.motion, block.joints[0][1])
+        self._at_work = block.motion.operation
         self._pose_blocks([block])
 
     def _numbered(self, work, data):
@@ -2606,6 +2706,7 @@ class RotaryPostEngine(PostEngine):
         """A probing cycle stores what it measured in the work offset, which is the part's place with the table at
         zero: only there are the measured directions the offset's own."""
         post, d = self.post, self.decoder
+        self._back_to_setup()
         self._ready(self._plan_at)
         if self.mode != 'joints' or any(d.rot) or self._map[1] != (0.0, 0.0, 0.0):
             raise ValueError(
@@ -2656,6 +2757,73 @@ class RotaryPostEngine(PostEngine):
                 'moves it along Z'
             )
 
+    def _begins(self, motion):
+        """Whether ``motion`` is an operation's first, or the first after a tool change."""
+        begins = not self.entered or motion.operation != self._at_work
+        self._at_work = motion.operation
+        return begins
+
+    def _back_to_setup(self):
+        """Every operation is planned from the setup's own angles, and one whose tool turned leaves the table where its
+        cut ended (upright, the tool leaves the table's angle free). A move over the work planned there would be another
+        on the machine, through the end of its travel or beside the part. So the table is turned back with the tool
+        clear, and the operation comes over the work from there (docs/multi-axis.md, 6.4).
+
+        Where the tool clears it: at the setup's index position. A change of tool at a place of the machine's own has
+        taken it clear already, and a table that turns under the tool about the tool's own direction moves nothing up
+        to it: there it turns at once, and the tool is where the plan has it after the change."""
+        d, own = self.decoder, self._setup_deg
+        if own is None or self.mode == 'plane' or None in d.rot:
+            return
+        row = _Row([])
+        if self.mode == 'tool_centre_point' and self.rw.tool_centre_at_zero:
+            # The mode starts with the axes at zero and turns them to its goal itself.
+            if self.entered and not d.stands_as(tuple(d.rot), own):
+                self._leave(row)
+                self.entered = False
+            if not self.entered:
+                self._goal = own
+        elif not d.stands_as(tuple(d.rot), own):
+            goal = self._nearest(own, d.rot)
+            moved = self.machine.tool_change_position_mode in ('table', 'z_home') and not self.entered
+            index = self.setup.index_position_mm
+            under = self._turns_under_tool(goal)
+            if index is None and not under:
+                raise ValueError(
+                    f'{self._operation}: the rotary axes turn back to the setup\'s own angles before it, and no '
+                    'index_position_mm says where the spindle stands meanwhile'
+                )
+            self._leave(row)
+            if index is not None and not (moved and under):
+                self._retract(row, index)
+            self._turn(row, goal)
+            if self.mode == 'joints':
+                self._brake(row, [w for w in self._brakes if d.clamped[w] is not True], True)
+            self.entered, self._map = False, None
+        if row.lines:
+            self._rows.append(row)
+
+    def _turns_under_tool(self, goal):
+        """Whether every joint on the way to ``goal`` turns about the tool's own direction, the tool pointing along the
+        setup's Z throughout."""
+        d = self.decoder
+        here = d.setup_axis()
+        for i, (a, b) in enumerate(zip(d.rot, goal)):
+            aside = [v + 90 * (i == k) for k, v in enumerate(d.rot)]
+            if abs(a - b) > _SAME and math.dist(d.setup_axis(aside), here) > _SAME:
+                return False
+        return True
+
+    def _beyond(self, tip):
+        """Whether an upright move to ``tip`` leaves the axes' declared travel where the table stands now, turned away
+        from the setup's own angles."""
+        d, model = self.decoder, self.machine.crash_model
+        if self._setup_deg is None or model is None or d.tip is None or not d._turned_from_upright():
+            return False
+        f = self.program.frame
+        q = self.kin.linear(_add(f.origin_mm, _combine(_axes(f), tip)), tuple(d.rot), d._gauge())
+        return any(not a.min_mm - _SAME <= v <= a.max_mm + _SAME for a, v in zip(model.axes, q))
+
     def _ready(self, start):
         row = _Row([])
         if not self.entered:
@@ -2670,6 +2838,8 @@ class RotaryPostEngine(PostEngine):
         post, m = self.post, self.machine
         c = motion.curve
         covered = getattr(post, '_covered', 0)
+        if (self._begins(motion) or motion.kind in _TRAVERSES and self._beyond(c.end)) and not covered:
+            self._back_to_setup()
         if not covered:
             self._ready(c.start)
             self._at_setup_axis()
@@ -2691,7 +2861,7 @@ class RotaryPostEngine(PostEngine):
             return self._through_hook(motion, motion, (0.0, 1.0))
         if self._upright():
             mapped = self._mapped_curve(c)
-            native_arc = not isinstance(c, Arc) or mapped is not None and self._writes(mapped)
+            native_arc = not isinstance(c, Arc) or mapped is not None and self._writes(mapped, c)
             if native_arc and mapped is not None:
                 motion = self._within_limits(motion, c, mapped)
                 return self._through_hook(motion, replace(motion, curve=mapped), (0.0, 1.0))
@@ -2702,7 +2872,7 @@ class RotaryPostEngine(PostEngine):
             )
         pieces = 1
         if isinstance(c, Arc):
-            pieces = _chords(c, self._chord)
+            pieces = self._chords_of(c)
         for k in range(pieces):
             a, b = k / pieces, (k + 1) / pieces
             end = c.end if b == 1 else _on_curve(c, b)
@@ -2723,8 +2893,13 @@ class RotaryPostEngine(PostEngine):
         sweep = c.sweep_rad if normal[k] > 0 else -c.sweep_rad
         return type(c)(tuple(start), tuple(end), tuple(center), sweep, _PLANE_OF_NORMAL[k])
 
-    def _writes(self, c):
-        """Whether the control takes the arc and exact words for it exist; otherwise it is written as chords."""
+    def _writes(self, c, planned):
+        """Whether the control takes the arc and exact words for it exist that are as near the plan's arc ``planned`` as
+        the program is held to when it is read back (``_accept``); otherwise it is written as chords.
+
+        The words are chosen by a bound of their own (``post_rounding.rs``), which looks at nine places of a short arc
+        where that check looks at two. Of an arc whose end the planner left some microns off its circle one could be
+        shown within the tolerance and the other not."""
         m = self.machine
         if (
             not self._native_arcs
@@ -2738,7 +2913,20 @@ class RotaryPostEngine(PostEngine):
             self.post.circular_values(c)
         except ValueError:
             return False
-        return True
+        gap = _curve_gap(planned, 0.0, 1.0, self._written_arc(c))
+        return gap <= self._arc_limit() * (1 - 1e-9)
+
+    def _arc_limit(self):
+        """How far a block may be from the arc it is part of."""
+        setup = self.setup_tolerance_mm
+        return self.machine.tolerance_mm if setup is None else min(self.machine.tolerance_mm, setup)
+
+    def _chords_of(self, c):
+        """In how many chords an arc is written: within the lowering's own tolerance of it, and with what its end is off
+        its circle and the words are rounded by, within the program's."""
+        half = 0.5 * (25.4 if self.machine.output_units == 'inch' else 1) * 10**-self.machine.decimals
+        left = self._arc_limit() - math.dist(c.end, _on_curve(c, 1.0)) - math.sqrt(3) * half
+        return _chords(c, min(self._chord, left) if left > 0 else self._chord)
 
     def _kept(self, words):
         """Which axes stay where the control itself put them, by a tool change or a machine position (G53), through a
@@ -2982,10 +3170,7 @@ class RotaryPostEngine(PostEngine):
             raise ValueError(f'{source.operation}: a move was read as {read}')
         if len(read) > 1:
             raise ValueError(f'{source.operation}: one move was read as {len(read)}')
-        setup = self.setup_tolerance_mm
-        limit = m.tolerance_mm
-        if setup is not None and isinstance(source.curve, Arc):
-            limit = min(limit, setup)
+        limit = self._arc_limit() if isinstance(source.curve, Arc) else m.tolerance_mm
         if not read:
             # Everything rounded away: the whole move is within one word.
             here = d.tip
@@ -3047,6 +3232,7 @@ class RotaryPostEngine(PostEngine):
     def _cycle(self, event):
         """A drilling cycle: one block where the tool is along the program's Z, else the hole's own moves."""
         post, d = self.post, self.decoder
+        self._back_to_setup()
         self._ready(self._plan_at)
         lines = []
         if self._upright():
