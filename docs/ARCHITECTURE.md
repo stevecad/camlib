@@ -623,7 +623,7 @@ none (its columns reach its box's faces).
   open floor or left out part of the mesh. One that is off is made again on another
   grid; a union still off by no more than 4 tolerances states that much more error, and
   any other is refused.
-- **Not proven:** posts have not been run on real machines (issue #20); camlib
+- **Not proven:** no post has been proven on a real machine (issue #20); camlib
   cannot know the real work offsets, tool lengths or clamps. A probing cycle
   (`src/probe.rs`) records what it stores on the controller (a work offset, a
   tool length or radius) as a premise; the program after it is checked with

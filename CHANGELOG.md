@@ -31,7 +31,7 @@ The first published release.
   were not accepted is refused.
 - Postprocessors for LinuxCNC, GRBL, FANUC, Haas, Siemens 808D, Centroid,
   LNC, Carvera, QtPlasmaC and WinCNC plasma (see `docs/posts.md`). None has
-  been run on a real machine yet: see the safety note in the README.
+  been proven on a real machine yet: see the safety note in the README.
 - Wheels for Linux x86_64 and aarch64 (manylinux_2_28) and Windows x64, for
   CPython 3.12 and later. Other platforms install from the source
   distribution and need a Rust toolchain.

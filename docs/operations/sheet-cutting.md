@@ -776,5 +776,4 @@ the machine declares `edge_start_cut_z_mm` and program-controlled THC.
 It uses WinCNC's published cut-height and native torch-on primitives,
 independently decodes the sequence, and keeps ordinary pierces distinct.
 Other supplied posts refuse an edge start unless they implement and check
-a documented controller sequence. Issue #306 also tracks the separate
-scribe work.
+a documented controller sequence.
