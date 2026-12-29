@@ -3008,8 +3008,7 @@ impl RangeReplay {
                     .carried_off(&self.stock, id, &motion.operation, from)
             };
         };
-        let place =
-            |c: [f64; 2]| family.in_tool([c[1] - family.tip[0], c[0] - family.tip[1]]);
+        let place = |c: [f64; 2]| family.in_tool([c[1] - family.tip[0], c[0] - family.tip[1]]);
         let region = Piece {
             points: regroup_region(middle, bound, from).map(place).to_vec(),
             chords: vec![],

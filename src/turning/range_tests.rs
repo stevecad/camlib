@@ -873,7 +873,10 @@ fn the_tool_put_away_is_bounded_on_its_way_to_the_change() {
     // the start the tool goes there clear; from in front of the face, at
     // radius 14, the way holds the corner through the bar.
     for ids in [&["t", "u"][..], &["t"], &["u"], &[]] {
-        assert_eq!(run([60., -20.], [60., 35.], ids).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            run([60., -20.], [60., 35.], ids).unwrap(),
+            Vec::<String>::new()
+        );
     }
     let found = run([60., -20.], [14., 20.], &["t", "u"]).unwrap();
     assert!(

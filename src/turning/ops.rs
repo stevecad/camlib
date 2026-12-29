@@ -17427,7 +17427,10 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                 j.run_again("cnmg").unwrap().unwrap().carried("cnmg"),
                 Some("groove3")
             );
-            assert_eq!(j.run_again("groove3").unwrap().unwrap().carried("groove3"), None);
+            assert_eq!(
+                j.run_again("groove3").unwrap().unwrap().carried("groove3"),
+                None
+            );
         }
 
         #[test]
@@ -17510,8 +17513,7 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                     tip_at_mm: at,
                     tip_within_mm: bound,
                 };
-                let ends: [[f64; 2]; 2] =
-                    std::array::from_fn(|_| [next(9., 30.), next(3., 30.)]);
+                let ends: [[f64; 2]; 2] = std::array::from_fn(|_| [next(9., 30.), next(3., 30.)]);
                 let tools = if case % 2 == 0 {
                     ["cnmg", "groove3"]
                 } else {
@@ -17552,7 +17554,11 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
         fn a_place_is_stated_whole_and_never_contradicted() {
             for (at, bound, said) in [
                 ([f64::NAN, 1.], [30., 40.], "needs a finite tip_at_mm"),
-                ([110., 130.], [-1., 40.], "tip_within_mm must be two finite distances"),
+                (
+                    [110., 130.],
+                    [-1., 40.],
+                    "tip_within_mm must be two finite distances",
+                ),
             ] {
                 let error = plan(&placed(at, bound)).err().unwrap();
                 assert!(error.contains(said), "{error}");

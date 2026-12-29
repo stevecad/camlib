@@ -848,9 +848,9 @@ class LatheToolChangeAtAPlaceOfItsOwnTest(unittest.TestCase):
             for a in corners:
                 for b in corners:
                     ways = played(text, PLACE, {1: a, 2: b}, (2, start))
-                    for tool, begins, to, by_control in ways:
+                    for name, begins, to, by_control in ways:
                         for r, z in (begins, to) if by_control else ():
-                            self.assertTrue(60 <= r <= 140 and 80 <= z <= 170, (tool, r, z))
+                            self.assertTrue(60 <= r <= 140 and 80 <= z <= 170, (name, r, z))
                     moves = [w for w in ways if not w[3]]
                     back = [i for i, w in enumerate(ways) if w[3]]
                     self.assertEqual(len(back), 2)
@@ -974,7 +974,9 @@ class LatheToolChangeAtAPlaceOfItsOwnTest(unittest.TestCase):
                 bounded(module, plan, tool_change_tip_at_mm=PLACE)
             m = going(module, plan)
             for other in (about, kept):
-                with self.assertRaisesRegex(ValueError, "takes the carriage to a place of its own at every tool change"):
+                with self.assertRaisesRegex(
+                    ValueError, "takes the carriage to a place of its own at every tool change"
+                ):
                     nc(other, m, post, decoder)
             for other in (bounded(module, plan), machine(module, plan)):
                 with self.assertRaisesRegex(ValueError, "says the control takes the carriage to a place of its own"):
