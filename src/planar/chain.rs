@@ -445,7 +445,7 @@ mod tests {
     /// A line of facets as a sliced mesh or a file gives it, rounded to its
     /// decimals: waves, or a piece of a round outline.
     fn facets(r: &mut Random, case: usize) -> Vec<Stroke> {
-        let points: Vec<Point> = if case % 5 == 0 {
+        let points: Vec<Point> = if case.is_multiple_of(5) {
             let region = sliced(r, (case / 5) as i32);
             let all = &region.definition().components[0].outer.vertices;
             let n = all.len();

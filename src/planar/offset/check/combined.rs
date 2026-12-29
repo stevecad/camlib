@@ -721,7 +721,9 @@ mod tests {
         let shapes = [(plate, 600. - 25. * (4. - pi)), (slot, 240. + 9. * pi)];
         let (mut lost, mut asked) = (0, 0);
         for (shape, area) in &shapes {
-            let a = region(&[shape.clone()]).prepare(OPTIONS).unwrap();
+            let a = region(std::slice::from_ref(shape))
+                .prepare(OPTIONS)
+                .unwrap();
             for k in 0..120 {
                 let by = 10f64.powf(-7.5 + 0.05 * f64::from(k / 2));
                 let across = if k % 2 == 0 { 0. } else { 0.4 * by };

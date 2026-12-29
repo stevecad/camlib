@@ -1138,8 +1138,11 @@ fn trough(
     };
     (mesh(triangles, 1.02 * error), curve)
 }
+/// By name: its line, how far a point is from that, and how many places its
+/// facets are divided at along it.
+type Trough = (&'static str, Line, fn(Vec3) -> f64, usize);
 /// Troughs of radius 3: straight, round in a ring, and over a dome.
-fn troughs() -> [(&'static str, Line, fn(Vec3) -> f64, usize); 3] {
+fn troughs() -> [Trough; 3] {
     [
         ("straight", straight_line, |p| p[1].hypot(p[2]), 20),
         ("round", ring_line, |p| (p[0].hypot(p[1]) - 20.).hypot(p[2]), 240),
