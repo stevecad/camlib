@@ -545,6 +545,24 @@ class IndexedJob(unittest.TestCase):
         (found,) = [f for f in refused.exception.findings if f["status"] == "violation"]
         self.assertEqual((found["setup"], found["completed"]), ("face0", 9))
 
+    def test_a_floor_below_the_block_is_said_before_anything_is_planned(self):
+        made = job(rotary=table())
+        region = camlib.PlanarRegion(
+            "square", (camlib.Component(camlib.Boundary.polygon(((5, -8), (30, -8), (30, 8), (5, 8)))),)
+        )
+        deep = camlib.Pocket(
+            "through", MILL, region, top_z_mm=20, floor_z_mm=-20.5, stepdown_mm=2, stepover_mm=2.5, clearance_z_mm=30,
+            feed_mm_min=600, plunge_mm_min=100, spindle_rpm=6000, coolant="off", tool_number=1, length_register=1,
+        )  # fmt: skip
+        last = replace(made.setups[-1], operations=(*made.setups[-1].operations, deep))
+        wrong = replace(made, setups=(*made.setups[:-1], last))
+        started = []
+        with self.assertRaisesRegex(
+            ValueError, "'face3', operation through: floor_z_mm -20.5 is below the stock bottom -20;"
+        ):
+            wrong.post_program(machine=self.turning(made), on_operation=started.append)
+        self.assertEqual(started, [])
+
     def test_one_program_turns_the_table_between_the_setups(self):
         made = job(rotary=table())
         machine = self.turning(made)

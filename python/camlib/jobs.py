@@ -962,6 +962,12 @@ def _joined(tools):
     return list(out.values())
 
 
+# What refuses a floor below the stock it cuts as it is planned (src: roughing, pocket, contour, slot, waterline).
+_FLOORED = frozenset(
+    ('Roughing', 'RestRoughing', 'Pocket', 'RestPocket', 'AdaptivePocket', 'Contour', 'TrochoidalSlot', 'Waterline')
+)
+
+
 @dataclass(frozen=True)
 class Job:
     """``setups`` in the order they are run. With ``stock`` (a ``camlib.DexelStockSpec`` in the part's coordinates)
@@ -1035,9 +1041,21 @@ class Job:
             if setup.index_position_mm is not None:
                 request['index_position_mm'] = tuple(setup.index_position_mm)
             requests.append(request)
-        return json.loads(
+        choices = json.loads(
             native.plan_indexed_setups(json.dumps(dict(stock=self.stock.to_dict(), setups=requests), allow_nan=False))
         )
+        # The setups are planned one after the other: a depth the last one can't have is said before the first is, not after.
+        for setup, choice in zip(setups, choices):
+            bottom = choice['view']['min_mm'][2]
+            for node in setup.operations:
+                operation = node.operation if isinstance(node, OperationNode) else node
+                floor = getattr(operation, 'floor_z_mm', None) if type(operation).__name__ in _FLOORED else None
+                if floor is not None and floor < bottom:
+                    raise ValueError(
+                        f"setup {setup.id!r}, operation {operation.id}: floor_z_mm {floor:g} is below the stock bottom "
+                        f"{bottom:g}; raise floor_z_mm"
+                    )
+        return choices
 
     def _indexed(self, setups, choices, k):
         """Setup ``k``'s place in its run's manifest (``stock_before`` is known when it runs)."""
