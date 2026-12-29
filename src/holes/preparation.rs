@@ -187,20 +187,20 @@ pub(crate) fn preparation_on(
     let d = cone(m, drill)?;
     let mut top = m.view_spec()?.max_mm[2];
     if m.indexed.as_ref().is_some_and(|s| s.slanted()) {
-        let width = p.spot_diameter_mm.unwrap_or(2. * d.radius);
-        // The highest stock round hole `c`, past what was cut in it.
-        let round = |stock: &Stock, c: [f64; 2]| {
+        // The highest stock round hole `c`, past what a tool of this radius
+        // cut in it.
+        let round = |stock: &Stock, c: [f64; 2], radius: f64| {
             let [wx, wy] = stock.cell_widths_mm();
-            stock.top_under_disk(c, width / 2. + wx.hypot(wy))
+            stock.top_under_disk(c, radius + wx.hypot(wy))
         };
-        if let Some(id) = &p.spot {
+        if let (Some(id), Some(width)) = (&p.spot, p.spot_diameter_mm) {
             let (_, op) = get(id)?;
             let c = cone(m, op)?;
             top = c.tip + width / 2. / c.slope;
             let slack = 16. * op.tolerance_mm.max(drill.tolerance_mm);
             if let Some((stock, over)) = stock.and_then(|s| Some((s, shown_over(m, s)?))) {
                 for (i, at) in drill.centers_mm.iter().enumerate() {
-                    let shown = round(stock, *at);
+                    let shown = round(stock, *at, c.radius);
                     if !(shown - over - slack..=shown + slack).contains(&top) {
                         return Err(format!(
                             "spot {id} leaves {width} mm in a side at Z{top:.3}, and the stock round hole {i} ({}, {}) stands at Z{shown:.3}: a spot starts from the side it is made in, so set its depth_z_mm to {:.3}",
@@ -213,7 +213,7 @@ pub(crate) fn preparation_on(
             }
         } else if let Some(stock) = stock {
             top = (drill.centers_mm.iter())
-                .map(|c| round(stock, *c))
+                .map(|c| round(stock, *c, d.radius))
                 .fold(f64::NEG_INFINITY, f64::max);
         }
     }

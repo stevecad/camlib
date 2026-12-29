@@ -287,7 +287,7 @@ fn a_drill_on_a_slanted_side_starts_from_the_side() {
 /// The cube of the drill above and its setup; `ops` after one another, their
 /// common words filled in, each with the tool of its number.
 fn on_the_slope(tools: Value, ops: Vec<Value>) -> Result<Ran, String> {
-    let cube = stock([0.; 3], [40.; 3], 0.5);
+    let cube = stock([0.; 3], [40.; 3], 0.25);
     let s = 0.5f64.sqrt();
     let frame = frame([40., 20., 40.], [s, 0., -s], [0., 1., 0.], [s, 0., s]);
     let mut m = manifest(&cube, &frame, [15., 0., 60.], tools);
@@ -359,7 +359,7 @@ fn a_bore_in_a_slanted_side_is_cut_in_layers_from_the_side() {
 fn a_reamed_and_threaded_hole_in_a_slanted_side_counts_from_the_side() {
     let mut mill = tool("thread3", 3., true);
     mill["cutter"]["cutting_length_mm"] = json!(1.);
-    mill["cutter"]["neck"] = json!({"diameter_mm": 1.8, "length_mm": 16.});
+    mill["cutter"]["neck"] = json!({"diameter_mm": 1.2, "length_mm": 16.});
     let tools = json!([tool("mill4", 4., true), tool("ream5", 5., true), mill]);
     let reamed = |depth: f64| {
         json!({"kind": "reaming", "id": "ream", "tool": "ream5", "pilot_diameter_mm": 4., "depth_z_mm": depth,

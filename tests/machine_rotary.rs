@@ -1419,10 +1419,11 @@ fn a_second_run_turns_the_table_back_where_the_program_names_it() {
 #[test]
 fn a_table_named_after_the_change_turns_back_where_that_leaves_the_spindle() {
     let mut m = swinging();
-    m.tool_change_routes.get_mut("t1").unwrap().after_index_mm = vec![[None, None, Some(150.)]];
+    m.tool_change_routes.get_mut("t1").unwrap().before_index_mm = vec![[None, None, Some(150.)]];
+    m.initial_axes_mm[2] = 150.;
     let (high, low) = ([0., 0., 125.], [0., 0., 35.]);
     let run = |named: bool, way: RotaryWay| {
-        let mut s = session_of(&m, &WorkFrame::identity(), low, letters()).unwrap();
+        let mut s = session_of(&m, &WorkFrame::identity(), high, letters()).unwrap();
         let mut blocks = vec![t1(1, high)];
         if named {
             blocks.push(a_word(2, 0., Some(way)));
