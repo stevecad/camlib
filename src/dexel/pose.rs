@@ -33,7 +33,7 @@
 //! every inner one, and the neck, shank and holder must miss possible
 //! material in one grid, exactly as in `super::sweep`.
 mod shown;
-pub use shown::{Shown, ShownEnd};
+pub use shown::{Shown, ShownEnd, ShownLine, ShownSpan};
 
 use super::{
     DexelDelta, DexelGrid, DexelStock, DexelSweepStats, Ray, RayChange, Spans, intersect,

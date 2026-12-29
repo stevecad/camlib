@@ -1736,20 +1736,22 @@ struct DexelShown {
     shown: camlib::dexel::Shown,
 }
 /// Lines of a picture: per line its axis, index and number of stretches
-/// (u32), then six f32 a stretch: where it begins and ends, and the surface's
-/// two slopes at each.
+/// (u32), the move it is from before them where `placed`, then six f32 a
+/// stretch: where it begins and ends, and the surface's two slopes at each.
 fn shown_lines<'py>(
     py: Python<'py>,
-    shown: &camlib::dexel::Shown,
-    lines: impl Iterator<Item = (u8, u32)>,
+    lines: &[camlib::dexel::ShownLine],
+    placed: bool,
 ) -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
     let (mut heads, mut values) = (vec![], vec![]);
-    for (axis, index) in lines {
-        let line = &shown.lines(axis as usize)[index as usize];
-        for n in [u32::from(axis), index, line.len() as u32] {
+    for line in lines {
+        if placed {
+            heads.extend_from_slice(&line.place.to_le_bytes());
+        }
+        for n in [u32::from(line.axis), line.index, line.spans.len() as u32] {
             heads.extend_from_slice(&n.to_le_bytes());
         }
-        for [from, to] in line {
+        for [from, to] in &line.spans {
             for x in [
                 from.at as f32,
                 to.at as f32,
@@ -1764,6 +1766,26 @@ fn shown_lines<'py>(
     }
     (PyBytes::new(py, &heads), PyBytes::new(py, &values))
 }
+impl DexelShown {
+    fn look(
+        &self,
+        lines: impl Iterator<Item = (u8, u32)>,
+    ) -> Result<Vec<camlib::dexel::ShownLine>, String> {
+        lines
+            .map(|(axis, index)| {
+                Ok(camlib::dexel::ShownLine {
+                    place: 0,
+                    axis,
+                    index,
+                    spans: self.shown.line(axis as usize, index as usize)?,
+                })
+            })
+            .collect()
+    }
+}
+fn shown_motion(motion: &str) -> PyResult<camlib::motion::Motion> {
+    serde_json::from_str(motion).map_err(|e| PyValueError::new_err(e.to_string()))
+}
 #[pymethods]
 impl DexelShown {
     fn grid_json(&self) -> PyResult<String> {
@@ -1776,11 +1798,11 @@ impl DexelShown {
         }))
         .map_err(|e| PyValueError::new_err(e.to_string()))
     }
-    fn lines<'py>(&self, py: Python<'py>) -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
-        let all = (0..3u8).flat_map(|a| {
-            (0..self.shown.lines(a as usize).len() as u32).map(move |index| (a, index))
-        });
-        shown_lines(py, &self.shown, all)
+    fn lines<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+        let g = self.shown.grid();
+        let all = (0..3u8).flat_map(|a| (0..g.rays(a as usize) as u32).map(move |i| (a, i)));
+        let lines = self.look(all).map_err(PyValueError::new_err)?;
+        Ok(shown_lines(py, &lines, false))
     }
     /// Take a move of `run` away; the lines it changed.
     fn cut<'py>(
@@ -1789,13 +1811,41 @@ impl DexelShown {
         run: PyRef<'py, DexelReceiver>,
         motion: &str,
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
-        let motion: camlib::motion::Motion =
-            serde_json::from_str(motion).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let changed = run
             .inner
-            .show(&mut self.shown, &motion, &AtomicBool::new(false))
+            .show(
+                &mut self.shown,
+                &shown_motion(motion)?,
+                &AtomicBool::new(false),
+            )
             .map_err(PyValueError::new_err)?;
-        Ok(shown_lines(py, &self.shown, changed.into_iter()))
+        let lines = self
+            .look(changed.into_iter())
+            .map_err(PyValueError::new_err)?;
+        Ok(shown_lines(py, &lines, false))
+    }
+    /// The same, each line once in `behind_mm` of the tool's way; those done
+    /// with, each with the move that left it so.
+    fn follow<'py>(
+        &mut self,
+        py: Python<'py>,
+        run: PyRef<'py, DexelReceiver>,
+        motion: &str,
+        behind_mm: f64,
+    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+        let motion = shown_motion(motion)?;
+        let lines = run
+            .inner
+            .show_on(&mut self.shown, &motion, behind_mm, &AtomicBool::new(false))
+            .map_err(PyValueError::new_err)?;
+        Ok(shown_lines(py, &lines, true))
+    }
+    fn settle<'py>(
+        &mut self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+        let lines = self.shown.settle().map_err(PyValueError::new_err)?;
+        Ok(shown_lines(py, &lines, true))
     }
 }
 fn dexel_manifest(manifest: &str) -> PyResult<camlib::stream::StreamManifest> {

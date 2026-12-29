@@ -78,6 +78,45 @@ class ShownStockTest(unittest.TestCase):
     def test_a_wall_cut_with_the_side_of_the_tool(self):
         self.held(swarf_job(), 1500)
 
+    def test_lines_written_once_come_to_the_same(self):
+        made = dome_job()
+        setup = made.compile().setups[-1]
+        with Simulation(**setup.simulation_options(), executable=engine()) as run:
+            at_once, later = run.state.shown(), run.state.shown()
+            written, seen, given, total = {}, {}, 0, 0
+
+            def take(heads, values, first):
+                stretches = struct.iter_unpack("<6f", values)
+                heads = list(struct.iter_unpack("<4I", heads))
+                for place, axis, index, count in heads:
+                    # A line is given in the order it was cut.
+                    self.assertGreater(first + place, seen.get((axis, index), -1))
+                    seen[axis, index] = first + place
+                    written[axis, index] = [next(stretches) for _ in range(count)]
+                return len(heads)
+
+            first = done = 0
+            for update in run.run_operations():
+                if not isinstance(update, Update):
+                    continue
+                total += len(at_once.cut(run.state, update.motion)[0]) // 12
+                given += take(*later.follow(run.state, update.motion, 2.0), first)
+                done += 1
+                if done % 50 == 0:
+                    given += take(*later.settle(), first)
+                    first = done
+            given += take(*later.settle(), first)
+            self.assertEqual([len(b) for b in later.settle()], [0, 0])
+        self.assertLess(given, 0.6 * total)
+        for heads, values in (at_once.lines(), later.lines()):
+            stretches = struct.iter_unpack("<6f", values)
+            for axis, index, count in struct.iter_unpack("<3I", heads):
+                line = [next(stretches) for _ in range(count)]
+                if (axis, index) in written:
+                    self.assertEqual(len(line), len(written[axis, index]))
+                    for a, b in zip(line, written[axis, index]):
+                        self.assertLess(max(abs(p - q) for p, q in zip(a[:2], b[:2])), 0.005)
+
     def test_a_grid_of_its_own(self):
         made = job(rotary=table())
         setup = made.compile().setups[0]

@@ -120,7 +120,7 @@ class ShownStock:
     surface crosses each and how it slopes there.
 
     The stock the checks read (``DexelStockState``) holds bounds for a whole cell, which on a slope stand off the surface;
-    this is the surface itself on the cells' centre lines, within the sweep's own errors. Nothing that decides whether a
+    this is the surface itself on the cells' centre lines, within 0.01 mm. Nothing that decides whether a
     program is right reads it. One picture goes through all the setups of a job that share one stock."""
 
     def __init__(self, native_shown):
@@ -146,6 +146,25 @@ class ShownStock:
         except ValueError as error:
             raise ProtocolError(str(error)) from error
         return tuple(memoryview(data).toreadonly() for data in changed)
+
+    def follow(self, state, motion, behind_mm):
+        """``cut`` for a picture that is written down as the run goes on. Moves that follow one another cut the same lines
+        again and again: here each is given once in every ``behind_mm`` of the tool's way, as the last move of that stretch
+        left it. Returns the lines that are done with, as ``lines`` does but each with the move it is from before its axis:
+        moves are counted from 0 after ``settle``, those that cut nothing too."""
+        try:
+            lines = self._shown.follow(state._receiver, json.dumps(motion, allow_nan=False), behind_mm)
+        except ValueError as error:
+            raise ProtocolError(str(error)) from error
+        return tuple(memoryview(data).toreadonly() for data in lines)
+
+    def settle(self):
+        """The lines ``follow`` still holds back, as it gives them; the next move is counted as the first."""
+        try:
+            lines = self._shown.settle()
+        except ValueError as error:
+            raise ProtocolError(str(error)) from error
+        return tuple(memoryview(data).toreadonly() for data in lines)
 
 
 class DexelStockState(DexelView):

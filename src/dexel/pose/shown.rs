@@ -6,9 +6,8 @@
 //! above the surface by up to half a cell's rise, by another amount along
 //! each of the three axes. Drawn as the surface, that shows steps and stray
 //! facets no tool leaves. Here a ray is its centre line alone: an end is
-//! where the tool's surface crosses the line, within the sweep's own errors
-//! (`SweepOptions::axis_error_mm`, `chord_error_mm`), with the surface's
-//! slope there. The grid is the picture's own and may be finer.
+//! where the tool's surface crosses the line, within 0.01 mm, with the
+//! surface's slope there. The grid is the picture's own and may be finer.
 //!
 //! Nothing here decides whether a program is right, and nothing that does
 //! reads it (AGENTS.md, correctness rule 6).
@@ -28,7 +27,12 @@ const NEAR_MM: f64 = 0.01;
 const PASSES: f64 = 0.02;
 /// Material thinner than this along a line (mm), between two parts of a tool
 /// or two pieces of a move, is their joint's rounding.
-const SLIVER_MM: f64 = 4e-3;
+const SLIVER_MM: f64 = 0.01;
+/// How near the sweep has to find an end (mm): each is then settled on the
+/// cutter's own outline (`seen`), so this decides only what is looked at.
+const FOUND_MM: f64 = 0.016;
+/// The furthest an end is moved to settle it (mm).
+const SETTLED_MM: f64 = 0.1;
 
 /// Where a line crosses the surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,8 +43,33 @@ pub struct ShownEnd {
     /// axes, in their order (`DexelGrid::cross`).
     pub slope: [f32; 2],
 }
-/// A stretch of material on a line, or of a cut: where it begins and ends.
-type Span = [ShownEnd; 2];
+/// A stretch of material on a line: where it begins and ends.
+pub type ShownSpan = [ShownEnd; 2];
+
+/// A move that cut, kept for the ends it made until they are looked at.
+struct Made {
+    pose: PoseMove,
+    outline: Outline,
+}
+/// Which way the surface faces at an end: known, or to be read off the move
+/// that made it (its part `within`; `leaves`: the line goes out of the
+/// material there). A line is cut again by the moves that follow, so most
+/// ends are gone before anyone asks.
+#[derive(Clone)]
+enum Facing {
+    Known([f32; 2]),
+    Of {
+        made: Arc<Made>,
+        within: [f64; 2],
+        leaves: bool,
+    },
+}
+#[derive(Clone)]
+struct End {
+    at: f64,
+    facing: Facing,
+}
+type Span = [End; 2];
 
 /// One grid's lines after a cut, by index.
 type Lines = Vec<(u32, Vec<Span>)>;
@@ -52,6 +81,20 @@ pub struct Shown {
     stock: DexelStock,
     lines: [Vec<Vec<Span>>; 3],
     tools: BTreeMap<String, Arc<PreparedAssembly>>,
+    /// `follow`: the moves since the last `settle` and how far the tool came,
+    /// and for each line the last of them that cut it and how far it had come
+    /// at the first.
+    moves: u32,
+    way: f64,
+    waiting: BTreeMap<(u8, u32), (u32, f64)>,
+}
+/// A line as a move left it.
+pub struct ShownLine {
+    /// The move, counted from the last `Shown::settle`.
+    pub place: u32,
+    pub axis: u8,
+    pub index: u32,
+    pub spans: Vec<ShownSpan>,
 }
 
 /// Where a cut begins or ends on a line, and the part of the move it is from.
@@ -213,41 +256,48 @@ fn surface(
     pose: &PoseMove,
     within: [f64; 2],
     p: Vec3,
-) -> Result<(f64, Vec3), String> {
-    const LOOKS: u32 = 8;
+) -> Result<(f64, f64, Vec3), String> {
     let far =
         |t: f64| -> Result<f64, String> { Ok(outline.distance(seen_from(&pose.pose(t)?, p).0)) };
-    let step = (within[1] - within[0]) / f64::from(LOOKS);
-    let mut best = (within[0], far(within[0])?);
-    for i in 1..=LOOKS {
-        let t = (within[0] + f64::from(i) * step).min(within[1]);
-        let d = far(t)?;
-        if d < best.1 {
-            best = (t, d);
-        }
+    // The nearest of a few looks, then the bottom of the parabola through it
+    // and its neighbours, a few times over: how far the cutter is from a
+    // point it passes is all but a parabola there.
+    const LOOKS: usize = 4;
+    let step = (within[1] - within[0]) / LOOKS as f64;
+    let at = |i: usize| (within[0] + i as f64 * step).min(within[1]);
+    let mut looks = [(0., 0.); LOOKS + 1];
+    for (i, look) in looks.iter_mut().enumerate() {
+        *look = (at(i), far(at(i))?);
     }
-    let (mut a, mut b) = (
-        (best.0 - step).max(within[0]),
-        (best.0 + step).min(within[1]),
-    );
-    const GOLDEN: f64 = 0.618_033_988_749_894_9;
-    let mut t = [b - GOLDEN * (b - a), a + GOLDEN * (b - a)];
-    let mut d = [far(t[0])?, far(t[1])?];
-    for _ in 0..36 {
-        if d[0] < d[1] {
-            (b, t[1], d[1]) = (t[1], t[0], d[0]);
-            t[0] = b - GOLDEN * (b - a);
-            d[0] = far(t[0])?;
+    let k = (0..=LOOKS)
+        .min_by(|a, b| looks[*a].1.total_cmp(&looks[*b].1))
+        .unwrap_or(0);
+    let mut best = looks[k];
+    let mut three = looks[k.clamp(1, LOOKS - 1) - 1..][..3].to_vec();
+    for _ in 0..4 {
+        let [(a, fa), (b, fb), (c, fc)] = [three[0], three[1], three[2]];
+        let (p1, p2) = ((b - a) * (fb - fc), (b - c) * (fb - fa));
+        let bottom = b - 0.5 * ((b - a) * p1 - (b - c) * p2) / (p1 - p2);
+        let next = if bottom.is_finite() && bottom > a && bottom < c {
+            bottom
+        } else if best.0 == a {
+            (a + b) / 2.
         } else {
-            (a, t[0], d[0]) = (t[0], t[1], d[1]);
-            t[1] = a + GOLDEN * (b - a);
-            d[1] = far(t[1])?;
+            (b + c) / 2.
+        };
+        if three.iter().any(|t| (t.0 - next).abs() < 1e-3 * step) {
+            break;
         }
-    }
-    for (t, d) in t.into_iter().zip(d) {
-        if d < best.1 {
-            best = (t, d);
+        let look = (next, far(next)?);
+        if look.1 < best.1 {
+            best = look;
         }
+        three.push(look);
+        three.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        // Three round the nearest.
+        let k = three.iter().position(|t| t.0 == best.0).unwrap_or(1);
+        let from = k.clamp(1, 2) - 1;
+        three = three[from..from + 3].to_vec();
     }
     let (t, distance) = best;
     let at = pose.pose(t)?;
@@ -272,7 +322,7 @@ fn surface(
     let first = pieces.first().ok_or("a cutter without an outline")?.1;
     let ended = t <= 1e-6 || t >= 1. - 1e-6;
     if ended || length <= 0. {
-        return Ok((distance, placed(first)));
+        return Ok((t, distance, placed(first)));
     }
     let way = way.map(|v| v / length);
     pieces.retain(|p| p.0 <= NEAR_MM + distance.abs());
@@ -281,19 +331,19 @@ fn surface(
         .map(|p| (dot(placed(p.1), way).abs(), p.1))
         .min_by(|a, b| a.0.total_cmp(&b.0));
     match passes {
-        Some((off, n)) if off <= PASSES || pieces.len() < 2 => Ok((distance, placed(n))),
+        Some((off, n)) if off <= PASSES || pieces.len() < 2 => Ok((t, distance, placed(n))),
         _ => {
             // An edge of the cutter leaves the surface its circle sweeps.
             let n = cross(cross(at.axis, out), way);
             let size = dot(n, n).sqrt();
             if size <= 1e-9 {
-                return Ok((distance, placed(first)));
+                return Ok((t, distance, placed(first)));
             }
             let mean = pieces
                 .iter()
                 .fold([0.; 3], |sum, p| along(sum, placed(p.1), 1.));
             let side = if dot(n, mean) < 0. { -size } else { size };
-            Ok((distance, n.map(|v| v / side)))
+            Ok((t, distance, n.map(|v| v / side)))
         }
     }
 }
@@ -343,7 +393,8 @@ impl Kernel<'_> {
             return Ok(());
         };
         if body.cost(&seen, w) > self.limit && place.ilog2() < self.pieces.depth {
-            if missing(material, covered, x) > self.limit {
+            // (What is left to find has to be less than a joint's rounding.)
+            if missing(material, covered, x) > SLIVER_MM / 2. {
                 for half in [2 * place, 2 * place + 1] {
                     self.line(body, root, half, w, cell, material, covered, cuts)?;
                 }
@@ -396,15 +447,11 @@ fn joined(cuts: &mut Vec<Cut>) {
 
 /// What is left of `material` after `cuts` (joined). `end` makes an end of
 /// the material where a cut ends or begins. None: nothing was taken.
-fn left(
-    material: &[Span],
-    cuts: &[Cut],
-    mut end: impl FnMut(Edge, bool) -> Result<ShownEnd, String>,
-) -> Result<Option<Vec<Span>>, String> {
+fn left(material: &[Span], cuts: &[Cut], end: impl Fn(Edge, bool) -> End) -> Option<Vec<Span>> {
     let mut out = Vec::with_capacity(material.len() + cuts.len());
     let mut taken = false;
     for s in material {
-        let mut from = s[0];
+        let mut from = s[0].clone();
         let mut some = true;
         for c in cuts {
             if c[1].at <= from.at {
@@ -415,35 +462,41 @@ fn left(
             }
             taken = true;
             if c[0].at > from.at + SLIVER_MM {
-                out.push([from, end(c[0], true)?]);
+                out.push([from.clone(), end(c[0], true)]);
             }
             if c[1].at >= s[1].at - SLIVER_MM {
                 some = false;
                 break;
             }
-            from = end(c[1], false)?;
+            from = end(c[1], false);
         }
         if some {
-            out.push([from, s[1]]);
+            out.push([from, s[1].clone()]);
         }
     }
-    Ok(taken.then_some(out))
+    taken.then_some(out)
 }
 
-/// An end of the material where a cut has one: the point settled on the
-/// surface itself, and the surface's slope. `leaves`: the line goes out of
-/// the material there.
-fn end(
-    outline: &Outline,
-    pose: &PoseMove,
-    cell: &Cell,
-    edge: Edge,
-    leaves: bool,
-) -> Result<ShownEnd, String> {
-    let [a, u, v] = cell.grid;
+/// An end as it is seen: the point settled on the surface itself, and the
+/// surface's slope. `grid` and `c`: its line.
+fn seen(end: &End, grid: [usize; 3], c: [f64; 2]) -> Result<ShownEnd, String> {
+    let (made, within, leaves) = match &end.facing {
+        Facing::Known(slope) => {
+            return Ok(ShownEnd {
+                at: end.at,
+                slope: *slope,
+            });
+        }
+        Facing::Of {
+            made,
+            within,
+            leaves,
+        } => (made, *within, *leaves),
+    };
+    let [a, u, v] = grid;
     let mut p = [0.; 3];
-    (p[a], p[u], p[v]) = (edge.at, cell.center[0], cell.center[1]);
-    let (distance, n) = surface(outline, pose, edge.within, p)?;
+    (p[a], p[u], p[v]) = (end.at, c[0], c[1]);
+    let (t, distance, n) = surface(&made.outline, &made.pose, within, p)?;
     // Out of the tool is into the material.
     let steep = if leaves { -1e-3 } else { 1e-3 };
     let along = if (n[a] < 0.) == leaves && n[a].abs() > 1e-3 {
@@ -451,14 +504,20 @@ fn end(
     } else {
         steep
     };
-    let settled = -distance / along;
+    let mut settled = -distance / along;
+    p[a] += settled;
+    // Not where it leads away from what made it, at a line that only grazes.
+    if settled.abs() > SETTLED_MM
+        || made
+            .outline
+            .distance(seen_from(&made.pose.pose(t)?, p).0)
+            .abs()
+            > distance.abs()
+    {
+        settled = 0.;
+    }
     Ok(ShownEnd {
-        at: edge.at
-            + if settled.abs() < SLIVER_MM {
-                settled
-            } else {
-                0.
-            },
+        at: end.at + settled,
         slope: [u, v].map(|k| (-n[k] / along) as f32),
     })
 }
@@ -492,6 +551,9 @@ impl Shown {
             stock,
             lines,
             tools: BTreeMap::new(),
+            moves: 0,
+            way: 0.,
+            waiting: BTreeMap::new(),
         })
     }
     pub fn grid(&self) -> DexelGrid {
@@ -500,11 +562,26 @@ impl Shown {
     pub fn spec(&self) -> &DexelStockSpec {
         self.stock.spec()
     }
-    /// The stretches of material on the lines along `axis`, in the order of
-    /// the stock's rays.
-    pub fn lines(&self, axis: usize) -> &[Vec<Span>] {
-        &self.lines[axis]
+    /// Which way a line runs and where it is across.
+    fn place(&self, axis: usize, index: usize) -> ([usize; 3], [f64; 2]) {
+        let [u, v] = DexelGrid::cross(axis);
+        let (spec, grid) = (&self.stock.spec, self.stock.grid);
+        let at = |k: usize, i: usize| spec.min_mm[k] + (i as f64 + 0.5) * grid.step_mm[k];
+        let nu = grid.cells[u];
+        ([axis, u, v], [at(u, index % nu), at(v, index / nu)])
     }
+    /// The stretches of material on line `index` along `axis`, in the order
+    /// of the stock's rays.
+    pub fn line(&self, axis: usize, index: usize) -> Result<Vec<ShownSpan>, String> {
+        self.look(axis, index, &self.lines[axis][index])
+    }
+    fn look(&self, axis: usize, index: usize, line: &[Span]) -> Result<Vec<ShownSpan>, String> {
+        let (grid, c) = self.place(axis, index);
+        line.iter()
+            .map(|[from, to]| Ok([seen(from, grid, c)?, seen(to, grid, c)?]))
+            .collect()
+    }
+
     /// A tool of the run, prepared once.
     pub(crate) fn tool(
         &mut self,
@@ -529,6 +606,94 @@ impl Shown {
         options: SweepOptions,
         cancel: &impl CancelSignal,
     ) -> Result<Vec<(u8, u32)>, String> {
+        let changed = self.sweep(tool, pose, options, cancel)?;
+        Ok(changed
+            .into_iter()
+            .map(|(axis, index, line)| {
+                self.set(axis, index, line);
+                (axis, index)
+            })
+            .collect())
+    }
+
+    /// [`Shown::cut`] for a picture that is written down as the moves go on:
+    /// a line is given once in every `behind_mm` of the tool's way
+    /// (`way_mm`: this move's), as the last move of that stretch left it.
+    /// Returns the lines that are done with; `settle` gives the rest.
+    pub fn follow(
+        &mut self,
+        tool: &PreparedAssembly,
+        pose: &PoseMove,
+        [way_mm, behind_mm]: [f64; 2],
+        options: SweepOptions,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<ShownLine>, String> {
+        let changed = self.sweep(tool, pose, options, cancel)?;
+        let place = self.pass(way_mm);
+        let mut out = vec![];
+        for (axis, index, line) in changed {
+            let mut first = self.way;
+            if let Some((before, begun)) = self.waiting.get(&(axis, index)).copied() {
+                if self.way - begun <= behind_mm {
+                    first = begun;
+                } else {
+                    out.push(self.written(before, axis, index)?);
+                }
+            }
+            self.waiting.insert((axis, index), (place, first));
+            self.set(axis, index, line);
+        }
+        Ok(out)
+    }
+    /// A move that cuts nothing takes its place among them.
+    pub fn pass(&mut self, way_mm: f64) -> u32 {
+        self.moves += 1;
+        self.way += way_mm;
+        self.moves - 1
+    }
+    /// The lines still waiting, in (axis, index) order; the next move is
+    /// counted as the first.
+    pub fn settle(&mut self) -> Result<Vec<ShownLine>, String> {
+        let waiting = std::mem::take(&mut self.waiting);
+        let mut out = Vec::with_capacity(waiting.len());
+        for ((axis, index), (place, _)) in waiting {
+            let line = self.written(place, axis, index)?;
+            // What is known of an end is kept: it may stay for good.
+            self.lines[axis as usize][index as usize] =
+                line.spans.iter().map(|s| s.map(known)).collect();
+            out.push(line);
+        }
+        (self.moves, self.way) = (0, 0.);
+        Ok(out)
+    }
+    fn written(&self, place: u32, axis: u8, index: u32) -> Result<ShownLine, String> {
+        Ok(ShownLine {
+            place,
+            axis,
+            index,
+            spans: self.line(axis as usize, index as usize)?,
+        })
+    }
+    fn set(&mut self, axis: u8, index: u32, line: Vec<Span>) {
+        let (a, index) = (axis as usize, index as usize);
+        self.stock.rays[a][index] = ray(&line);
+        self.lines[a][index] = line;
+    }
+
+    /// The lines a cutting move changes, in (axis, index) order, as they are
+    /// after it.
+    fn sweep(
+        &self,
+        tool: &PreparedAssembly,
+        pose: &PoseMove,
+        options: SweepOptions,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<(u8, u32, Vec<Span>)>, String> {
+        let options = SweepOptions {
+            axis_error_mm: options.axis_error_mm.max(FOUND_MM),
+            chord_error_mm: options.chord_error_mm.max(FOUND_MM / 4.),
+            ..options
+        };
         options.validate()?;
         let (bodies, outline) =
             if matches!(tool.cutter().definition().shape, CutterShape::Beam { .. }) {
@@ -545,6 +710,10 @@ impl Shown {
                     Outline::new(tool, open, None)?,
                 )
             };
+        let made = Arc::new(Made {
+            pose: pose.clone(),
+            outline,
+        });
         let mut changed = vec![];
         let mut kernel = self.stock.pose_kernel(pose, 1., &bodies, options)?;
         for a in 0..3 {
@@ -556,7 +725,7 @@ impl Shown {
             let done = if pose.fixed_axis() || parts < 2 || workers() < 2 {
                 vec![self.rows(
                     (a, [first, last]),
-                    (&bodies, &outline),
+                    (&bodies, &made),
                     &shadows,
                     &mut kernel,
                     options,
@@ -571,7 +740,7 @@ impl Shown {
                         let from = first + i * ROWS;
                         self.rows(
                             (a, [from, (from + ROWS - 1).min(last)]),
-                            (&bodies, &outline),
+                            (&bodies, &made),
                             &shadows,
                             &mut self.stock.pose_kernel(pose, 1., &bodies, options)?,
                             options,
@@ -582,9 +751,7 @@ impl Shown {
                 )?
             };
             for (index, line) in done.into_iter().flat_map(|part| part.lines) {
-                changed.push((a as u8, index));
-                self.stock.rays[a][index as usize] = ray(&line);
-                self.lines[a][index as usize] = line;
+                changed.push((a as u8, index, line));
             }
         }
         Ok(changed)
@@ -593,7 +760,7 @@ impl Shown {
     fn rows(
         &self,
         (a, rows): (usize, [usize; 2]),
-        (bodies, outline): (&[Body], &Outline),
+        (bodies, made): (&[Body], &Arc<Made>),
         shadows: &[Shadow],
         kernel: &mut Kernel,
         options: SweepOptions,
@@ -636,9 +803,15 @@ impl Shown {
                     )?;
                 }
                 joined(&mut cuts);
-                let pose = kernel.pieces.pose;
-                let made = |edge: Edge, leaves: bool| end(outline, pose, &cell, edge, leaves);
-                if let Some(line) = left(&self.lines[a][index], &cuts, made)? {
+                let end = |edge: Edge, leaves: bool| End {
+                    at: edge.at,
+                    facing: Facing::Of {
+                        made: Arc::clone(made),
+                        within: edge.within,
+                        leaves,
+                    },
+                };
+                if let Some(line) = left(&self.lines[a][index], &cuts, end) {
                     out.lines.push((index as u32, line));
                 }
                 Ok(true)
@@ -646,6 +819,13 @@ impl Shown {
         )?;
         out.visits = budget.visits;
         Ok(out)
+    }
+}
+
+fn known(end: ShownEnd) -> End {
+    End {
+        at: end.at,
+        facing: Facing::Known(end.slope),
     }
 }
 
@@ -665,9 +845,9 @@ fn blank_lines(
     cancel: &impl CancelSignal,
 ) -> Result<[Vec<Vec<Span>>; 3], String> {
     let mut out: [Vec<Vec<Span>>; 3] = Default::default();
-    let end = |at: f64, slope: [f64; 2]| ShownEnd {
+    let end = |at: f64, slope: [f64; 2]| End {
         at,
-        slope: slope.map(|s| s as f32),
+        facing: Facing::Known(slope.map(|s| s as f32)),
     };
     for (a, lines) in out.iter_mut().enumerate() {
         cancelled(cancel)?;
@@ -690,7 +870,7 @@ fn blank_lines(
                         let off = [c[0] - point_mm[u], c[1] - point_mm[v]];
                         if along == a {
                             let inside = off[0] * off[0] + off[1] * off[1] < radius_mm * radius_mm;
-                            return if inside { vec![whole] } else { vec![] };
+                            return if inside { vec![whole.clone()] } else { vec![] };
                         }
                         let k = usize::from(u == along);
                         let square = radius_mm * radius_mm - off[k] * off[k];
@@ -704,10 +884,10 @@ fn blank_lines(
                             end(point_mm[a] + side * half, slope)
                         });
                         if ends[0].at < lo {
-                            ends[0] = whole[0];
+                            ends[0] = whole[0].clone();
                         }
                         if ends[1].at > hi {
-                            ends[1] = whole[1];
+                            ends[1] = whole[1].clone();
                         }
                         if ends[0].at < ends[1].at {
                             vec![ends]
@@ -720,7 +900,7 @@ fn blank_lines(
             Some(DexelBlank::Mesh { mesh }) => {
                 // A hair off the centres, so that no line runs along an edge.
                 let hair = [1.1e-6, 1.7e-6];
-                let mut hits: Vec<Vec<(ShownEnd, bool)>> = vec![vec![]; grid.rays(a)];
+                let mut hits: Vec<Vec<(End, bool)>> = vec![vec![]; grid.rays(a)];
                 for t in mesh.indices() {
                     let p = t.map(|i| mesh.vertices()[i as usize]);
                     let (e, f) = (along(p[1], p[0], -1.), along(p[2], p[0], -1.));

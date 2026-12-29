@@ -38,7 +38,7 @@ mod sweep;
 mod view;
 pub use blank::{BarAxis, DexelBlank};
 pub use material::{SolidAssessment, SolidExcess, SolidReport};
-pub use pose::{Shown, ShownEnd};
+pub use pose::{Shown, ShownEnd, ShownLine, ShownSpan};
 pub(crate) use round::Extent;
 pub use sweep::{Axis, DexelSweepStats};
 
