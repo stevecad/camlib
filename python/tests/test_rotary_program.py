@@ -43,7 +43,7 @@ from camlib.motion import (
     WorkOffset,
 )
 from camlib.multiaxis_post import PoseBlock, RotaryGCodePost
-from camlib.post import PostEngine, RotarySetup, ToolSetting, post_setups
+from camlib.post import Cancellation, PostEngine, RotarySetup, ToolSetting, post_setups
 from camlib.verification import StockContactOptions
 from test_indexed_job import BAR, CHECKS, FACES, MILL, START, engine, job, slot, table
 from test_rotary import square_bar
@@ -271,8 +271,8 @@ class FourFaces(unittest.TestCase):
         lines = post_setups([(header, after_change)], machine).lines
         self.assertEqual(picked(lines, 'G0|G1|G53')[0], 'G0 A0 C0')
         self.assertGreater(lines.index('G0 A0 C0'), lines.index('M6'))
-        # The plan has the tool there with the part turned already.
-        for start in ((0, 90), None):
+        # The plan has the tool there with the part turned already. (C may stand anywhere under an upright tool.)
+        for start in ((90, 0), None):
             with self.subTest(start=start), self.assertRaisesRegex(ValueError, 'named only when they stand at'):
                 turned = replace(after_change, start_rotary_deg=start, index_position_mm=INDEX)
                 post_setups([(header, turned)], machine)
@@ -542,9 +542,9 @@ class OneAnswer(unittest.TestCase):
             run.wait(120)
             before = camlib.Player(run)
             before.seek(camlib.Cursor(2))
-            first = [n['text'] for n in run.nc_lines(1, limit=12)]
+            first = [n['text'] for n in run.nc_lines(1, limit=24)]
             run.export()
-            self.assertNotEqual([n['text'] for n in run.nc_lines(1, limit=12)], first)
+            self.assertNotEqual([n['text'] for n in run.nc_lines(1, limit=24)], first)
             after = camlib.Player(run)
             last = run.status()['available']
             before.seek(camlib.Cursor(1))
@@ -552,6 +552,27 @@ class OneAnswer(unittest.TestCase):
             for cursor in (camlib.Cursor(3), camlib.Cursor(last)):
                 self.assertEqual(before.seek(cursor).completed, after.seek(cursor).completed)
                 self.assertEqual((before.motion, before.posting), (after.motion, after.posting))
+
+    def test_a_run_made_again_is_stopped_by_what_stopped_it_before(self):
+        machine = replace(
+            on_linuxcnc(codes=None),
+            kinematics=self.kinematics,
+            crash_model=replace(bodies(self.LOW), kinematics=self.kinematics),
+        )
+        stop = Cancellation()
+        with self.job().post('round', machine=machine, executable=engine(), cancel=stop) as run:
+            run.wait(120)
+            self.assertEqual(run.export()['machine']['status'], 'clear')
+            self.assertEqual(run.check_machine()['status'], 'clear')
+            stop.cancel()
+            self.assertEqual(run.check_machine()['status'], 'uncertain')
+        # Asked before the program is made again: nothing is released.
+        stop = Cancellation()
+        with self.job().post('round', machine=machine, executable=engine(), cancel=stop) as run:
+            run.wait(120)
+            stop.cancel()
+            with self.assertRaises((ValueError, ExportRefused)):
+                run.export()
 
     def test_a_place_that_is_stated_is_kept(self):
         job = self.job()
@@ -1155,7 +1176,7 @@ class TableLeftTurned(unittest.TestCase):
         # move would have started 420 from where the tool is.
         place = (-300, 0, 150)
         moves = self.face(place, 't2')
-        events = (*self.lean(), ToolChange('t2', 2, 2, place), Spindle(5000), *moves)
+        events = (*self.lean(), Spindle(0), ToolChange('t2', 2, 2, place), Spindle(5000), *moves)
         header = program('part', WorkFrame(), events)
         header = replace(header, tools=(*header.tools, replace(tool(), id='t2')))
         setup = RotarySetup(start_rotary_deg=(0, 0), index_position_mm=self.INDEX)

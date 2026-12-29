@@ -631,8 +631,6 @@ class RotarySetup:
             raise ValueError('goes_to_index needs the index_position_mm it goes to')
         if self.opening not in (None, 'index', 'top', 'tool_change', 'none'):
             raise ValueError('opening is index, top, tool_change or none')
-        if self.opening == 'index' and self.index_position_mm is None:
-            raise ValueError('opening at the index position needs the index_position_mm')
         if any(not isinstance(e, (Motion, RotaryClamp)) for e in self.index_moves):
             raise ValueError('index_moves are the Motion and RotaryClamp events that turn the machine to the setup')
         for name, count in (('rotary_deg', None), ('start_rotary_deg', None), ('index_position_mm', 3)):

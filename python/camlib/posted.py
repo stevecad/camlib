@@ -1440,13 +1440,23 @@ class PostedRun(RecordedRun):
         deadline = time.monotonic() + timeout
 
         def written(place):
-            made = write(place, self._post_cancel)
+            # With a stop of its own: closing the one that is not taken must not stop the one that is. This run's stop,
+            # which may be the caller's, is asked for while it is written.
+            made = write(place, Cancellation())
             try:
-                made.wait(max(deadline - time.monotonic(), 0.0))
+                while True:
+                    left = deadline - time.monotonic()
+                    try:
+                        made.wait(max(min(left, 0.1), 0.0))
+                        return made
+                    except TimeoutError:
+                        if self._post_cancel.is_cancelled():
+                            raise ValueError('post cancelled') from None
+                        if left <= 0.1:
+                            raise
             except BaseException:
                 made.close()
                 raise
-            return made
 
         # The program itself stays as it is until another is chosen: a wait that runs out can be asked again.
         try:
@@ -1459,6 +1469,8 @@ class PostedRun(RecordedRun):
         # Both have stopped: neither's thread reads its run any more.
         adjustments = getattr(self, 'adjustments', None)
         self.__dict__, chosen.__dict__ = chosen.__dict__, self.__dict__
+        # What stops this run is what stopped it before.
+        self._post_cancel, chosen._post_cancel = chosen._post_cancel, self._post_cancel
         if adjustments is not None:
             self.adjustments = adjustments
         chosen.close()

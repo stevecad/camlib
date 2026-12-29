@@ -1951,6 +1951,9 @@ class RotaryPostEngine(PostEngine):
                     '(tool_change_position_mode table or z_home)'
                 )
             return 'tool_change'
+        if setup.opening == 'index' and index is None:
+            # A machine may say it for a job, whose setup says where that is.
+            raise ValueError('opening at the index position needs the index_position_mm')
         if index is not None and setup.opening != 'top':
             return index
         if top is None:
