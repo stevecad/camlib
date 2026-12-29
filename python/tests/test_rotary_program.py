@@ -736,6 +736,35 @@ class ToolChanges(unittest.TestCase):
         (block,) = [x for x in lines[lines.index('G43 H1') + 1 :] if x[:2] in ('G0', 'G1')]
         self.assertRegex(block, r'^G0 X10 Y-?[0-9.]+ A-?180$')
 
+    def test_z_goes_to_the_work_where_a_turn_after_the_change_left_the_table(self):
+        # The table turns 22.5 degrees on the way over, and the first cut turns on as it comes down. Z is still where M6 left
+        # it, machine 200, and goes to that place by its word first: Z130, whatever angle the change found the table at.
+        machine = on_linuxcnc(tool_change_position_mode='z_home', tool_change_home_z_mm=200)
+        (joint,) = machine.kinematics.joints
+        middle = [a - b for a, b in zip(joint.point_mm, machine.kinematics.part_to_machine.origin_mm)]
+        n = 90  # one run of moves with the cut after them
+
+        def at(x, r, k):
+            return (x, middle[1] - r * math.sin(math.pi * k / 720), middle[2] + r * math.cos(math.pi * k / 720))
+
+        def turned(k):
+            start = (0.0, -math.sin(math.pi * k / 720), math.cos(math.pi * k / 720))
+            return AxisTurn(start, (1.0, 0.0, 0.0), math.pi / 720)
+
+        r = 130 - middle[2]
+        over = [Line(at(10 * k / n, r, k), at(10 * (k + 1) / n, r, k + 1)) for k in range(n)]
+        moves = [Motion(k + 1, 'round', 'mill6', line, None, 'rapid', turned(k)) for k, line in enumerate(over)]
+        down = Line(over[-1].end, at(10, r - 100, n + 1))
+        moves.append(Motion(n + 1, 'round', 'mill6', down, 600, 'plunge', turned(n)))
+        begin = (WorkOffset(1), ToolChange('mill6', 1, 1, (0, middle[1], 130)), Spindle(5000))
+        made = Program('part', 'r1', (MILL,), over[0].start, (*begin, *moves), frame=WorkFrame())
+        lines = post_setups([(made, machine.rotary_setup)], machine).text.splitlines()
+        first, second, *cut = [x for x in lines[lines.index('G43 H1') + 1 :] if x[:2] in ('G0', 'G1')]
+        self.assertRegex(first, r'^G0 X10 Y-?[0-9.]+ A-?22.5$')
+        self.assertRegex(second, r'^G1 Z130 F[0-9.]+$')
+        self.assertTrue(cut)
+        self.assertRegex(cut[-1], r' Z30 A-?22.75 F')
+
 
 class Records(unittest.TestCase):
     """How a program is cut for its replays."""
