@@ -141,7 +141,11 @@ fn shown_over(m: &StreamManifest, stock: &Stock) -> Option<f64> {
     };
     let (f, step) = (&setup.frame, stock.cell_widths_mm());
     let side = |k: usize| step[0] / 2. * f.x[k].abs() + step[1] / 2. * f.y[k].abs();
-    Some((0..3).map(|k| f.z[k].abs() * (block.cell_size_mm + side(k))).sum())
+    Some(
+        (0..3)
+            .map(|k| f.z[k].abs() * (block.cell_size_mm + side(k)))
+            .sum(),
+    )
 }
 /// `preparation_report` with the stock the drill meets. In a setup aslant of
 /// the block the holes start on no top of it: a spot of the diameter asked

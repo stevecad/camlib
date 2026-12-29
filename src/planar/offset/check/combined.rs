@@ -1019,7 +1019,7 @@ mod tests {
             ]
         };
         let chain = [(vec![[5., 5.], [9., 5.], [15., 5.]], 2.)];
-        let of = part(&[floor.clone()]);
+        let of = part(std::slice::from_ref(&floor));
         let left = |result: &[Component], covered: Option<&[Component]>| {
             swept(&of, covered, &chain, result, 1e-5).map_err(|m| m.what)
         };

@@ -1505,12 +1505,18 @@ mod tests {
         use std::f64::consts::{PI, TAU};
         let to = |now: f64, then: f64, way| {
             let ends = landings([now, 0.5], [Some(then), None], &[way, None]);
-            assert!(ends.iter().all(|end| end[1] == 0.5), "a joint no word names stays");
+            assert!(
+                ends.iter().all(|end| end[1] == 0.5),
+                "a joint no word names stays"
+            );
             ends.iter().map(|end| end[0]).collect::<Vec<_>>()
         };
         let near = |found: Vec<f64>, want: &[f64]| {
             assert_eq!(found.len(), want.len(), "{found:?} {want:?}");
-            assert!(found.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12), "{found:?} {want:?}");
+            assert!(
+                found.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12),
+                "{found:?} {want:?}"
+            );
         };
         // Three turns on: unwound on an endless scale, nothing to turn on one that is read within a turn.
         near(to(3. * TAU, 0., Some(RotaryWay::To)), &[0.]);

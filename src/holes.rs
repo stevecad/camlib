@@ -169,10 +169,8 @@ pub(crate) fn under(
         }
     }
     let spec = stock.spec();
-    (plane.is_finite() && plane <= spec.max_mm[2] && plane <= clearance).then_some(Under {
-        top,
-        plane,
-    })
+    (plane.is_finite() && plane <= spec.max_mm[2] && plane <= clearance)
+        .then_some(Under { top, plane })
 }
 #[derive(Debug, Serialize)]
 pub struct RPlaneTravelReport {

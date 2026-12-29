@@ -256,8 +256,14 @@ mod tests {
         let whole = block(0., 0., 12.);
         assert_eq!(found(&of, &[whole.clone(), hole()], &[], UNION), Ok(()));
         // The hole filled: right only where it is said to be.
-        assert_eq!(found(&of, &[whole.clone()], &[], UNION), Err(MORE));
-        assert_eq!(found(&of, &[whole.clone()], &[hole()], UNION), Ok(()));
+        assert_eq!(
+            found(&of, std::slice::from_ref(&whole), &[], UNION),
+            Err(MORE)
+        );
+        assert_eq!(
+            found(&of, std::slice::from_ref(&whole), &[hole()], UNION),
+            Ok(())
+        );
         // A facet lost, a block, and all of it.
         let corner = vec![[0., 0.], [12., 0.], [12., 12.], [4., 12.], [0., 8.]];
         assert_eq!(found(&of, &[corner, hole()], &[], UNION), Err(MISSING));

@@ -539,7 +539,9 @@ def _turn_meets(setup, config, written, executable):
         return 0, 0
     stretches = _stretches(written.setups[0])
     lines, checked = _cut_records(*_records(written.chunks[0]), {s.first_change for s in stretches[1:]})[0]
-    cut = next((k for k, c in enumerate(checked) if (c['motion'] or {}).get('kind', 'rapid') not in _OVER), len(checked))
+    cut = next(
+        (k for k, c in enumerate(checked) if (c['motion'] or {}).get('kind', 'rapid') not in _OVER), len(checked)
+    )
     checked = checked[: min(cut + 1, 64)]
     last = max((c['line_interval'][1] for c in checked), default=0)
     data = json.dumps(dict(lines=[n for n in lines if n['number'] <= last], checked=checked), allow_nan=False)
