@@ -567,8 +567,12 @@ class IndexedJob(unittest.TestCase):
         first = replace(made.setups[0], index_position_mm=(-5, 0, 100))
         opened = replace(made, setups=(first, *made.setups[1:]))
         lines = opened.post_program(machine=machine, accept={"unchecked_machine"}).text.splitlines()
-        self.assertEqual(lines[lines.index("T1") - 4 : lines.index("T1")], ["G53 G0 Z100", "G53 G0 X-5 Y0", "G0 A0", "G54"])
-        self.assertEqual([w for line in lines for w in line.split() if w.startswith("A")], ["A0", "A90", "A180", "A270"])
+        self.assertEqual(
+            lines[lines.index("T1") - 4 : lines.index("T1")], ["G53 G0 Z100", "G53 G0 X-5 Y0", "G0 A0", "G54"]
+        )
+        self.assertEqual(
+            [w for line in lines for w in line.split() if w.startswith("A")], ["A0", "A90", "A180", "A270"]
+        )
         # Another machine than the one the setups were planned for.
         with self.assertRaisesRegex(ValueError, "Machine.kinematics"):
             made.post_program(machine=replace(machine, kinematics=table((0, 360)).kinematics))

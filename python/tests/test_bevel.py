@@ -185,7 +185,9 @@ class BevelJob(unittest.TestCase):
     def test_a_body_starts_where_its_nozzle_ends(self):
         """A 60 mm body on a 10 mm nozzle, leaning 30 degrees: the body's low side is the nearest to the sheet. It stands the
         nozzle's whole length up the beam, so (1 + 30 sin 30) / cos 30 - 10 = 8.475 mm of nozzle height is the least that keeps 1 mm."""
-        wide = camlib.Torch("torch", kerf_width=1.5, nozzle_diameter=3, nozzle_length=10, body_diameter=60, body_length=120)
+        wide = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=3, nozzle_length=10, body_diameter=60, body_length=120
+        )
         self.assertEqual((wide.stickout_mm, wide.gauge_length_mm), (10, 130))
         self.assertEqual([(h.z_min_mm, h.z_max_mm) for h in wide.holders], [(10, 130)])
         with self.assertRaisesRegex(SimulationError, "torch_clearance_mm 1.*raise cut_height_mm by at least 0.00[56]"):
