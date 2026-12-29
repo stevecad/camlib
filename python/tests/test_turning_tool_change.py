@@ -861,8 +861,8 @@ class LatheToolChangeAtAPlaceOfItsOwnTest(unittest.TestCase):
                     rapids = [ways[i + 1] for i in back]
                     got = [w for w in moves if w[1] != w[2] and not any(w is rapid for rapid in rapids)]
                     self.assertEqual(len(got), len(ends), module.__name__)
-                    for (tool, _, to, _), (number, r, z) in zip(got, ends):
-                        self.assertEqual(tool, number)
+                    for (name, _, to, _), (number, r, z) in zip(got, ends):
+                        self.assertEqual(name, number)
                         self.assertLess(math.dist(to, (r, z)), 0.0011)
 
     def test_what_is_not_clear_on_the_way_is_refused_before_any_program(self):
