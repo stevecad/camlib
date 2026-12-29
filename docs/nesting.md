@@ -16,7 +16,8 @@ import camlib
 from camlib.planar import Boundary, Component, PlanarRegion
 
 sheet = PlanarRegion("sheet", (Component(Boundary.polygon(((0, 0), (1250, 0), (1250, 625), (0, 625)))),))
-torch = camlib.Torch("torch", kerf_width=1.5)
+torch = camlib.Torch("torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20,
+                     body_diameter=30, body_length=150)  # your torch's drawing
 cut = camlib.ThermalCut("plasma", torch, None, feed_mm_min=2500, cut_height_mm=1.5,
                         lead_in=camlib.Lead(length_mm=2, radius_mm=3),
                         lead_out=camlib.Lead(length_mm=1, radius_mm=2),

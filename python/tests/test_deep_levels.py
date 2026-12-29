@@ -331,7 +331,9 @@ def turned_run(deg, tool, ops, *before):
     frame = tilted(deg)
     # Over the highest corner of the stock's box, wherever that is in the setup.
     high = 30 if deg in (0, 90) else 60
-    cutter = camlib.EndMill("f16", diameter=16, flute_length=40, overall_length=120, shank_diameter=16)
+    cutter = camlib.EndMill(
+        "f16", diameter=16, flute_length=40, overall_length=120, shank_diameter=16, center_cutting=True
+    )
     big = camlib.ToolAssembly("d16", cutter, 60, 100, (camlib.HolderSection(60, 100, 20, 20),))
     cutting = dict(CUTTING, tool_number=2, length_register=2)
     face = camlib.Facing("face", big, TOP, 8, 8, high + 20, plunge_mm_min=300, **cutting)

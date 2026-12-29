@@ -10,7 +10,8 @@ WinCNC's own plasma posts (SheetCAM "WinCNC Plasma THC", Fusion
 ```python
 import wincnc_plasma_post as w
 
-torch = camlib.Torch("torch", kerf_width=1.5)
+torch = camlib.Torch("torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20,
+                     body_diameter=30, body_length=150)  # your torch's drawing
 # camlib assumes nothing about the machine: declare it.
 declared = dict(
     output_units="mm",

@@ -81,13 +81,13 @@ def tools():
     return (ToolSetting.for_tool(MILL, number=1, length_register=1, position_after_mm=START),)
 
 
-def on_linuxcnc(codes=OUTPUT, **change):
+def on_linuxcnc(codes=OUTPUT, wrapped=False, **change):
     values = {**SETTINGS, 'tool_change_position_mode': 'preserve_tip', **change}
     return linuxcnc.define_machine(
         'Mill with a table',
         tools(),
         table(clamp_codes=codes).kinematics,
-        words(wrapped=(False,)),
+        words(wrapped=(wrapped,)),
         rotary_setup=RotarySetup(start_rotary_deg=(0,)),
         **values,
     )
@@ -553,6 +553,39 @@ class OneAnswer(unittest.TestCase):
                 self.assertEqual(before.seek(cursor).completed, after.seek(cursor).completed)
                 self.assertEqual((before.motion, before.posting), (after.motion, after.posting))
 
+    def test_the_next_side_is_the_nearest_turn_from_where_the_cut_wound_the_table(self):
+        """The rings wind the table on by turns. The next side is taken from there, and not by unwinding them."""
+        rings = self.job()
+        around = replace(
+            rings.setups[0],
+            id='face',
+            operations=(slot(),),
+            frame=FACES[1],
+            index_position_mm=(20, 0, 150),
+        )
+        both = replace(rings, setups=(*rings.setups, around))
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped):
+                machine = replace(on_linuxcnc(codes=None, wrapped=wrapped), kinematics=self.kinematics)
+                done = both.post_program(machine=machine, executable=engine(), accept={'unchecked_machine'})
+                at, cut, turned = 0.0, 0.0, 0.0
+                for line in done.text.splitlines():
+                    for sign, value in re.findall(r'\bA(-?)([\d.]+)', line):
+                        end = float(value)
+                        if not wrapped:
+                            end = -end if sign else end
+                        else:  # LinuxCNC's own reading: within the turn it stands in, the way the sign says.
+                            end += 360 * math.floor(at / 360)
+                            end += 360 * ((not sign and end < at - 1e-6) - (bool(sign) and end > at + 1e-6))
+                        turned += abs(end - at)
+                        at = end
+                    if line.startswith('G1') and ' A' in line:
+                        cut, turned = at, 0.0
+                self.assertGreater(abs(cut), 359.9)
+                self.assertAlmostEqual(math.remainder(at - 90, 360), 0, places=3)
+                self.assertGreater(turned, 0)
+                self.assertLess(turned, 180.1)
+
     def test_a_run_made_again_is_stopped_by_what_stopped_it_before(self):
         machine = replace(
             on_linuxcnc(codes=None),
@@ -601,7 +634,7 @@ class CompoundAngles(unittest.TestCase):
     )
     drill = camlib.ToolAssembly(
         'mill4',
-        camlib.EndMill('em4', diameter=4, flute_length=20, overall_length=60),
+        camlib.EndMill('em4', diameter=4, flute_length=20, overall_length=60, shank_diameter=4, center_cutting=True),
         stickout_mm=40,
         gauge_length_mm=70,
         holders=(camlib.HolderSection(40, 70, 6, 6),),

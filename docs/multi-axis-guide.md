@@ -137,7 +137,7 @@ zero is and, by its z, which way is up. The job solves the angles.
 ```python
 mill = camlib.ToolAssembly(
     "mill6",
-    camlib.EndMill("em6", diameter=6, flute_length=20, overall_length=60),
+    camlib.EndMill("em6", diameter=6, flute_length=20, overall_length=60, shank_diameter=6, center_cutting=True),
     stickout_mm=40,
     gauge_length_mm=70,
     holders=(camlib.HolderSection(40, 70, 8, 8),),
@@ -331,7 +331,7 @@ the cut may leave it: a straight cutter cannot lie on a wall that twists.
 ```python
 side_mill = camlib.ToolAssembly(
     "mill8",
-    camlib.EndMill("em8", diameter=8, flute_length=20, overall_length=70),
+    camlib.EndMill("em8", diameter=8, flute_length=20, overall_length=70, shank_diameter=8, center_cutting=True),
     40,
     80,
     (camlib.HolderSection(40, 80, 12, 12),),
@@ -392,7 +392,7 @@ Give the faces to finish, the contact path and which way the tool leans.
 ```python
 ball = camlib.ToolAssembly(
     "ball6",
-    camlib.BallEndMill("ball", diameter=6, flute_length=14, overall_length=75),
+    camlib.BallEndMill("ball", diameter=6, flute_length=14, overall_length=75, shank_diameter=6),
     45,
     90,
     (camlib.HolderSection(45, 90, 14, 14),),

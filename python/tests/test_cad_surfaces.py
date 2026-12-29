@@ -203,7 +203,7 @@ class ParametricCadTest(unittest.TestCase):
 
         tool = ToolAssembly(
             'ball',
-            BallEndMill('bit', diameter=3, flute_length=20, overall_length=40),
+            BallEndMill('bit', diameter=3, flute_length=20, overall_length=40, shank_diameter=3),
             25,
             50,
             (HolderSection(25, 50, 4, 4),),

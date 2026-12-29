@@ -536,7 +536,14 @@ class WatertightCadMeshTest(unittest.TestCase):
                 box = shape.BoundingBox()
                 tool = ToolAssembly(
                     "em",
-                    EndMill("em", diameter=diameter, flute_length=40, overall_length=70),
+                    EndMill(
+                        "em",
+                        diameter=diameter,
+                        flute_length=40,
+                        overall_length=70,
+                        shank_diameter=diameter,
+                        center_cutting=True,
+                    ),
                     50,
                     80,
                     (HolderSection(50, 80, 10, 10),),

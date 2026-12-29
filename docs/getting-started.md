@@ -33,7 +33,7 @@ from camlib.verification import StockContactOptions, StreamChecks
 # 1. Tool: a 6 mm flat end mill, 30 mm out of the holder.
 mill = ToolAssembly(
     "mill6",
-    EndMill("em6", diameter=6, flute_length=20, overall_length=60),
+    EndMill("em6", diameter=6, flute_length=20, overall_length=60, shank_diameter=6, center_cutting=True),
     stickout_mm=30, gauge_length_mm=70,
     holders=(HolderSection(z_min_mm=30, z_max_mm=70, radius_min_mm=10, radius_max_mm=10),),
 )
@@ -180,7 +180,7 @@ machine does when its `M6` is not configured to move (see
 from camlib import Drill, Drilling, ToolChangeTable
 
 drill = ToolAssembly("drill5", Drill("drill5", diameter=5, point_angle=118,
-                     flute_length=20, overall_length=60), 40, 80,
+                     flute_length=20, overall_length=60, shank_diameter=5), 40, 80,
                      (HolderSection(40, 80, 10, 10),))
 holes = Drilling("holes", drill, ((10, 10), (30, 20)), 4.0, 15,
                  feed_mm_min=150, retract_feed_mm_min=600, spindle_rpm=6000,

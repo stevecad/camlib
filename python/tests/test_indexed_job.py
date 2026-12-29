@@ -26,7 +26,7 @@ START = (-5, 0, 30)
 BAR = camlib.DexelStockSpec((0, -20, -20), (40, 20, 20), cell_size_mm=0.5)
 MILL = camlib.ToolAssembly(
     "mill6",
-    camlib.EndMill("em6", diameter=6, flute_length=20, overall_length=60),
+    camlib.EndMill("em6", diameter=6, flute_length=20, overall_length=60, shank_diameter=6, center_cutting=True),
     stickout_mm=40,
     gauge_length_mm=70,
     holders=(camlib.HolderSection(40, 70, 8, 8),),
@@ -350,7 +350,7 @@ class IndexedJob(unittest.TestCase):
         def drilling(k, setup):
             drill = camlib.ToolAssembly(
                 "drill6",
-                camlib.Drill("d6", diameter=6, point_angle=118, flute_length=30, overall_length=60),
+                camlib.Drill("d6", diameter=6, point_angle=118, flute_length=30, overall_length=60, shank_diameter=6),
                 stickout_mm=40,
                 gauge_length_mm=70,
                 holders=(camlib.HolderSection(40, 70, 8, 8),),

@@ -28,7 +28,11 @@ BOSS = (15.0, 15.0, 25.0, 25.0)  # x0, y0, x1, y1 of the part's boss
 
 def tool():
     return ToolAssembly(
-        't1', EndMill('em4', diameter=4, flute_length=20, overall_length=50), 30, 60, (HolderSection(30, 60, 6, 6),)
+        't1',
+        EndMill('em4', diameter=4, flute_length=20, overall_length=50, shank_diameter=4, center_cutting=True),
+        30,
+        60,
+        (HolderSection(30, 60, 6, 6),),
     )
 
 
@@ -192,7 +196,7 @@ class WaterlineCuttingSense(unittest.TestCase):
         cls.mesh = export_surface_mesh(part, source=dict(model='boss and cavity', revision='1'))
         cls.tool = ToolAssembly(
             't1',
-            BallEndMill('b4', diameter=4, flute_length=20, overall_length=50),
+            BallEndMill('b4', diameter=4, flute_length=20, overall_length=50, shank_diameter=4),
             30,
             60,
             (HolderSection(30, 60, 6, 6),),

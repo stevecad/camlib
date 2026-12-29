@@ -364,7 +364,9 @@ class LinuxCNCInterpreterTest(unittest.TestCase):
         from camlib.post import ToolSetting
 
         post = example("qtplasmac_post")
-        torch = camlib.Torch("torch", kerf_width=1.5)
+        torch = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         job = job(torch) if job else thermal.job(torch, **cut)
         header = job.compile().setup("sheet").program_header()
         machine = post.define_machine(

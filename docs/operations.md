@@ -4784,7 +4784,9 @@ regeneration cache on a shared stock.
 Required: `parts` (a `PlanarRegion`: each component is a part to keep, with its
 holes), `feed_mm_min`, `cut_height_mm`, and a beam tool:
 `camlib.Torch(id, kerf_width=...)` or `camlib.LaserHead(id, kerf_width=...)`
-(the kerf is the beam's diameter; the nozzle and body are collision geometry).
+(the kerf is the beam's diameter; the nozzle and body are collision geometry,
+which the caller states: `nozzle_diameter`, `nozzle_length` from the tip up to
+where the body starts, `body_diameter`, `body_length` from there to the mount).
 The setup's stock is the sheet (its top and thickness).
 
 `parts` can come from [`camlib.Nest`](nesting.md), which places copies of
@@ -4792,7 +4794,8 @@ parts on a sheet with declared spacing, margin and rotations and proves the
 layout.
 
 ```python
-torch = camlib.Torch("torch", kerf_width=1.5)
+torch = camlib.Torch("torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20,
+                     body_diameter=30, body_length=150)  # your torch's drawing
 cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=1.5,
                         lead_in=camlib.Lead(length_mm=2, radius_mm=3),
                         lead_out=camlib.Lead(length_mm=1, radius_mm=2),
@@ -5331,6 +5334,7 @@ any head:
 
 ```python
 head = camlib.LaserHead("laser", kerf_width=0.2,
+                        nozzle_diameter=3, nozzle_length=15, body_diameter=25, body_length=80,
                         power_range_percent=(5, 100),    # the least power the source stays lit at, the most
                         feed_range_mm_min=(200, 12000))  # what the table follows
 cut = camlib.ThermalCut("laser", head, parts, 6000, 1, pierce_delay_s=0, power_percent=80,
@@ -5648,7 +5652,8 @@ camlib has no fonts: text arrives as its strokes), and the marking values of
 this machine and material. None of them has a default.
 
 ```python
-torch = camlib.Torch("torch", kerf_width=1.5)
+torch = camlib.Torch("torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20,
+                     body_diameter=30, body_length=150)  # your torch's drawing
 seven = camlib.TracePath((26, 92), (camlib.TraceLine((34, 92)), camlib.TraceLine((29, 80))))
 mark = camlib.ThermalMark("numbers", torch, parts, (seven,), feed_mm_min=4000, mark_height_mm=2.5,
                           power_percent=100, mark_width_mm=0.8, tool_number=1, length_register=1)
@@ -7510,7 +7515,7 @@ work planes waits for #2 and #5.
 `BarrelMill(diameter=, flank_radius=, corner_radius=, widest_height=None)` and
 `TaperedBallEndMill(ball_diameter=, taper_angle=, diameter=None)`
 ([below](#barrel-and-tapered-ball-cutters)),
-`Drill(point_angle=118)`, `ChamferMill(angle=90, tip_diameter=0)`,
+`Drill(point_angle=)`, `ChamferMill(angle=, tip_diameter=)`,
 `ThreadMill(diameter=, tooth_height=, neck_diameter=, neck_length=)`,
 `Tap(drill_diameter=, thread_length=, shank_diameter=)`,
 `TSlotCutter(diameter=, width=, neck_diameter=, neck_length=)` and
@@ -7518,14 +7523,16 @@ work planes waits for #2 and #5.
 `LollipopCutter(diameter=, neck_diameter=, neck_length=, cutting_length=None)`
 (a sphere on a neck), `DovetailCutter(diameter=, angle=, cutting_length=)`
 (widest at the tip, the flank `angle` degrees from the tip face),
-`BoringBar(diameter=, bar_diameter=, reach=, insert_length=1)`,
-`Torch(kerf_width=, nozzle_diameter=6, body_diameter=30)` and
-`LaserHead(kerf_width=, nozzle_diameter=3, body_diameter=25,
-power_range_percent=, feed_range_mm_min=)` and
+`BoringBar(diameter=, bar_diameter=, reach=, insert_length=)`,
+`Torch(kerf_width=, nozzle_diameter=, nozzle_length=, body_diameter=,
+body_length=)` and `LaserHead` (the same, and
+`power_range_percent=`, `feed_range_mm_min=`) and
 `ProbeTool(ball_diameter=, stem_diameter=, stylus_length=, body_diameter=,
 body_length=)` (complete assemblies). The cutter helpers take
-`diameter`, `flute_length`, `overall_length` and optional `shank_diameter`,
-`flutes`, `center_cutting`, `material`, `name`; `neck=Neck(diameter, length)`
+`diameter`, `flute_length`, `overall_length`, `shank_diameter` and
+`center_cutting` (a ball end mill and a drill cut at their centre unless told
+otherwise), and optional `flutes`, `material`, `name`. Nothing the checks go by
+is assumed: what a tool leaves unsaid is refused by name; `neck=Neck(diameter, length)`
 models a reduced neck above the flutes. A
 `ToolAssembly(id, cutter, stickout_mm, gauge_length_mm, holders)` adds how far
 the tool sticks out of the holder, the gauge length (spindle gauge line to tip,
