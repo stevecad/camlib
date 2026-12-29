@@ -689,7 +689,13 @@ fn group_loops(
     Ok(components)
 }
 
-/// Why an offset was not made.
+/// How much finer the arc kernel is told to tell points apart when its first
+/// result was off (`PreparedRegion::offset_again`).
+const FINER: f64 = 32.;
+const BOOLEAN_AGAIN_FINER: &str =
+    "the first boolean was not where it belongs and was made again with a finer joining distance";
+
+/// Why an offset or a boolean was not made.
 struct NotMade {
     why: String,
     /// It was made and is off; else it is no region.
@@ -992,7 +998,6 @@ impl PreparedRegion {
         error: f64,
         first: NotMade,
     ) -> Result<PreparedConstruction, String> {
-        const FINER: f64 = 32.;
         let second = match self.offset_arcs(from, delta_mm, self.epsilon / FINER, error) {
             Ok(mut made) => {
                 made.report.diagnostics.push(
@@ -1155,49 +1160,147 @@ impl PreparedRegion {
             // actual arcs is the reason to choose this simple-loop backend.
             && (self.linear_components.is_none() || other.linear_components.is_none());
         if simple {
-            let a = &self.shape.ccw_plines[0].polyline;
-            let b = boundary_to_polyline(
-                &other.definition.components[0].outer,
-                self.origin,
-                self.epsilon,
-            )?;
-            let op = match operation {
-                Boolean::Union => BooleanOp::Or,
-                Boolean::Intersection => BooleanOp::And,
-                Boolean::Difference => BooleanOp::Not,
-                Boolean::Xor => BooleanOp::Xor,
+            return match self.boolean_arcs(other, operation, self.epsilon, error) {
+                Ok(made) => Ok(made),
+                Err(first) => self.boolean_again(other, operation, error, first),
             };
-            let result = a.boolean_opt(
-                &b,
-                op,
-                &PlineBooleanOptions {
-                    pos_equal_eps: self.epsilon,
-                    ..Default::default()
-                },
-            );
-            if matches!(result.result_info, BooleanResultInfo::InvalidInput) {
-                return Err("arc boolean backend rejected operands".into());
-            }
-            let components = group_loops(
-                result.pos_plines.into_iter().map(|p| p.pline).collect(),
-                result.neg_plines.into_iter().map(|p| p.pline).collect(),
-                self.origin,
-            )?;
-            let mut output =
-                self.finish(components, "cavalier_contours_0.9.0", error, None, 0., 0.)?;
-            output
-                .report
-                .operand_sources
-                .push(other.definition.source.clone());
-            return Ok(output);
         }
         if matches!(operation, Boolean::Difference)
             && (self.linear_components.is_none() || other.linear_components.is_none())
-            && let Some(output) = difference::analytic(self, other, error)
         {
-            return Ok(output);
+            let mut first = None;
+            for epsilon in [self.epsilon, self.epsilon / FINER] {
+                let Some(mut made) = difference::analytic(self, other, error, epsilon) else {
+                    break;
+                };
+                match self.check_boolean(other, operation, &made) {
+                    Ok(()) if first.is_none() => return Ok(made),
+                    Ok(()) => {
+                        made.report.diagnostics.push(BOOLEAN_AGAIN_FINER.into());
+                        return Ok(made);
+                    }
+                    Err(off) => first = first.or(Some(off)),
+                }
+            }
+            if let Some(first) = first {
+                return self
+                    .boolean_chords(other, operation, error)
+                    .map_err(|_| first.why);
+            }
         }
         self.integer_boolean_prepared(other, operation, error)
+    }
+    /// The arc kernel's boolean of two regions of one loop each, measured.
+    /// `epsilon_mm`: how near two points are one to it.
+    fn boolean_arcs(
+        &self,
+        other: &PreparedRegion,
+        operation: Boolean,
+        epsilon_mm: f64,
+        error: f64,
+    ) -> Result<PreparedConstruction, NotMade> {
+        let not_made = |why: String| NotMade { why, off: false };
+        let a = &self.shape.ccw_plines[0].polyline;
+        let b = boundary_to_polyline(
+            &other.definition.components[0].outer,
+            self.origin,
+            self.epsilon,
+        )
+        .map_err(not_made)?;
+        let op = match operation {
+            Boolean::Union => BooleanOp::Or,
+            Boolean::Intersection => BooleanOp::And,
+            Boolean::Difference => BooleanOp::Not,
+            Boolean::Xor => BooleanOp::Xor,
+        };
+        let result = a.boolean_opt(
+            &b,
+            op,
+            &PlineBooleanOptions {
+                pos_equal_eps: epsilon_mm,
+                ..Default::default()
+            },
+        );
+        if matches!(result.result_info, BooleanResultInfo::InvalidInput) {
+            return Err(not_made("arc boolean backend rejected operands".into()));
+        }
+        // A hole of nothing is no part of any of them: that is off.
+        let components = group_loops(
+            result.pos_plines.into_iter().map(|p| p.pline).collect(),
+            result.neg_plines.into_iter().map(|p| p.pline).collect(),
+            self.origin,
+        )
+        .map_err(|why| NotMade { why, off: true })?;
+        let mut made = self
+            .finish(components, "cavalier_contours_0.9.0", error, None, 0., 0.)
+            .map_err(not_made)?;
+        made.report
+            .operand_sources
+            .push(other.definition.source.clone());
+        self.check_boolean(other, operation, &made)?;
+        Ok(made)
+    }
+    /// The boolean where the kernel's first was off, or no region: made again
+    /// as an offset is (`offset_again`).
+    fn boolean_again(
+        &self,
+        other: &PreparedRegion,
+        operation: Boolean,
+        error: f64,
+        first: NotMade,
+    ) -> Result<PreparedConstruction, String> {
+        let second = match self.boolean_arcs(other, operation, self.epsilon / FINER, error) {
+            Ok(mut made) => {
+                made.report.diagnostics.push(BOOLEAN_AGAIN_FINER.into());
+                return Ok(made);
+            }
+            Err(second) => second,
+        };
+        if !first.off && !second.off {
+            return Err(first.why);
+        }
+        self.boolean_chords(other, operation, error)
+            .map_err(|_| first.why)
+    }
+    /// The integer kernel's boolean, of chords, measured: where the arc
+    /// kernel's was off.
+    fn boolean_chords(
+        &self,
+        other: &PreparedRegion,
+        operation: Boolean,
+        error: f64,
+    ) -> Result<PreparedConstruction, NotMade> {
+        let mut made = self
+            .integer_boolean_prepared(other, operation, error)
+            .map_err(|why| NotMade { why, off: false })?;
+        self.check_boolean(other, operation, &made)?;
+        made.report.diagnostics.push(
+            "the first boolean was not where it belongs and was made again from chords: it has no arcs".into(),
+        );
+        Ok(made)
+    }
+    /// The arc kernel's word is not taken for a boolean either: it is measured
+    /// against its operands (`offset::check::combined`).
+    fn check_boolean(
+        &self,
+        other: &PreparedRegion,
+        operation: Boolean,
+        made: &PreparedConstruction,
+    ) -> Result<(), NotMade> {
+        #[cfg(feature = "profile-planning")]
+        let _profile = crate::planning_profile::span("planar.check_boolean");
+        offset::check::combined::check(
+            [&self.definition.components, &other.definition.components],
+            operation,
+            &made.region.definition.components,
+            self.options.tolerance_mm + made.report.normalization_error_mm,
+        )
+        .map_err(|miss| NotMade {
+            why: format!(
+                "the {operation:?} of two outlines is not where it belongs, and was not used: {miss}"
+            ),
+            off: true,
+        })
     }
     /// This region less what a disc sweeps along each chain: `(points,
     /// radius_mm)`, a polyline of straight segments (closed when its last
