@@ -1100,6 +1100,14 @@ impl WrapPlan {
             MoveKind::Air => (MoveKind::Link, m.feed_mm_min),
             kind => (kind, m.feed_mm_min),
         };
+        // From above the work (where a tool change left the tool, say) it is a
+        // rapid as far as a rapid comes down over the stock, and only the rest
+        // is fed.
+        let near = self.op.work.feed_z().max(top);
+        if m.kind == MoveKind::Rapid && kind == MoveKind::Plunge && start[2] > near {
+            let place = self.station([start[0], start[1], near]);
+            self.gathered.push((place, MoveKind::Rapid, None));
+        }
         let curve = m.curve.prepare(self.op.tolerance_mm.min(0.1))?;
         let reach = self.assembly.cutter.diameter_mm / 2.;
         let bounds = curve.bounds();

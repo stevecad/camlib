@@ -961,12 +961,16 @@ fn a_groove_round_the_bar_and_a_pocket_have_their_targets() {
 /// A round bar as tri-dexel stock: per ray, what is certainly in it and what
 /// may be, from the nearest and the farthest point of the ray's cell.
 fn bar(length: f64, radius: f64, cell: f64) -> DexelStock {
+    bar_in(length, radius, radius, cell)
+}
+/// The same bar in the middle of a box that reaches `out` from its axis.
+fn bar_in(length: f64, radius: f64, out: f64, cell: f64) -> DexelStock {
     let spec = DexelStockSpec {
         version: 1,
         units: "mm".into(),
         model: DexelModel::TriDexel,
-        min_mm: [0., -radius, -radius],
-        max_mm: [length, radius, radius],
+        min_mm: [0., -out, -out],
+        max_mm: [length, out, out],
         cell_size_mm: cell,
         max_rays: 1_000_000,
         max_intervals: 10_000_000,
@@ -1540,4 +1544,54 @@ fn the_solid_stock_decides_where_the_plan_thinks_material_is() {
     assert!(count > 4);
     let report = serde_json::to_value(plan.report()).unwrap();
     assert_eq!(report["stock_read"], json!(true));
+}
+
+#[test]
+fn a_tool_comes_down_at_rapid_to_the_work_other_cuts_have_cleared() {
+    // A bar of 20 turned down to 15, and a pocket drawn on the 20 that goes to
+    // 12: the plan runs down through the cleared column in one rapid, which
+    // round the bar is fed below the stock's top. The 20 mm above that, from
+    // where a tool change leaves the tool, are air at rapid.
+    let mill = tool(CutterShape::Flat, 4.);
+    let region = polygon(&[&[[3., -6.], [15., -6.], [15., 6.], [3., 6.]]]);
+    let mut work = pocket(region, -8.);
+    for (key, value) in [
+        ("kind", json!("adaptive_pocket")),
+        ("stepdown_mm", json!(3.)),
+        ("stepover_mm", json!(0.8)),
+        ("max_engagement_deg", json!(90.)),
+        ("rapid_descent_clearance_mm", json!(1.)),
+        ("feed_z_mm", json!(2.)),
+    ] {
+        work.as_object_mut().unwrap().insert(key.into(), value);
+    }
+    let stock = bar_in(18., 15., R, 0.5);
+    let view = stock.view().clone();
+    let mut plan = OperationPlan::prepare_with_stock(
+        Operation::Wrap(wrap(work, parallel())),
+        &mill,
+        &view,
+        [9., 0., 40.],
+        1,
+        &NEVER,
+    )
+    .unwrap();
+    plan.read_solid(&stock, &WorkFrame::identity(), &NEVER)
+        .unwrap();
+    let out = |p: Vec3| p[1].hypot(p[2]);
+    let mut fed = 0;
+    let mut down = vec![];
+    while let Some(m) = plan.next_motion_with_stock(&view, &NEVER).unwrap() {
+        let (from, to) = (out(m.curve.start()), out(m.curve.end()));
+        if m.feed_mm_min.is_some() {
+            fed += 1;
+            assert!(from.max(to) <= R + 2. + 1e-6, "fed from {from} to {to}");
+        } else if to < from - 1e-6 {
+            down.push(to);
+        }
+    }
+    assert!(fed > 20);
+    // Never lower than where a rapid comes down to.
+    assert!((down[0] - (R + 2.)).abs() < 1e-6, "{down:?}");
+    assert!(down.iter().all(|r| *r >= R + 2. - 1e-6), "{down:?}");
 }
