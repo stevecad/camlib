@@ -526,6 +526,64 @@ class _MachineReplay:
         return json.loads(self._session.incomplete(self._stopped))
 
 
+def _turn_meets(setup, config, written, executable):
+    """What the program meets as it is run again, by its opening blocks: how many things from the angles it ends at, and
+    how many of them because it turns back, which it would not from the angles it began at."""
+    from .simulation import Simulation
+
+    definition, ends = written.chunks[0][0].data['definition'], written.ends
+    if ends is None or None in ends['machine_mm']:
+        return 0, 0
+    began = ends['start_deg']
+    if all(abs(a - b) <= 1e-9 for a, b in zip(ends['rotary_deg'], began)):
+        return 0, 0
+    stretches = _stretches(written.setups[0])
+    lines, checked = _cut_records(*_records(written.chunks[0]), {s.first_change for s in stretches[1:]})[0]
+    cut = next((k for k, c in enumerate(checked) if (c['motion'] or {}).get('kind', 'rapid') not in _OVER), len(checked))
+    checked = checked[: min(cut + 1, 64)]
+    last = max((c['line_interval'][1] for c in checked), default=0)
+    data = json.dumps(dict(lines=[n for n in lines if n['number'] <= last], checked=checked), allow_nan=False)
+    checks = dict(config.get('verification') or dict(scene=None), material=[], solid=None)
+    checks['stock_contact'] = checks.get('stock_contact') or _plain(_contact_options())
+    options = {k: config[k] for k in ('stock', 'revision', 'sweep', 'indexed')}
+    if stretches[0].moves:
+        axis = _start_axis(setup, stretches[0].moves[0])
+        if axis is not None:
+            options['indexed'] = dict(config['indexed'], start_axis=axis)
+    with Simulation(
+        tools=_joined(config['tools']),
+        initial_position_mm=stretches[0].start,
+        verification=checks,
+        tool_change=stretches[0].tool_change,
+        executable=executable,
+        **options,
+    ) as sim:
+        manifest = sim.manifest_frame.payload.tobytes().decode()
+
+    def met(angles):
+        session = native.MachineCrashSession(
+            json.dumps(definition['machine']['crash_model'], allow_nan=False), manifest, json.dumps(definition)
+        )
+        avoid = _first_avoid(config)
+        if avoid:
+            session.keep_off(json.dumps(avoid, allow_nan=False))
+        session.push(data)
+        rotary = [math.radians(v) for v in angles] + [0.0] * (2 - len(angles))
+        found = json.loads(session.opens_again(list(ends['machine_mm']), rotary, ends['tool']))
+        return {(f['kind'], *sorted(f['bodies'])) for f in found}
+
+    try:
+        found = met(ends['rotary_deg'])
+        return len(found), len(found - met(began)) if found else 0
+    except ValueError:
+        # What stops the check of the opening stops that of the program, which says it.
+        return 0, 0
+
+
+# The moves that come before a program's first cut.
+_OVER = ('rapid', 'shift', 'retract')
+
+
 def _planning_verification(config):
     """Checks the planning Simulation in Setup.post still needs on its manifest.
 
@@ -1457,13 +1515,20 @@ class Job:
         if rotary is not None and rotary.index_position_mm is not None:
             opens = setup._starts_at_index(machine.kinematics, rotary.index_position_mm)
             rows[0] = setup, program, replace(rotary, goes_to_index=opens), config
-        written = post_setups(
-            [(program, rotary) for _, program, rotary, _ in rows],
-            machine,
-            lowering=lowering,
-            **({} if post is None else dict(post=post)),
-            **({} if decoder is None else dict(decoder=decoder)),
-        )
+
+        def write(opening=None):
+            pairs = [(program, rotary) for _, program, rotary, _ in rows]
+            if opening is not None:
+                pairs[0] = pairs[0][0], replace(pairs[0][1], opening=opening)
+            return post_setups(
+                pairs,
+                machine,
+                lowering=lowering,
+                **({} if post is None else dict(post=post)),
+                **({} if decoder is None else dict(decoder=decoder)),
+            )
+
+        written = self._opened(rows[0], write, machine, executable)
         results, checked = self._replay(
             [(setup, config) for setup, _, _, config in rows], written, executable, on_replay, machine.rapid_mm_min
         )
@@ -1495,6 +1560,35 @@ class Job:
             adjustments=adjustments,
             premises=tuple(written.report["premises"]),
         )
+
+    @staticmethod
+    def _opened(row, write, machine, executable):
+        """The program with its rotary joints named where the turn a second run makes there, from the angles the program
+        ends at, is shown clear of the machine and of the new blank (``RotarySetup.opening``): at the first setup's index
+        position, else at the top of Z over it, else where the tool change takes the spindle. Where a second run meets
+        something at each of them, the first where that is not the turn's doing is taken, and the check of the program
+        says it. Where it is the turn's at every one, the program names no joint it does not turn, and says what it
+        rests on. The whole second run is checked with the program (``machine::Session::finish``)."""
+        setup, _, rotary, config = row
+        written = write()
+        if machine.crash_model is None or rotary is None or rotary.opening is not None:
+            return written
+        places, index = [], rotary.index_position_mm
+        if index is not None and machine.crash_model.axes[2].max_mm > index[2] + 1e-6:
+            places.append('top')
+        ends = written.ends
+        if machine.tool_change_position_mode in ('table', 'z_home') and ends and ends['start_deg'] == ends['opens_deg']:
+            places.append('tool_change')
+        apart = None
+        for place in (None, *places):
+            if place is not None:
+                written = write(place)
+            found, turning = _turn_meets(setup, config, written, executable)
+            if not found:
+                return written
+            if not turning and apart is None:
+                apart = written
+        return write('none') if apart is None else apart
 
     @staticmethod
     def _replay(rows, written, executable, on_replay=None, rapid_mm_min=None):

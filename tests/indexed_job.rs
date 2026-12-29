@@ -228,6 +228,190 @@ fn close(a: Vec3, b: Vec3) -> bool {
     (0..3).all(|k| (a[k] - b[k]).abs() <= 1e-9)
 }
 
+/// A cube of 40 seen along 45 degrees between X and Z, its top edge at the
+/// setup's zero: its sides fall away from there a mm for each mm, so over the
+/// line of a hole 15 mm down the slope the block starts at Z -15. The drill
+/// reaches 20 mm. A hole to Z -25 is 10 deep there, and 25 under the edge.
+#[test]
+fn a_drill_on_a_slanted_side_starts_from_the_side() {
+    let cube = stock([0.; 3], [40.; 3], 0.5);
+    let s = 0.5f64.sqrt();
+    let frame = WorkFrame {
+        origin_mm: [40., 20., 40.],
+        x: [s, 0., -s],
+        y: [0., 1., 0.],
+        z: [s, 0., s],
+    };
+    let drilled = |retract: Option<f64>, depth: f64, frame: &WorkFrame, at: [f64; 2]| {
+        let mut m = manifest(&cube, frame, [at[0], at[1], 60.], json!([tool("mill4", 4., true)]));
+        m.operations = vec![
+            serde_json::from_value(json!({"kind": "drilling", "id": "hole", "tool": "mill4", "centers_mm": [at],
+                "depth_z_mm": depth, "depth_reference": "tip", "peck_mm": 5., "peck_mode": "full_retract",
+                "retract_z_mm": retract, "chip_break_lift_mm": 0.5, "reentry_clearance_mm": 0.5,
+                "allow_breakthrough_mm": 0., "clearance_z_mm": 50., "feed_mm_min": 200.,
+                "retract_feed_mm_min": 800., "tolerance_mm": 1e-5, "spindle_rpm": 6000., "work_offset": 1,
+                "tool_number": 1, "length_register": 1, "coolant": "off"}))
+            .unwrap(),
+        ];
+        check(&mut m, contact());
+        run(&m)
+    };
+    let ran = drilled(None, -25., &frame, [15., 0.]).unwrap();
+    for c in &ran.checks {
+        assert_eq!(c.motion_status(), Some(Status::Clear), "{c:?}");
+    }
+    let fed: Vec<_> = ran.motions.iter().filter(|m| m.kind == MoveKind::Plunge).collect();
+    // The block under the drill's edge is at -13, the cells round it higher.
+    let start = fed[0].curve.start()[2];
+    assert!((-12. ..=-10.).contains(&start), "it feeds from {start}");
+    // From there in pecks of 5, none of them through the air over the side.
+    assert_eq!(fed.len(), 3);
+    assert_eq!(fed[2].curve.end(), [15., 0., -25.]);
+    // A height that is given is kept, and one over the whole block refused as
+    // it was: 25 mm under its edge is out of the drill's reach.
+    let given = drilled(Some(-9.), -25., &frame, [15., 0.]).unwrap();
+    let first = given.motions.iter().find(|m| m.kind == MoveKind::Plunge);
+    assert_eq!(first.unwrap().curve.start()[2], -9.);
+    let far = drilled(Some(1.), -25., &frame, [15., 0.]).err().unwrap();
+    assert!(far.contains("exceeds the cutting length 20"), "{far}");
+    // Square to the block the drill starts over its top, as ever.
+    let square = WorkFrame {
+        origin_mm: [0., 0., 40.],
+        ..WorkFrame::identity()
+    };
+    let ran = drilled(None, -8., &square, [20., 20.]).unwrap();
+    let first = ran.motions.iter().find(|m| m.kind == MoveKind::Plunge);
+    assert_eq!(first.unwrap().curve.start()[2], 1.);
+}
+
+/// The cube of the drill above and its setup; `ops` after one another, their
+/// common words filled in, each with the tool of its number.
+fn on_the_slope(tools: Value, ops: Vec<Value>) -> Result<Ran, String> {
+    let cube = stock([0.; 3], [40.; 3], 0.25);
+    let s = 0.5f64.sqrt();
+    let frame = frame([40., 20., 40.], [s, 0., -s], [0., 1., 0.], [s, 0., s]);
+    let mut m = manifest(&cube, &frame, [15., 0., 60.], tools);
+    m.operations = (ops.into_iter())
+        .map(|mut op| {
+            let id = op["tool"].clone();
+            let number = 1 + m.tools.iter().position(|t| id == *t.id).unwrap();
+            for (key, value) in json!({"centers_mm": [[15., 0.]], "clearance_z_mm": 50., "feed_mm_min": 300.,
+                "tolerance_mm": 1e-5, "spindle_rpm": 6000., "work_offset": 1, "tool_number": number,
+                "length_register": number, "coolant": "off"})
+            .as_object()
+            .unwrap()
+            {
+                op[key.as_str()] = value.clone();
+            }
+            serde_json::from_value(op).unwrap()
+        })
+        .collect();
+    check(&mut m, contact());
+    let ran = run(&m)?;
+    for c in &ran.checks {
+        assert_eq!(c.motion_status(), Some(Status::Clear), "{c:?}");
+    }
+    Ok(ran)
+}
+fn feeds_from(ran: &Ran, id: &str) -> f64 {
+    let first = |m: &&Motion| m.operation == id && m.kind == MoveKind::Plunge;
+    ran.motions.iter().find(first).unwrap().curve.start()[2]
+}
+fn drilled(id: &str, tool: &str, depth: f64) -> Value {
+    json!({"kind": "drilling", "id": id, "tool": tool, "depth_z_mm": depth, "depth_reference": "tip",
+        "peck_mode": "full_retract", "chip_break_lift_mm": 0.5, "reentry_clearance_mm": 0.5,
+        "allow_breakthrough_mm": 0., "retract_feed_mm_min": 800.})
+}
+fn bored(diameter: f64, floor: f64) -> Value {
+    json!({"kind": "bore", "id": "bore", "tool": "mill4", "diameter_mm": diameter, "floor_z_mm": floor,
+        "stepdown_mm": 4., "radial_allowance_mm": 0., "bottom_allowance_mm": 0., "boundary_tolerance_mm": 0.05,
+        "clockwise": false, "entry_feed_mm_min": 200., "retract_feed_mm_min": 800.})
+}
+
+/// A bore of 12 there: the block stands no higher than Z-9 in it, a cell or
+/// two apart. Its layers of 4 mm start there and not at the block's edge.
+#[test]
+fn a_bore_in_a_slanted_side_is_cut_in_layers_from_the_side() {
+    let tools = || json!([tool("mill4", 4., true)]);
+    let ran = on_the_slope(tools(), vec![bored(12., -27.)]).unwrap();
+    let start = feeds_from(&ran, "bore");
+    assert!((-8. ..=-6.9).contains(&start), "it feeds from {start}");
+    let turns = ran.motions.iter().filter(|m| matches!(m.curve, Curve::Helix { .. }));
+    // (27 - 9) / 4, and not 27 / 4.
+    assert_eq!(turns.count(), 5);
+    let lowest = |m: &Motion| m.curve.end()[2];
+    assert_eq!(ran.motions.iter().map(lowest).fold(0., f64::min), -27.);
+    // A height that is given is kept, and rapids between holes stay over all
+    // of the block.
+    let with = |key: &str| {
+        let mut op = bored(12., -27.);
+        op[key] = json!(-5.);
+        on_the_slope(tools(), vec![op])
+    };
+    assert_eq!(feeds_from(&with("feed_z_mm").unwrap(), "bore"), -5.);
+    let low = with("retract_z_mm").err().unwrap();
+    assert!(low.contains("must be above the stock top"), "{low}");
+}
+
+/// A 5 mm hole reamed to Z-26 and threaded to Z-22: 14 and 11 mm under the
+/// side, within the tools' 20 and 17, and 26 and 22 under the block's edge.
+#[test]
+fn a_reamed_and_threaded_hole_in_a_slanted_side_counts_from_the_side() {
+    let mut mill = tool("thread3", 3., true);
+    mill["cutter"]["cutting_length_mm"] = json!(1.);
+    mill["cutter"]["neck"] = json!({"diameter_mm": 1.2, "length_mm": 16.});
+    let tools = json!([tool("mill4", 4., true), tool("ream5", 5., true), mill]);
+    let reamed = |depth: f64| {
+        json!({"kind": "reaming", "id": "ream", "tool": "ream5", "pilot_diameter_mm": 4., "depth_z_mm": depth,
+            "retract_feed_mm_min": 300.})
+    };
+    let threaded = |bottom: f64| {
+        json!({"kind": "thread_mill", "id": "thread", "tool": "thread3", "internal": true, "diameter_mm": 6.,
+            "start_diameter_mm": 5., "pitch_mm": 0.8, "top_z_mm": -17., "bottom_z_mm": bottom, "plunge_mm_min": 200.})
+    };
+    let hole = drilled("hole", "mill4", -27.);
+    let ran = on_the_slope(tools.clone(), vec![hole.clone(), reamed(-26.), threaded(-22.)]).unwrap();
+    let ream = feeds_from(&ran, "ream");
+    assert!((-11.5..=-10.4).contains(&ream), "it feeds from {ream}");
+    let thread = feeds_from(&ran, "thread");
+    assert!((-11. ..=-9.9).contains(&thread), "it feeds from {thread}");
+    // Out of their reach from the side too.
+    let deep = drilled("hole", "mill4", -31.);
+    let far = on_the_slope(tools.clone(), vec![deep.clone(), reamed(-32.5)]).err().unwrap();
+    assert!(far.contains("exceeds the reach 20"), "{far}");
+    let far = on_the_slope(tools, vec![deep, reamed(-30.), threaded(-29.5)]).err().unwrap();
+    assert!(far.contains("exceeds the tooth and neck reach 17"), "{far}");
+}
+
+/// A flat 16 mm round at Z-25 in the slope, and a 2 mm hole in it after a
+/// spot 3 mm wide, which a point of 90 degrees leaves 1.5 mm deep.
+#[test]
+fn a_spot_in_a_slanted_side_is_as_wide_as_the_side_makes_it() {
+    let point = |id: &str, diameter: f64| {
+        let mut t = tool(id, diameter, true);
+        t["cutter"]["shape"] = json!({"kind": "drill", "point_angle_rad": FRAC_PI_2});
+        t
+    };
+    let tools = json!([tool("mill4", 4., true), point("spot6", 6.), point("drill2", 2.)]);
+    let spotted = |tip: f64| {
+        let mut hole = drilled("hole", "drill2", -31.);
+        hole["preparation"] = json!({"spot": "spot", "spot_diameter_mm": 3., "pilot": null});
+        let spot = drilled("spot", "spot6", tip);
+        on_the_slope(tools.clone(), vec![bored(16., -25.), spot, hole])
+    };
+    let ran = spotted(-26.5).unwrap();
+    for id in ["spot", "hole"] {
+        let start = feeds_from(&ran, id);
+        assert!((-24.5..=-23.8).contains(&start), "{id} feeds from {start}");
+    }
+    // 1 mm deep it is 2 mm wide, and 3 mm deep 6 mm.
+    for tip in [-26., -28.] {
+        let off = spotted(tip).err().unwrap();
+        assert!(off.contains("the stock round hole 0 (15, 0) stands at Z-25.000"), "{off}");
+        assert!(off.contains("set its depth_z_mm to -26.500"), "{off}");
+    }
+}
+
 const BAR: [Vec3; 2] = [[0., -20., -20.], [40., 20., 20.]];
 /// A slot 6 mm wide and 5 mm deep along the middle of the face that is up,
 /// its cutter centre from X 10 to X 30: (20 * 6 + 9 pi) * 5 mm3.

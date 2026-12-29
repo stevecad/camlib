@@ -2056,9 +2056,17 @@ def _local_bounds(adaptor):
     inside the triangle, so bounds over the triangle's own v range are enough.
     A sphere's and a cone's u derivatives vanish towards the pole and the
     apex: face-wide bounds there ask for facets far smaller than the surface
-    needs (and, bisected, for facets below the numeric resolution).
+    needs (and, bisected, for facets below the numeric resolution). A torus's
+    are least on its inner side: a hub's hollow flank, face-wide, is meshed
+    for the outside of a ring it has no part of.
     """
-    from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_OffsetSurface, GeomAbs_Sphere, GeomAbs_SurfaceOfRevolution
+    from OCP.GeomAbs import (
+        GeomAbs_Cone,
+        GeomAbs_OffsetSurface,
+        GeomAbs_Sphere,
+        GeomAbs_SurfaceOfRevolution,
+        GeomAbs_Torus,
+    )
 
     kind = adaptor.GetType()
     if kind == GeomAbs_SurfaceOfRevolution:
@@ -2089,6 +2097,29 @@ def _local_bounds(adaptor):
             return r, 1.0, r, abs(sine), 0.0
 
         return conical
+    if kind == GeomAbs_Torus:
+        # F = C + (R + r cos v)(cos u X + sin u Y) + r sin v Z, X, Y and Z
+        # square to one another and of length one, either hand:
+        # |Fu| = |Fuu| = |R + r cos v|, |Fuv| = r |sin v|, |Fv| = |Fvv| = r.
+        torus = adaptor.Torus()
+        major, minor = torus.MajorRadius(), torus.MinorRadius()
+
+        def toroidal(v0, v1):
+            # Between two angles a cosine is greatest and least at them, but
+            # for a whole turn (1) or a half one more (-1) between; a sine is
+            # greatest in size at a quarter turn and every half one on.
+            def holds(first, step):
+                return first + math.ceil((v0 - first) / step) * step <= v1
+
+            c0, c1 = math.cos(v0), math.cos(v1)
+            most = 1.0 if holds(0.0, math.tau) else max(c0, c1)
+            least = -1.0 if holds(math.pi, math.tau) else min(c0, c1)
+            sine = 1.0 if holds(math.pi / 2, math.pi) else max(abs(math.sin(v0)), abs(math.sin(v1)))
+            # The rounding of the angles, never beyond the whole ring's own.
+            u = min(max(abs(major + minor * most), abs(major + minor * least)) * (1.0 + 1e-12), major + minor)
+            return u, minor, u, min(minor * sine * (1.0 + 1e-12), minor), minor
+
+        return toroidal
     return None
 
 

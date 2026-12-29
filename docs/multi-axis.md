@@ -1156,6 +1156,9 @@ a tool change):
 2. the rotary move: law P4, a rapid, the linear joints held;
 3. the approach to the next setup's start, in that setup.
 
+From a table that a turning tool left elsewhere than the setup's own angles the
+post goes the same way from where the joints stand, and the replay proves it (6.4).
+
 A head that leans (`IndexedSetup::leans`) has its setup's Z aslant of the
 machine's. From the start, or a tool change, at the top of the machine's
 travel, a way over the work that is level in the setup climbs on the
@@ -1242,6 +1245,18 @@ so `q(s) = Rw Fr w(s) + constant`: a rigid image of the setup's tip curve.
   point, `G254`) has the axes off by `R e`, and nothing is left between
   the two. The machine check bounds what the posted block's mode does
   (`Checked.offset_turns`), and either where it is not known.
+- *After a tool that turned.* With the tool along the setup's Z on a table
+  about that direction the table's angle is free, and an operation whose axis
+  turned leaves it where its cut ended (2.5). The next operation is planned,
+  and held to the travel, at the setup's own angles. A tip at the distance `r`
+  from the table's axis is `2 r sin(Δ/2)` elsewhere on the machine for an angle
+  `Δ` off: from a changer 300 mm away and 67° off, 331 mm, beyond the end of
+  an axis. The post therefore turns the joints back to the setup's angles
+  before each operation (`RotaryPostEngine._back_to_setup`): the linear axes
+  stand while they turn, so they leave no travel, and the way over the work is
+  the planned one. Upright moves of the turning operation itself stay on the table
+  as it stands and are read as moves of the joints held there (`AxisJoints` with
+  equal ends), so that the replay holds them to the travel where they are made.
 - *Machine positions.* A `G53` block names the axes' own positions: no
   offset has a part in it, so the axis stands there exactly
   (`Checked.machine_mm`) until a block commands it to a work position. The

@@ -355,8 +355,10 @@ With rotary joints the same is done from the angles the program ends at, over th
 machine positions (`G53`) and the turns it makes before its first tool. A program
 that begins with those is brought to one place whatever it finds, but the way
 there, and the turn back with a new blank on the table, are the second run's own.
-A program that was told where its joints start (`start_rotary_deg`,
-`initial_rotary_deg`) and does not turn them all back there itself is not
+The posts name every rotary axis there for that (`RotarySetup.opening`, see
+[Postprocessors](posts.md)), and each word is followed the way the control turns
+the axis for it: unwinding whole turns, the shorter way (both ways where it is
+half a turn), or one way round. A program that does not turn them all back is not
 followed: they stand where the operator puts them, and the program's premises say
 so.
 

@@ -932,14 +932,54 @@ and a program in which one is missing is refused.
 `RotarySetup.index_moves` is the way from the setup before as a job planned it
 and proved it clear (`Job.programs` gives it). The joints then turn in its
 order, the brakes are worked where it works them, and the program read back must
-have the tool at the planned places before and after each turn.
+have the tool at the planned places before and after each turn. Where a tool
+that turned left the table elsewhere than the way begins, each joint goes to its
+place from where it stands, those the way does not turn first; the tool must be
+at the planned place after the last turn.
+
+**An operation after one whose tool turned.** An operation is planned from the
+setup's own angles, and one whose tool turns ends with the table wherever its cut
+left it. Before the next operation of the setup the table is turned back: from
+the index position, or, after a tool change at a place of the machine's own
+(`tool_change_position_mode` `table` or `z_home`), where the change left the
+spindle when the table only turns under the tool. The tool then comes over the
+work from there. A joint without an end takes the nearest turn. Without an
+index position a table that only turns under an upright tool is turned with the
+spindle where it stands, and any other turn is refused.
 
 Where the joints stand as the program starts is a premise:
 `RotarySetup.start_rotary_deg`, or the crash model's `initial_rotary_deg`.
 Without either the first setup needs its own index position, and the program
-turns every axis to it there. A program that is told the angles writes no word
-for an axis that is there already. If it ends at another angle, the next part
-begins there: `report["premises"]` says which axis to put back.
+turns every axis to it there.
+
+**Run again for the next part**, a program finds the rotary axes where the last
+run left them. So it names every one of them before the tool first comes down,
+also one that stands there already, a block that moves nothing on the first run
+(`G0 A0 C0`). `RotarySetup.opening` says where:
+
+| `opening` | The spindle stands |
+| --- | --- |
+| `"index"` | at the first setup's `index_position_mm` |
+| `"top"` | at the top of Z (the crash model's, or `gauge_travel_mm`'s), over the index position, or where it is when there is none |
+| `"tool_change"` | where the first tool change leaves it (`tool_change_position_mode` `table` or `z_home`), when the axes start at the setup's angles |
+| `"none"` | the program names none it does not have to turn |
+
+Left out it is the index position, else the top, and nothing where the machine
+declares neither. The turn a second run makes there, with a new blank on the
+table, is checked with a crash model ([Machine checking](machine.md)), and
+`Job.post_program` takes the first of the three places where it is shown clear.
+Where there is none, `report["premises"]` says which axis has to be put back
+before each run. `Job.post` and `Job.post_nc` plan while they write, so they try
+only the first; there `opening` is yours to say.
+
+Which way an axis turns back is the control's own reading of the word, and the
+check goes that way:
+
+| Control | A table that ends at C1080, and the word for C0 |
+| --- | --- |
+| LinuxCNC, Haas, Centroid, FANUC without roll-over, Siemens on an axis with limits | the angle on an endless scale: it unwinds three turns |
+| LinuxCNC with `WRAPPED_ROTARY = 1` (`C0`), Siemens on an axis that runs round (`C=ACP(0)`) | within a turn, in the positive direction: it stands there already |
+| FANUC with roll-over (ROA = 1, RAB = 0) | the shorter way: it stands there already. Half a turn away either way is checked |
 
 **The modes** (`RotarySetup.mode`):
 
