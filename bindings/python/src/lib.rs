@@ -1730,6 +1730,74 @@ struct DexelReceiver {
 struct DexelView {
     stock: camlib::dexel::DexelStock,
 }
+/// The stock as it looks (`camlib::dexel::Shown`): for pictures only.
+#[pyclass]
+struct DexelShown {
+    shown: camlib::dexel::Shown,
+}
+/// Lines of a picture: per line its axis, index and number of stretches
+/// (u32), then six f32 a stretch: where it begins and ends, and the surface's
+/// two slopes at each.
+fn shown_lines<'py>(
+    py: Python<'py>,
+    shown: &camlib::dexel::Shown,
+    lines: impl Iterator<Item = (u8, u32)>,
+) -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
+    let (mut heads, mut values) = (vec![], vec![]);
+    for (axis, index) in lines {
+        let line = &shown.lines(axis as usize)[index as usize];
+        for n in [u32::from(axis), index, line.len() as u32] {
+            heads.extend_from_slice(&n.to_le_bytes());
+        }
+        for [from, to] in line {
+            for x in [
+                from.at as f32,
+                to.at as f32,
+                from.slope[0],
+                from.slope[1],
+                to.slope[0],
+                to.slope[1],
+            ] {
+                values.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+    }
+    (PyBytes::new(py, &heads), PyBytes::new(py, &values))
+}
+#[pymethods]
+impl DexelShown {
+    fn grid_json(&self) -> PyResult<String> {
+        let g = self.shown.grid();
+        serde_json::to_string(&serde_json::json!({
+            "spec": self.shown.spec(),
+            "cells": g.cells,
+            "step_mm": g.step_mm,
+            "rays": [g.rays(0), g.rays(1), g.rays(2)],
+        }))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+    fn lines<'py>(&self, py: Python<'py>) -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
+        let all = (0..3u8).flat_map(|a| {
+            (0..self.shown.lines(a as usize).len() as u32).map(move |index| (a, index))
+        });
+        shown_lines(py, &self.shown, all)
+    }
+    /// Take a move of `run` away; the lines it changed.
+    fn cut<'py>(
+        &mut self,
+        py: Python<'py>,
+        run: PyRef<'py, DexelReceiver>,
+        motion: &str,
+    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+        let motion: camlib::motion::Motion =
+            serde_json::from_str(motion).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let changed = run
+            .inner
+            .show(&mut self.shown, &motion, &AtomicBool::new(false))
+            .map_err(PyValueError::new_err)?;
+        Ok(shown_lines(py, &self.shown, changed.into_iter()))
+    }
+}
 fn dexel_manifest(manifest: &str) -> PyResult<camlib::stream::StreamManifest> {
     let manifest: camlib::stream::StreamManifest =
         serde_json::from_str(manifest).map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -1963,6 +2031,14 @@ impl DexelReceiver {
             .checkpoint(camlib::stream::CHECKPOINT_FRAME_LIMIT)
             .map_err(PyValueError::new_err)?;
         Ok(PyBytes::new(py, &bytes))
+    }
+    /// The run's blank as it looks, on lines `cell_mm` apart.
+    #[pyo3(signature = (cell_mm=None))]
+    fn shown(&self, py: Python<'_>, cell_mm: Option<f64>) -> PyResult<DexelShown> {
+        let shown = py
+            .detach(|| self.inner.shown(cell_mm, &AtomicBool::new(false)))
+            .map_err(PyValueError::new_err)?;
+        Ok(DexelShown { shown })
     }
     fn copy(&self) -> Self {
         self.clone()
@@ -3806,6 +3882,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<TurnReceiver>()?;
     module.add_class::<DexelReceiver>()?;
     module.add_class::<DexelView>()?;
+    module.add_class::<DexelShown>()?;
     module.add_function(wrap_pyfunction!(grbl_number, module)?)?;
     module.add_function(wrap_pyfunction!(grbl_axis_mm, module)?)?;
     module.add_function(wrap_pyfunction!(grbl_feed_mm_min, module)?)?;

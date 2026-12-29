@@ -3677,6 +3677,41 @@ impl StreamReceiver {
         shown.apply_delta(&delta)?;
         Ok(shown)
     }
+    /// The run's tri-dexel blank as it looks, on lines `cell_mm` apart (none:
+    /// the stock's own cells). For pictures: [`crate::dexel::Shown`].
+    pub fn shown(
+        &self,
+        cell_mm: Option<f64>,
+        cancel: &impl CancelSignal,
+    ) -> Result<crate::dexel::Shown, String> {
+        crate::dexel::Shown::new(self.stock.dexel()?.spec(), cell_mm, cancel)
+    }
+    /// Take a move of this run away from its picture; the lines it changed.
+    /// One picture may go on from a setup's run to the next one's.
+    pub fn show(
+        &self,
+        shown: &mut crate::dexel::Shown,
+        motion: &Motion,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<(u8, u32)>, String> {
+        if !motion.kind.cuts() {
+            return Ok(vec![]);
+        }
+        let definition = self
+            .manifest
+            .tools
+            .iter()
+            .find(|t| t.id == motion.tool)
+            .ok_or("the move's tool is not one of the run's")?;
+        let tool = shown.tool(definition)?;
+        let pose = crate::indexed::stock_pose(
+            self.manifest.indexed.as_ref(),
+            tool.definition(),
+            motion,
+            self.manifest.sweep.tolerance_mm,
+        )?;
+        shown.cut(&tool, &pose, self.manifest.sweep, cancel)
+    }
     /// [`Self::preview_dexel`] of the next committed move. A lathe tool's cut
     /// in a mill-turn run is no milling sweep: what its frame took away is
     /// shown gone as far as the insert has come. A move of such a run that

@@ -115,6 +115,39 @@ class DexelView:
         return json.loads(self._stock.volume_json())
 
 
+class ShownStock:
+    """The stock of a tri-dexel run as it looks, for a picture: three grids of lines through the stock box, with where the
+    surface crosses each and how it slopes there.
+
+    The stock the checks read (``DexelStockState``) holds bounds for a whole cell, which on a slope stand off the surface;
+    this is the surface itself on the cells' centre lines, within the sweep's own errors. Nothing that decides whether a
+    program is right reads it. One picture goes through all the setups of a job that share one stock."""
+
+    def __init__(self, native_shown):
+        self._shown = native_shown
+        self._grid = json.loads(native_shown.grid_json())
+
+    @property
+    def grid(self):
+        """Cells per axis, their widths and the lines per grid."""
+        return dict(self._grid)
+
+    def lines(self):
+        """Every line as two buffers: per line its axis, index and number of stretches of material (little-endian u32),
+        then six little-endian f32 a stretch: where it begins and ends along the axis, and at each of the two how much
+        further along the axis the surface lies per mm along the next axis and the one after it."""
+        return tuple(memoryview(data).toreadonly() for data in self._shown.lines())
+
+    def cut(self, state, motion):
+        """Take a cutting move of the run ``state`` is of away (``motion``: as its updates give it), and return the lines it
+        changed, as ``lines`` does. A lathe tool's cut is not a mill's and is not shown here."""
+        try:
+            changed = self._shown.cut(state._receiver, json.dumps(motion, allow_nan=False))
+        except ValueError as error:
+            raise ProtocolError(str(error)) from error
+        return tuple(memoryview(data).toreadonly() for data in changed)
+
+
 class DexelStockState(DexelView):
     """Transactional consumer of a tri-dexel run's frames."""
 
@@ -181,9 +214,9 @@ class DexelStockState(DexelView):
 
     @property
     def manifest(self):
-        from ._geometry import resolve_geometry
+        from ._geometry import loads, resolve_geometry
 
-        return resolve_geometry(json.loads(self.canonical_manifest))
+        return resolve_geometry(loads(self.canonical_manifest))
 
     @property
     def view_spec(self):
@@ -204,6 +237,14 @@ class DexelStockState(DexelView):
         if indexed is None:
             return WorkFrame()
         return WorkFrame(**{k: tuple(v) for k, v in indexed["frame"].items()})
+
+    def shown(self, cell_size_mm=None):
+        """The blank as it looks (``ShownStock``), to be cut by ``ShownStock.cut`` as the run goes on; ``cell_size_mm`` is
+        the picture's own grid (default: the stock's)."""
+        try:
+            return ShownStock(self._receiver.shown(cell_size_mm))
+        except ValueError as error:
+            raise ProtocolError(str(error)) from error
 
     def carried(self):
         """This stock as the job's next setup starts with it, to the last bit (a run's
