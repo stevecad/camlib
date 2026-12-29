@@ -1272,7 +1272,7 @@ fn the_table_turns_where_the_linear_axes_have_the_travel() {
         // The cut itself is the same.
         let cut = |moves: &[Motion]| -> Vec<Curve> {
             let cuts = moves.iter().filter(|m| m.kind == MoveKind::Cut);
-            cuts.map(|m| m.curve).collect()
+            cuts.map(|m| m.curve.clone()).collect()
         };
         assert_eq!(cut(&made), cut(&moves));
     }
