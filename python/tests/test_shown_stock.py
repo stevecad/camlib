@@ -59,6 +59,8 @@ class ShownStockTest(unittest.TestCase):
         cut = 0
         for key, stretches in lines.items():
             possible, certain = rays[key]
+            ends = [x for a, b, *_ in stretches for x in (a, b)]
+            self.assertEqual(ends, sorted(ends), key)
             for a, b, *_ in stretches:
                 self.assertTrue(any(p - ERROR <= a and b <= q + ERROR for p, q in possible), (key, (a, b), possible))
             for p, q in certain:

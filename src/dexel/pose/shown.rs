@@ -577,8 +577,17 @@ impl Shown {
     }
     fn look(&self, axis: usize, index: usize, line: &[Span]) -> Result<Vec<ShownSpan>, String> {
         let (grid, c) = self.place(axis, index);
+        // Each end is settled by itself: where two are as near as that moves
+        // them, they stay in their order, and all in the box.
+        let mut last = self.stock.spec.min_mm[axis];
+        let far = self.stock.spec.max_mm[axis];
+        let mut next = |end: &End| {
+            let end = seen(end, grid, c)?;
+            last = end.at.clamp(last, far);
+            Ok::<_, String>(ShownEnd { at: last, ..end })
+        };
         line.iter()
-            .map(|[from, to]| Ok([seen(from, grid, c)?, seen(to, grid, c)?]))
+            .map(|[from, to]| Ok([next(from)?, next(to)?]))
             .collect()
     }
 
