@@ -143,7 +143,8 @@ Limits are part of the deal: read [capabilities and limits](docs/library-capabil
 ## Controllers
 
 Each post follows its controller's manual or source. **None has been proven on a
-real machine.** Posts are ordinary Python files in [`examples/`](examples): read
+real machine**: the nearest is the [SYIL X7](docs/lnc-x7-post.md), where drilling, rigid
+tapping and one contour have been cut in metal. Posts are ordinary Python files in [`examples/`](examples): read
 them, change them, or [write your own](docs/posts.md#writing-your-own-post).
 
 | Controller | Milling | Rotary axes | Turning | Plasma and laser |
