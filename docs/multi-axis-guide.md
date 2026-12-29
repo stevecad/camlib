@@ -519,8 +519,8 @@ checked; what the release covers, and how to have them checked, is in
 program, and nothing is written.
 
 Settings such as `wrapped`, the tool centre words and the wiring of the tool length
-are the control's: read them in its configuration, and see
-[the setup notes](linuxcnc-rotary-post.md) for what each is.
+are the control's: read them in its configuration.
+[Rotary control settings](rotary-control-settings.md) lists them for every control.
 
 ## Limits
 
