@@ -4766,10 +4766,10 @@ Before the tool first comes down the program names every rotary joint, so that a
 this one leaves turned. It does so where that turn is shown clear of the machine and the new blank: at the first setup's
 index position, at the top of Z over it, or after the tool change; where it is at none of them, `premises` says which
 joint to put back by hand ([Postprocessors](posts.md)).
-`post` and `post_nc` write the program as they plan it and do not know yet where it ends: they name the joints at the
-index position, or else at the top of Z, and try no other place. A turn back that is not shown clear there is refused.
-Use `post_program`, which also takes a job of one setup, or say the place: `Machine.rotary_setup=RotarySetup(opening="top")`,
-`"tool_change"`, or `"none"` to turn it back by hand.
+`post` and `post_nc` choose the same place. They write the program as they plan it and know where it ends only then, so
+where the turn back meets something the setup is planned and written once more for each place tried, as the program is
+checked for release (`export`, `check_release`, `check_machine`). The run of `post` is then that program's: its playback,
+its journal and its text; a `Player` made before has to be made again.
 `on_operation` and `on_progress` give each setup's planning as it goes. `on_replay` gives what a player shows: every move
 of the program as read back, index moves included, with the stock after it (`state.changed_rays(update)`: only what the
 move changed), its line in the program and its time; also for a program that is then refused.

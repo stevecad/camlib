@@ -8,6 +8,7 @@ Z15, five deep. The tool is 70 long: with its tip at Z30 the spindle is at machi
 has the tip at Z80 while the table turns."""
 
 from dataclasses import replace
+from functools import partial
 import json
 import math
 from pathlib import Path
@@ -44,7 +45,8 @@ from camlib.motion import (
 from camlib.multiaxis_post import PoseBlock, RotaryGCodePost
 from camlib.post import PostEngine, RotarySetup, ToolSetting, post_setups
 from camlib.verification import StockContactOptions
-from test_indexed_job import CHECKS, FACES, MILL, START, engine, job, slot, table
+from test_indexed_job import BAR, CHECKS, FACES, MILL, START, engine, job, slot, table
+from test_rotary import square_bar
 from test_rotary_posts import (
     COMPOUND,
     FRONT,
@@ -437,6 +439,111 @@ class FourFaces(unittest.TestCase):
         self.assertEqual([v for v in lines if v in ('T1', 'T2')], ['T1', 'T2', 'T1'])
         self.assertEqual(picked(lines, 'G43'), ['G43 H1', 'G43 H2', 'G43 H1'])
         self.assertEqual(done.findings, ())
+
+
+class OneAnswer(unittest.TestCase):
+    """One setup whose table winds on as it cuts, a turn or more, on a control that takes A0 on its endless scale: the next
+    run unwinds it all. The first place is the index position at X-60. Every way to post the setup turns the table back at
+    the same place, and says the same where there is none."""
+
+    kinematics = camlib.Kinematics((camlib.RotaryJoint('A', 'work', (-1, 0, 0), (0, 0, 0), 3600, wraps=True),))
+    # On the table at X-60. The first turns past the tool under the index position (Z80 to Z150) and not under the top of Z
+    # (Z130 up); the second past the head at the top (Z200 to Z240) and not at the index position (to Z190).
+    LOW = body('low_lug', 'workpiece', (-65, 100, -4), (-55, 120, 4))
+    HIGH = body('high_lug', 'workpiece', (-65, 205, -4), (-55, 215, 4))
+
+    def job(self):
+        rings = camlib.RotaryFinishing(
+            'rings',
+            tool=MILL,
+            surface=square_bar(19.9, 40),
+            axis=camlib.RotaryAxis((0, 0, 0), (1, 0, 0), (0, 0, 1)),
+            x_mm=(0, 12),
+            floor_radius_mm=15,
+            clearance_radius_mm=29.5,
+            stepover=camlib.PassDistance(3),
+            pattern='rings',
+            feed_mm_min=500,
+            plunge_mm_min=100,
+            spindle_rpm=6000,
+            tool_number=1,
+            length_register=1,
+            coolant='off',
+        )
+        setup = camlib.Setup(
+            'round',
+            stock=None,
+            tools=(MILL,),
+            operations=(rings,),
+            initial_position_mm=START,
+            frame=FACES[0],
+            verification=CHECKS,
+            rotary=camlib.RotaryMachine(self.kinematics, (-100, -100, 0), (100, 100, 200)),
+            index_position_mm=(-60, 0, 150),
+        )
+        return camlib.Job('bar', '1', (setup,), stock=BAR)
+
+    def released(self, *extra):
+        """(lines, premises, findings, the machine's status) of each way to post it."""
+        machine = replace(
+            on_linuxcnc(codes=None),
+            kinematics=self.kinematics,
+            crash_model=replace(bodies(*extra), kinematics=self.kinematics),
+        )
+        given = dict(machine=machine, executable=engine())
+        done = self.job().post_program(**given)
+        yield 'post_program', done.text.splitlines(), done.premises, done.findings, done.machine['status']
+        done = self.job().post_nc('round', **given)
+        yield 'post_nc', done.text.splitlines(), done.premises, done.findings, done.machine['status']
+        with self.job().post('round', **given) as run:
+            sent = run.export()
+            # The run is the program it releases.
+            self.assertEqual(run.premises, sent['premises'])
+            self.assertEqual(run.posting_status()['lines'], sent['lines'])
+            self.assertEqual([n['text'] for n in run.nc_lines(1, limit=8)], sent['text'].splitlines()[:8])
+            self.assertEqual(run.adjustments, ())
+            self.assertEqual(run.check_machine(), sent['machine'])
+            yield 'post', sent['text'].splitlines(), sent['premises'], sent['findings'], sent['machine']['status']
+
+    def test_every_way_to_post_turns_the_table_back_at_the_same_place(self):
+        for lugs, up in (((), 'G53 G0 Z150'), ((self.LOW,), 'G53 G0 Z200'), ((self.HIGH,), 'G53 G0 Z150')):
+            with self.subTest(lugs=[b.id for b in lugs]):
+                answers = list(self.released(*lugs))
+                for name, lines, premises, findings, status in answers:
+                    self.assertEqual((findings, status), ((), 'clear'), name)
+                    self.assertFalse([p for p in premises if 'does not turn' in p], name)
+                    opening = picked(lines[: lines.index('M6')], 'G0|G53')
+                    self.assertEqual(opening, [up, 'G53 G0 X-60 Y0', 'G0 A0'], name)
+                    # It ends whole turns on.
+                    ends = [float(v) for line in lines for v in re.findall(r'\bA(-?[\d.]+)', line)][-1]
+                    self.assertGreater(abs(ends), 359.9)
+                    self.assertAlmostEqual(math.remainder(ends, 360), 0, places=6)
+                self.assertEqual({tuple(lines) for _, lines, *_ in answers}, {tuple(answers[0][1])})
+
+    def test_with_no_clear_place_every_way_says_what_it_rests_on(self):
+        answers = list(self.released(self.LOW, self.HIGH))
+        for name, lines, premises, findings, status in answers:
+            self.assertEqual((findings, status), ((), 'clear'), name)
+            self.assertNotIn('G0 A0', lines[: lines.index('M6')])
+            # Whole turns on is not where it began: the first block that names A would unwind them, in the cut.
+            (said,) = [p for p in premises if 'does not turn A' in p]
+            self.assertIn('must stand at A0 as it starts', said)
+            self.assertIn('is not shown clear', said)
+        self.assertEqual({premises for _, _, premises, *_ in answers}, {answers[0][2]})
+        self.assertEqual({tuple(lines) for _, lines, *_ in answers}, {tuple(answers[0][1])})
+
+    def test_a_place_that_is_stated_is_kept(self):
+        job = self.job()
+        machine = replace(
+            on_linuxcnc(codes=None),
+            kinematics=self.kinematics,
+            crash_model=replace(bodies(self.LOW), kinematics=self.kinematics),
+            rotary_setup=RotarySetup(start_rotary_deg=(0,), opening='index'),
+        )
+        for post in (job.post_program, partial(job.post_nc, 'round')):
+            with self.assertRaises(ExportRefused) as refused:
+                post(machine=machine, executable=engine())
+            self.assertIn('low_lug', named(refused.exception))
 
 
 class CompoundAngles(unittest.TestCase):

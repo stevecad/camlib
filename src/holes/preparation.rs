@@ -2,13 +2,21 @@
 //! Spot-angle practice: ISCAR Drilling Handbook, printed p.186 (spot drilling).
 use super::{DepthReference, DrillingOperation};
 use crate::{
+    dexel::DexelStock,
+    indexed::into_setup,
+    motion::{Vec3, WorkFrame},
     pocket::Operation,
     stock::{CancelSignal, Stock},
-    stream::{RunStockSpec, StreamManifest},
+    stream::StreamManifest,
+    surface::SurfaceMesh,
     tool::CutterShape,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+/// How far the certain and the possible stock may each be off a level cut that
+/// was made: the sweep's own error over its chords, twice (`SweepOptions`).
+const STOCK_MM: f64 = 0.004;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,26 +139,81 @@ pub fn preparation_report(
 ) -> Result<Option<PreparationReport>, String> {
     preparation_on(m, index, None, cancel)
 }
-/// How much higher than it is the height view of a setup aslant of the block
-/// may show a side square to its Z: a ray's box reaches over the side by its
-/// cell's width along each stock axis, and a column by its own
-/// (`dexel/view.rs`), each by as much as that axis rises along Z.
-fn shown_over(m: &StreamManifest, stock: &Stock) -> Option<f64> {
-    let (Some(setup), RunStockSpec::Dexel(block)) = (&m.indexed, &m.stock) else {
-        return None;
+/// The height of the finished part's face a spot starts on, in the setup's
+/// coordinates: seen along the setup's Z, the part on a circle round the hole
+/// at `at`, from `from` (the spot's own edge) out to `to`. The first circle
+/// that lies all on facets square to Z, at one height over the spot's tip, is
+/// on the face: such facets are the face itself, not near it. (Inside a hole
+/// that is made wider later the part has its floor below the tip.) None where
+/// it has no such face there.
+fn face_round(
+    part: &SurfaceMesh,
+    frame: &WorkFrame,
+    at: [f64; 2],
+    [from, to]: [f64; 2],
+    tip: f64,
+) -> Option<f64> {
+    /// Numeric safety: two places of one flat face are at one height.
+    const SAME_MM: f64 = 1e-6;
+    /// The places looked at on a circle, and the circles.
+    const PLACES: usize = 72;
+    const CIRCLES: usize = 9;
+    // The facets over the disk, in the setup's coordinates.
+    let near: Vec<[Vec3; 3]> = (part.triangles.iter())
+        .map(|t| t.map(|p| into_setup(frame, p)))
+        .filter(|t| {
+            (0..2).all(|k| {
+                t.iter().any(|p| p[k] >= at[k] - to) && t.iter().any(|p| p[k] <= at[k] + to)
+            })
+        })
+        .collect();
+    // The highest facet over a place, and whether it is square to Z.
+    let top = |p: [f64; 2]| -> Option<(f64, bool)> {
+        let mut found: Option<(f64, bool)> = None;
+        for [a, b, c] in &near {
+            let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - a[0], c[1] - a[1]]);
+            let (w, area) = ([p[0] - a[0], p[1] - a[1]], u[0] * v[1] - u[1] * v[0]);
+            if area == 0. {
+                continue;
+            }
+            let s = (w[0] * v[1] - w[1] * v[0]) / area;
+            let r = (u[0] * w[1] - u[1] * w[0]) / area;
+            if s < -1e-9 || r < -1e-9 || s + r > 1. + 1e-9 {
+                continue;
+            }
+            let z = a[2] + s * (b[2] - a[2]) + r * (c[2] - a[2]);
+            let flat = (b[2] - a[2]).abs() <= SAME_MM && (c[2] - a[2]).abs() <= SAME_MM;
+            if found.is_none_or(|f| z > f.0) {
+                found = Some((z, flat));
+            }
+        }
+        found
     };
-    let (f, step) = (&setup.frame, stock.cell_widths_mm());
-    let side = |k: usize| step[0] / 2. * f.x[k].abs() + step[1] / 2. * f.y[k].abs();
-    Some((0..3).map(|k| f.z[k].abs() * (block.cell_size_mm + side(k))).sum())
+    (0..CIRCLES).find_map(|k| {
+        let radius = from + (to - from) * k as f64 / (CIRCLES - 1) as f64;
+        let mut heights = [f64::INFINITY, f64::NEG_INFINITY];
+        for place in 0..PLACES {
+            let turn = std::f64::consts::TAU * place as f64 / PLACES as f64;
+            let (z, square) = top([at[0] + radius * turn.cos(), at[1] + radius * turn.sin()])?;
+            if !square {
+                return None;
+            }
+            heights = [heights[0].min(z), heights[1].max(z)];
+        }
+        (heights[1] - heights[0] <= SAME_MM && heights[0] > tip).then_some(heights[1])
+    })
 }
-/// `preparation_report` with the stock the drill meets. In a setup aslant of
-/// the block the holes start on no top of it: a spot of the diameter asked
-/// for says how high its side is, and the stock round each hole has to stand
-/// there, as far as it can show.
+/// `preparation_report` with the stock the drill meets, and its solid. In a
+/// setup aslant of the block the holes start on no top of it. There the spot
+/// is held to the finished part's face round each hole, where the run has the
+/// part and it has one there. Without, it is held to the stock: to the lowest
+/// it may stand round the hole and to the highest. Of a side this setup cut
+/// itself, or one before it from the same way, the two are one; of any other
+/// the cells leave them apart, and how wide the spot is cannot be told.
 pub(crate) fn preparation_on(
     m: &StreamManifest,
     index: usize,
-    stock: Option<&Stock>,
+    stock: Option<(&Stock, Option<&DexelStock>)>,
     cancel: &impl CancelSignal,
 ) -> Result<Option<PreparationReport>, String> {
     let Some(Operation::Drilling(drill)) = m.operations.get(index) else {
@@ -186,35 +249,61 @@ pub(crate) fn preparation_on(
     };
     let d = cone(m, drill)?;
     let mut top = m.view_spec()?.max_mm[2];
-    if m.indexed.as_ref().is_some_and(|s| s.slanted()) {
-        // The highest stock round hole `c`, past what a tool of this radius
-        // cut in it.
-        let round = |stock: &Stock, c: [f64; 2], radius: f64| {
+    if let Some(setup) = m.indexed.as_ref().filter(|s| s.slanted()) {
+        // The least and the most the stock may stand round hole `c`, past what
+        // a tool of this radius cut in it.
+        let round = |(stock, solid): (&Stock, Option<&DexelStock>), c: [f64; 2], radius: f64| {
             let [wx, wy] = stock.cell_widths_mm();
-            stock.top_under_disk(c, radius + wx.hypot(wy))
+            let reach = radius + wx.hypot(wy);
+            let sure = solid.and_then(|s| s.certain_top(&setup.frame, c, reach));
+            [
+                sure.unwrap_or(stock.spec().min_mm[2]),
+                stock.top_under_disk(c, reach),
+            ]
         };
         if let (Some(id), Some(width)) = (&p.spot, p.spot_diameter_mm) {
             let (_, op) = get(id)?;
             let c = cone(m, op)?;
+            // The side for which the spot is as wide as it is asked to be.
             top = c.tip + width / 2. / c.slope;
-            let slack = 16. * op.tolerance_mm.max(drill.tolerance_mm);
-            if let Some((stock, over)) = stock.and_then(|s| Some((s, shown_over(m, s)?))) {
-                for (i, at) in drill.centers_mm.iter().enumerate() {
-                    let shown = round(stock, *at, c.radius);
-                    if !(shown - over - slack..=shown + slack).contains(&top) {
-                        return Err(format!(
-                            "spot {id} leaves {width} mm in a side at Z{top:.3}, and the stock round hole {i} ({}, {}) stands at Z{shown:.3}: a spot starts from the side it is made in, so set its depth_z_mm to {:.3}",
-                            at[0],
-                            at[1],
-                            op.depth_z_mm + shown - top
-                        ));
-                    }
+            let part = (m.verification.as_ref()).and_then(|v| v.solid.as_ref());
+            for (i, at) in (drill.centers_mm.iter().enumerate()).filter(|_| stock.is_some()) {
+                if cancel.is_cancelled() {
+                    return Err("drilling preparation cancelled; no result committed".into());
                 }
+                let from = d.radius.max(width / 2.) + op.tolerance_mm;
+                let face = part.and_then(|p| {
+                    let reach = [from, from.max(c.radius) + op.tolerance_mm];
+                    face_round(&p.surface, &setup.frame, *at, reach, c.tip)
+                });
+                let ([low, high], own) = match (face, stock) {
+                    (Some(z), _) => ([z, z], op.tolerance_mm),
+                    // What a sweep of the stock may be off by.
+                    (None, Some(s)) => (round(s, *at, c.radius), STOCK_MM + op.tolerance_mm),
+                    (None, None) => continue,
+                };
+                let slack = op.tolerance_mm / 2. / c.slope + own;
+                if [low, high].iter().all(|side| (side - top).abs() <= slack) {
+                    continue;
+                }
+                let hole = format!("hole {i} ({}, {})", at[0], at[1]);
+                return Err(if high - low <= 2. * slack {
+                    format!(
+                        "spot {id} leaves {width} mm in a side at Z{top:.3}, and the {} round {hole} stands at Z{high:.3}: a spot starts from the side it is made in, so set its depth_z_mm to {:.3}",
+                        if face.is_some() { "part's face" } else { "stock" },
+                        op.depth_z_mm + high - top
+                    )
+                } else {
+                    format!(
+                        "spot {id}: how wide it is cannot be told from the stock round {hole}, which stands somewhere from Z{low:.3} to Z{high:.3}: give the job its finished part, whose face there says it (Job(part=...)), or cut the side in this setup before the spot"
+                    )
+                });
             }
         } else if let Some(stock) = stock {
+            // The pilot is to be full below all of the stock round each hole.
             top = (drill.centers_mm.iter())
-                .map(|c| round(stock, *c, d.radius))
-                .fold(f64::NEG_INFINITY, f64::max);
+                .map(|c| round(stock, *c, d.radius)[0])
+                .fold(f64::INFINITY, f64::min);
         }
     }
     let top = top;

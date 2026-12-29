@@ -527,15 +527,12 @@ class _MachineReplay:
 
 
 def _turn_meets(setup, config, written, executable):
-    """What the program meets as it is run again, by its opening blocks: how many things from the angles it ends at, and
-    how many of them because it turns back, which it would not from the angles it began at."""
+    """``multiaxis_post.meets_again`` of a program written in memory."""
+    from .multiaxis_post import meets_again, turns_back
     from .simulation import Simulation
 
     definition, ends = written.chunks[0][0].data['definition'], written.ends
-    if ends is None or None in ends['machine_mm']:
-        return 0, 0
-    began = ends['start_deg']
-    if all(abs(a - b) <= 1e-9 for a, b in zip(ends['rotary_deg'], began)):
+    if not turns_back(ends):
         return 0, 0
     stretches = _stretches(written.setups[0])
     lines, checked = _cut_records(*_records(written.chunks[0]), {s.first_change for s in stretches[1:]})[0]
@@ -560,7 +557,7 @@ def _turn_meets(setup, config, written, executable):
     ) as sim:
         manifest = sim.manifest_frame.payload.tobytes().decode()
 
-    def met(angles):
+    def opened():
         session = native.MachineCrashSession(
             json.dumps(definition['machine']['crash_model'], allow_nan=False), manifest, json.dumps(definition)
         )
@@ -568,16 +565,9 @@ def _turn_meets(setup, config, written, executable):
         if avoid:
             session.keep_off(json.dumps(avoid, allow_nan=False))
         session.push(data)
-        rotary = [math.radians(v) for v in angles] + [0.0] * (2 - len(angles))
-        found = json.loads(session.opens_again(list(ends['machine_mm']), rotary, ends['tool']))
-        return {(f['kind'], *sorted(f['bodies'])) for f in found}
+        return session
 
-    try:
-        found = met(ends['rotary_deg'])
-        return len(found), len(found - met(began)) if found else 0
-    except ValueError:
-        # What stops the check of the opening stops that of the program, which says it.
-        return 0, 0
+    return meets_again(ends, opened)
 
 
 # The moves that come before a program's first cut.
@@ -597,9 +587,15 @@ def _planning_verification(config):
     ops = config.get('operations') or ()
     need_r_plane = any(isinstance(op, dict) and op.get('kind') == 'drilling' and op.get('r_plane_travel') for op in ops)
     need_supplied = any(isinstance(op, dict) and op.get('kind') == 'supplied_toolpath' for op in ops)
-    if not need_r_plane and not need_supplied:
+    # A spot in a side the block is tilted for is held to the finished part's face there.
+    aslant = any(0 < abs(v) < 1 for v in ((config.get('indexed') or {}).get('frame') or {}).get('z', ()))
+    need_part = aslant and verif.get('solid') is not None
+    need_part = need_part and any(isinstance(op, dict) and op.get('preparation') for op in ops)
+    if not need_r_plane and not need_supplied and not need_part:
         return None
     kept = {}
+    if need_part:
+        kept['solid'] = verif['solid']
     if need_r_plane and verif.get('scene') is not None:
         kept['scene'] = verif['scene']
     if verif.get('stock_contact') is not None:
@@ -781,6 +777,7 @@ class CompiledSetup:
         """Post this immutable snapshot through the ordinary checked run."""
         from .posted import PostedRun, OperationEvents, check_tool_change_pose
 
+        given = dict(options, cache=cache, stock_before=stock_before)
         config = self.simulation_options(cache, stock_before=stock_before)
         header = self.program_header()
         if 'indexed' in config:
@@ -788,7 +785,10 @@ class CompiledSetup:
             # next one is that one's, written by the post.
             config['indexed'].pop('next', None)
             config['indexed'].pop('mounted_tool', None)
+            asked = machine
             machine = self._machine(machine)
+            if self.rotary is not None:
+                options['write_again'] = self._write_again(asked, machine, given)
             if self.rotary is None:
                 header, machine = self._set_up_by_hand(header, machine)
             options['indexed'] = config['indexed']
@@ -850,6 +850,24 @@ class CompiledSetup:
             source.close()
             raise
 
+    def _write_again(self, asked, machine, given):
+        """(where else a program of this setup may name its rotary joints, how to write it with one of those places), for
+        ``PostedRun``: where the program ends is known only once it is written, and it is planned again for that alone.
+        None where the place is stated, or nothing would check it. ``asked``: the machine as it was given."""
+        from .multiaxis_post import turn_places
+        from .postprocessor import RotarySetup
+
+        if machine.crash_model is None or machine.rotary_setup.opening is not None:
+            return None
+        # Told once, of the first plan.
+        given = {k: v for k, v in given.items() if k != 'on_operation'}
+
+        def write(place, cancel):
+            again = replace(asked, rotary_setup=replace(asked.rotary_setup or RotarySetup(), opening=place))
+            return self.post(machine=again, **{**given, 'cancel': cancel})
+
+        return lambda ends: turn_places(machine, machine.rotary_setup.index_position_mm, ends), write
+
     def _machine(self, machine):
         """The post's machine turned to this setup, at the joint values the job solved."""
         rotary, declared = self.rotary, getattr(machine, 'kinematics', None)
@@ -868,7 +886,12 @@ class CompiledSetup:
                 f'setup {self.id!r}: Machine.kinematics differs from the kinematics the setup was planned for '
                 '(Setup.rotary)'
             )
-        return replace(machine, rotary_setup=self._rotary_setup(machine.rotary_setup))
+        turned = self._rotary_setup(machine.rotary_setup)
+        index = turned.index_position_mm
+        if turned.opening == 'none' and index is not None and self._starts_at_index(machine.kinematics, index):
+            # It names no joint there, and is planned from there all the same (as `Job.post_program`).
+            turned = replace(turned, goes_to_index=True)
+        return replace(machine, rotary_setup=turned)
 
     def _set_up_by_hand(self, header, machine):
         """The program and its machine where the operator has turned the part: this setup's Z is up, so the program is an
@@ -1563,32 +1586,21 @@ class Job:
 
     @staticmethod
     def _opened(row, write, machine, executable):
-        """The program with its rotary joints named where the turn a second run makes there, from the angles the program
-        ends at, is shown clear of the machine and of the new blank (``RotarySetup.opening``): at the first setup's index
-        position, else at the top of Z over it, else where the tool change takes the spindle. Where a second run meets
-        something at each of them, the first where that is not the turn's doing is taken, and the check of the program
-        says it. Where it is the turn's at every one, the program names no joint it does not turn, and says what it
-        rests on. The whole second run is checked with the program (``machine::Session::finish``)."""
+        """The program with its rotary joints named where the next run's turn back is shown clear
+        (``multiaxis_post.where_it_turns``). The whole second run is checked with the program
+        (``machine::Session::finish``)."""
+        from .multiaxis_post import turn_places, where_it_turns
+
         setup, _, rotary, config = row
         written = write()
         if machine.crash_model is None or rotary is None or rotary.opening is not None:
             return written
-        places, index = [], rotary.index_position_mm
-        if index is not None and machine.crash_model.axes[2].max_mm > index[2] + 1e-6:
-            places.append('top')
-        ends = written.ends
-        if machine.tool_change_position_mode in ('table', 'z_home') and ends and ends['start_deg'] == ends['opens_deg']:
-            places.append('tool_change')
-        apart = None
-        for place in (None, *places):
-            if place is not None:
-                written = write(place)
-            found, turning = _turn_meets(setup, config, written, executable)
-            if not found:
-                return written
-            if not turning and apart is None:
-                apart = written
-        return write('none') if apart is None else apart
+        return where_it_turns(
+            written,
+            turn_places(machine, rotary.index_position_mm, written.ends),
+            write,
+            lambda made: _turn_meets(setup, config, made, executable),
+        )
 
     @staticmethod
     def _replay(rows, written, executable, on_replay=None, rapid_mm_min=None):

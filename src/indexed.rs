@@ -56,7 +56,7 @@ fn point_ok(p: Vec3) -> bool {
     p.iter().all(|v| v.is_finite() && v.abs() <= 1e6)
 }
 /// A point of the part in the coordinates `frame` places there.
-fn into_setup(frame: &WorkFrame, p: Vec3) -> Vec3 {
+pub(crate) fn into_setup(frame: &WorkFrame, p: Vec3) -> Vec3 {
     let d = sub(p, frame.origin_mm);
     [dot(d, frame.x), dot(d, frame.y), dot(d, frame.z)]
 }

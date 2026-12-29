@@ -288,6 +288,15 @@ fn a_drill_on_a_slanted_side_starts_from_the_side() {
 /// common words filled in, each with the tool of its number.
 fn on_the_slope(tools: Value, ops: Vec<Value>) -> Result<Ran, String> {
     let cube = stock([0.; 3], [40.; 3], 0.25);
+    in_the_slope(cube, None, tools, ops)
+}
+/// The same in a stock of one's own, with the finished part `part`.
+fn in_the_slope(
+    cube: Value,
+    part: Option<Value>,
+    tools: Value,
+    ops: Vec<Value>,
+) -> Result<Ran, String> {
     let s = 0.5f64.sqrt();
     let frame = frame([40., 20., 40.], [s, 0., -s], [0., 1., 0.], [s, 0., s]);
     let mut m = manifest(&cube, &frame, [15., 0., 60.], tools);
@@ -306,9 +315,16 @@ fn on_the_slope(tools: Value, ops: Vec<Value>) -> Result<Ran, String> {
             serde_json::from_value(op).unwrap()
         })
         .collect();
-    check(&mut m, contact());
+    let (mut checks, alone) = (contact(), part.is_none());
+    if let Some(surface) = part {
+        checks["solid"] = json!({"id": "part", "revision": "1", "surface": surface, "tolerance_mm": 0.8,
+            "gouge_tolerance_mm": 0.05, "clearance_mm": 0., "max_tests": 1_000_000, "compare": false,
+            "history_proven": true});
+    }
+    check(&mut m, checks);
     let ran = run(&m)?;
-    for c in &ran.checks {
+    // (The part has no hole in it, so with one the hole itself is a finding.)
+    for c in ran.checks.iter().filter(|_| alone) {
         assert_eq!(c.motion_status(), Some(Status::Clear), "{c:?}");
     }
     Ok(ran)
@@ -383,32 +399,90 @@ fn a_reamed_and_threaded_hole_in_a_slanted_side_counts_from_the_side() {
     assert!(far.contains("exceeds the tooth and neck reach 17"), "{far}");
 }
 
-/// A flat 16 mm round at Z-25 in the slope, and a 2 mm hole in it after a
-/// spot 3 mm wide, which a point of 90 degrees leaves 1.5 mm deep.
-#[test]
-fn a_spot_in_a_slanted_side_is_as_wide_as_the_side_makes_it() {
+/// A cube of 40 with its top edge cut off square to the slope's Z, at Z-25,
+/// closed: the points of its outline across Y are (x, z).
+fn cut_cube() -> Vec<[Vec3; 3]> {
+    let e = 40. - 25. * 2f64.sqrt();
+    let outline = [[0., 0.], [40., 0.], [40., e], [e, 40.], [0., 40.]];
+    let at = |k: usize, y: f64| [outline[k % 5][0], y, outline[k % 5][1]];
+    let mut out = vec![];
+    for k in 0..5 {
+        out.push([at(k, 0.), at(k + 1, 0.), at(k + 1, 40.)]);
+        out.push([at(k, 0.), at(k + 1, 40.), at(k, 40.)]);
+    }
+    for k in 1..4 {
+        out.push([at(0, 0.), at(k + 1, 0.), at(k, 0.)]);
+        out.push([at(0, 40.), at(k, 40.), at(k + 1, 40.)]);
+    }
+    // Outward: the outline runs from X to Z, which is about -Y.
+    out.iter().map(|[a, b, c]| [*a, *c, *b]).collect()
+}
+fn spot_tools() -> Value {
     let point = |id: &str, diameter: f64| {
         let mut t = tool(id, diameter, true);
         t["cutter"]["shape"] = json!({"kind": "drill", "point_angle_rad": FRAC_PI_2});
         t
     };
-    let tools = json!([tool("mill4", 4., true), point("spot6", 6.), point("drill2", 2.)]);
-    let spotted = |tip: f64| {
-        let mut hole = drilled("hole", "drill2", -31.);
-        hole["preparation"] = json!({"spot": "spot", "spot_diameter_mm": 3., "pilot": null});
-        let spot = drilled("spot", "spot6", tip);
-        on_the_slope(tools.clone(), vec![bored(16., -25.), spot, hole])
+    json!([tool("mill4", 4., true), point("spot6", 6.), point("drill2", 2.)])
+}
+/// A 2 mm hole after a spot 3 mm wide with its tip at `tip`: a point of 90
+/// degrees leaves it 1.5 mm deep.
+fn spotted(tip: f64) -> Vec<Value> {
+    let mut hole = drilled("hole", "drill2", -31.);
+    hole["preparation"] = json!({"spot": "spot", "spot_diameter_mm": 3., "pilot": null});
+    vec![drilled("spot", "spot6", tip), hole]
+}
+/// Tips that make it 0.2 mm wider and narrower, and more.
+const OFF: [f64; 4] = [-26.6, -26.4, -26., -28.];
+
+/// A flat 16 mm round at Z-25 that the setup cuts in the slope before the
+/// spot: there the stock says how high the side is, from above and below.
+#[test]
+fn a_spot_in_a_slanted_side_is_as_wide_as_the_side_makes_it() {
+    let cut = |tip: f64| {
+        let ops = [vec![bored(16., -25.)], spotted(tip)].concat();
+        on_the_slope(spot_tools(), ops)
     };
-    let ran = spotted(-26.5).unwrap();
+    let ran = cut(-26.5).unwrap();
     for id in ["spot", "hole"] {
         let start = feeds_from(&ran, id);
         assert!((-24.5..=-23.8).contains(&start), "{id} feeds from {start}");
     }
-    // 1 mm deep it is 2 mm wide, and 3 mm deep 6 mm.
-    for tip in [-26., -28.] {
-        let off = spotted(tip).err().unwrap();
+    for tip in OFF {
+        let off = cut(tip).err().unwrap();
         assert!(off.contains("the stock round hole 0 (15, 0) stands at Z-25.000"), "{off}");
         assert!(off.contains("set its depth_z_mm to -26.500"), "{off}");
+    }
+}
+
+/// The side is there before the setup: the block came with it. Its cells show
+/// it no nearer than one or two of them.
+#[test]
+fn a_spot_in_a_side_cut_before_is_held_to_the_finished_part() {
+    let cube = || {
+        let mut block = stock([0.; 3], [40.; 3], 0.25);
+        block["blank"] = json!({"kind": "mesh", "mesh": {"triangles": cut_cube()}});
+        block
+    };
+    let part = json!({"version": 1, "units": "mm", "triangles": cut_cube(), "surface_error_mm": 0.,
+        "source": null});
+    in_the_slope(cube(), Some(part.clone()), spot_tools(), spotted(-26.5)).unwrap();
+    for tip in OFF {
+        let off = in_the_slope(cube(), Some(part.clone()), spot_tools(), spotted(tip)).err().unwrap();
+        assert!(off.contains("the part's face round hole 0 (15, 0) stands at Z-25.000"), "{off}");
+        assert!(off.contains("set its depth_z_mm to -26.500"), "{off}");
+        // The part says it where the setup cut the side too.
+        let ops = [vec![bored(16., -25.)], spotted(tip)].concat();
+        let cut = stock([0.; 3], [40.; 3], 0.25);
+        let off = in_the_slope(cut, Some(part.clone()), spot_tools(), ops).err().unwrap();
+        assert!(off.contains("the part's face round hole 0"), "{off}");
+    }
+    // Without a part nobody can tell, a right one as little as a wrong one.
+    for tip in [-26.5, -26.6, -26.4] {
+        let unknown = in_the_slope(cube(), None, spot_tools(), spotted(tip)).err().unwrap();
+        assert!(unknown.contains("cannot be told from the stock round hole 0 (15, 0)"), "{unknown}");
+        assert!(unknown.contains("from Z-25.0"), "{unknown}");
+        assert!(unknown.contains("give the job its finished part"), "{unknown}");
     }
 }
 

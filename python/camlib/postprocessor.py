@@ -612,7 +612,8 @@ class RotarySetup:
     the index position. ``"top"``: the top of Z the machine declares, over it. ``"tool_change"``: where the first tool
     change leaves the spindle. ``"none"``: it names none it does not turn, and the program rests on them standing where it
     was told (``RotaryPostEngine.report``, premises). None: the index position, or else the top; none where the machine
-    declares neither. ``Job.post_program`` takes the first of them whose turn on the next run is shown clear.
+    declares neither. ``Job.post_program``, ``Job.post`` and ``Job.post_nc`` take the first of them whose turn on the next
+    run is shown clear.
     """
 
     rotary_deg: tuple | None = None
