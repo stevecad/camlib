@@ -4753,6 +4753,10 @@ as `post_nc` does. A tool that stays in the spindle from one setup to the next i
 know where the rotary joints stand as it starts: `Machine.rotary_setup=RotarySetup(start_rotary_deg=...)`, the crash
 model's `initial_rotary_deg`, or an `index_position_mm` for the first setup too, where the program then turns them. A
 program whose first setup starts at that position goes there first (Z, then X and Y), whether or not a joint turns.
+Before the tool first comes down the program names every rotary joint, so that a run for the next part turns back what
+this one leaves turned. It does so where that turn is shown clear of the machine and the new blank: at the first setup's
+index position, at the top of Z over it, or after the tool change; where it is at none of them, `premises` says which
+joint to put back by hand ([Postprocessors](posts.md)).
 `on_operation` and `on_progress` give each setup's planning as it goes. `on_replay` gives what a player shows: every move
 of the program as read back, index moves included, with the stock after it (`state.changed_rays(update)`: only what the
 move changed), its line in the program and its time; also for a program that is then refused.

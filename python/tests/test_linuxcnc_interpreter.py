@@ -659,7 +659,7 @@ class RotaryProgramsTest(unittest.TestCase):
         done = post_setups([(posts.program("front", posts.FRONT, posts.cutting()), setup)], machine)
         given = dict(tool_length_mm=posts.LENGTH, offset_mm=posts.PART, start=(1, 2, 90))
         linuxcnc.compare_rotary(self, done, linuxcnc.interpret_rotary(done.text, **given), "AC")
-        for old, new in (("G0 A90\n", "G0 A89.99\n"), ("G53 G0 Z200\n", "G0 Z200\n"), (" F600\n", " F590\n")):
+        for old, new in (("G0 A90 C0\n", "G0 A89.99 C0\n"), ("G53 G0 Z200\n", "G0 Z200\n"), (" F600\n", " F590\n")):
             with self.subTest(new=new), self.assertRaises(AssertionError):
                 self.assertIn(old, done.text)
                 moves = linuxcnc.interpret_rotary(done.text.replace(old, new, 1), **given)
