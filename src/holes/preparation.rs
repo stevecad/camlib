@@ -290,7 +290,11 @@ pub(crate) fn preparation_on(
                 return Err(if high - low <= 2. * slack {
                     format!(
                         "spot {id} leaves {width} mm in a side at Z{top:.3}, and the {} round {hole} stands at Z{high:.3}: a spot starts from the side it is made in, so set its depth_z_mm to {:.3}",
-                        if face.is_some() { "part's face" } else { "stock" },
+                        if face.is_some() {
+                            "part's face"
+                        } else {
+                            "stock"
+                        },
                         op.depth_z_mm + high - top
                     )
                 } else {

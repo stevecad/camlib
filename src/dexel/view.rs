@@ -337,7 +337,10 @@ mod tests {
         assert!((ridge - 3.2).abs() < 1e-9, "{ridge}");
         // Z = 5 - 0.75 y, least across at the near side of the disk.
         let slope = stock.certain_top(&frame, [4., 4.], 0.5).unwrap();
-        assert!(slope <= 5. - 0.75 * 3.5 + 1e-9 && slope > 5. - 0.75 * 3.75, "{slope}");
+        assert!(
+            slope <= 5. - 0.75 * 3.5 + 1e-9 && slope > 5. - 0.75 * 3.75,
+            "{slope}"
+        );
         assert!(stock.certain_top(&frame, [40., 4.], 0.5).is_none());
     }
 }

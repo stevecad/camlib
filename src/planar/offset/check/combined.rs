@@ -213,6 +213,9 @@ impl Edge {
 
 /// Up to three outlines, asked together.
 type Found = [(usize, f64); 3];
+/// What is asked at a point of a line none of the outlines crosses: of the
+/// lines, there, with what is nearest and the stretch it stands for.
+type Ask<'c, 'a> = dyn FnMut(&mut Lines<'a>, Point, Found, &Edge) -> Result<(), Miss> + 'c;
 /// How near is near along a line, in mm: what a crossing outline is cut out by,
 /// the least that is told of, what is clear, and how short is told by its middle.
 pub(super) struct Scale {
@@ -278,7 +281,7 @@ impl<'a> Lines<'a> {
         line: &Edge,
         own: Option<(usize, usize)>,
         scale: &Scale,
-        ask: &mut dyn FnMut(&mut Self, Point, Found, &Edge) -> Result<(), Miss>,
+        ask: &mut Ask<'_, 'a>,
     ) -> Result<(), Miss> {
         if self.clear(line, scale.clear, own) {
             let m = line.middle();
