@@ -13,8 +13,8 @@ To place parts on a sheet first, see [nesting](../nesting.md).
 ## Plasma and laser cutting: `ThermalCut`
 
 Required: `parts` (a `PlanarRegion`: each component is a part to keep, with its
-holes), `feed_mm_min`, `cut_height_mm`, `pierce_delay_s`, `power_percent`, and a beam tool, `camlib.Torch(id, ...)`
-or `camlib.LaserHead(id, ...)`. Every size of it is required: `kerf_width` (the
+holes), `feed_mm_min`, `cut_height_mm`, `pierce_delay_s`, `power_percent`, and a
+beam tool, `camlib.Torch(id, ...)` or `camlib.LaserHead(id, ...)`. Every size of it is required: `kerf_width` (the
 beam's diameter), and the nozzle and body, which are collision geometry:
 `nozzle_diameter`, `nozzle_length` from the tip up to
 where the body starts, `body_diameter`, `body_length` from there to the mount.
@@ -66,7 +66,7 @@ or no decision within its work budget) and what to change.
 
 ### Controller kerf
 
-(`compensation="control"`, #384): for controllers that
+`compensation="control"` (#384) is for controllers that
 apply the whole kerf themselves (plasma tables whose nesting software is
 set to "in control"). The program carries the part side of the kerf path,
 the part outline beyond the boundary margin, and turns the controller's
@@ -330,8 +330,8 @@ itself knows the stock box only, not a remnant's outline or holes.
 
 ### Small holes
 
-(`SmallHoles(feed_percent=60, max_diameter_mm=None,
-height_control_off=True)`): holes up to `max_diameter_mm` (default 1.5 ×
+`small_holes=SmallHoles(feed_percent=60, max_diameter_mm=None,
+height_control_off=True)`: holes up to `max_diameter_mm` (default 1.5 ×
 the sheet thickness, Hypertherm's definition) are cut at the reduced feed,
 with torch height control off.
 

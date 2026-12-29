@@ -2,9 +2,8 @@
 
 Every operation camlib plans, one line each, linked to its page. An operation is
 an immutable Python object: build it with keyword arguments, put it in a `Setup`,
-and the engine plans it. All of them are exported from `camlib`, except those of
-[mill-turn](mill-turn.md) that say otherwise. Units are mm, mm/min, rpm and
-degrees; Z values are absolute.
+and the engine plans it. All of them are exported from `camlib`. Units are mm,
+mm/min, rpm and degrees; Z values are absolute.
 
 New here? Start with [Getting started](getting-started.md). What several
 operations have in common (heights, feeds, limits, ramps, deep walls) is on
@@ -155,5 +154,5 @@ operations have in common (heights, feeds, limits, ramps, deep walls) is on
 | <a id="plasma-and-laser-cutting-thermalcut"></a><a id="common-line-cutting"></a><a id="laser-power-per-feature-corner-ramps-and-fly-cutting"></a><a id="edge-starts-experimental-controller-support-pending"></a>[Plasma and laser cutting](operations/sheet-cutting.md) | `ThermalCut` |
 | <a id="plasma-and-laser-bevel-cutting-bevelcut"></a>[Plasma and laser bevel cutting](operations/bevel-cutting.md) | `BevelCut` |
 | <a id="plasma-and-laser-marking-thermalmark"></a>[Plasma and laser marking](operations/marking.md) | `ThermalMark` |
-| <a id="probing-and-tool-setting"></a>[Probing and tool setting](operations/probing.md) | `Probe...`, `ToolSetLength`, `ToolSetDiameter` |
+| [Probing and tool setting](operations/probing.md) | `Probe...`, `ToolSetLength`, `ToolSetDiameter` |
 | <a id="mill-turn-live-tools-on-a-lathe"></a>[Mill-turn](mill-turn.md) | live tools and a C axis on a lathe |

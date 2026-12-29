@@ -56,8 +56,7 @@ with a `TurningToolModel`; see [Tool bodies from a model](#tool-bodies-from-a-mo
 
 ## The body off the centre plane
 
-A
-point of the tool at x out and y across the plane lies at radius
+This is required for every tool. A point of the tool at x out and y across the plane lies at radius
 √(x² + y²), so in a bore a thick insert's heel reaches past its
 outline. `TurningTool(..., seat=TurningSeat(rake_deg, inclination_deg),
 insert_thickness_mm=, insert_clearance_deg=, edge_deg=,

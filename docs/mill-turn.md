@@ -50,7 +50,8 @@ comes under the tool at C -90.
 
 ## Where an operation runs
 
-`Mill(operation, place)` runs one of camlib's milling operations at a place:
+`Mill(operation, place)` runs one of camlib's milling operations at a place. Take the
+places from `camlib.millturn`: `camlib.Radial` is a surface finishing operation.
 
 | Place | The operation's x, y, z | Notes |
 |---|---|---|
