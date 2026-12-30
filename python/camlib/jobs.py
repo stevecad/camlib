@@ -4,6 +4,8 @@ Geometry, stock sweeps, cached delta validation and frame generation stay native
 See docs/python.md for dependency/identity boundaries and current limits.
 """
 
+from array import array
+from bisect import bisect_left, bisect_right
 from dataclasses import asdict, dataclass, field as _field, is_dataclass, replace
 import hashlib
 import json
@@ -355,17 +357,17 @@ def _drained(generator):
     return drain.result
 
 
-def _shown(updates, setup, state, checked, rapid_mm_min, on_replay):
+def _shown(updates, setup, state, places, rapid_mm_min, on_replay):
     """A replay's updates (``_checked``), each given to ``on_replay`` as a ``ReplayUpdate`` as it is made."""
     joints = rotary_joints(state.manifest)
-    blocks = iter([c for c in checked if c['motion'] is not None])
+    places = iter(places)
     on_replay(ReplayUpdate(setup, state))
     drain = _Drain(updates)
     for update in drain:
         if isinstance(update, Update):
             feed = update.motion['feed_mm_min']
             seconds = motion_seconds(update.motion, rapid_mm_min if feed is None else feed, joints)
-            on_replay(ReplayUpdate(setup, state, update, next(blocks)['line_interval'][0], seconds))
+            on_replay(ReplayUpdate(setup, state, update, next(places), seconds))
         else:
             on_replay(ReplayUpdate(setup, state, update))
         yield update
@@ -436,35 +438,101 @@ def _stretches(written):
     return out
 
 
-def _records(chunks):
-    """The posted lines and checked records of a setup's chunks, in order."""
-    lines, checked = [], []
-    for chunk in chunks:
-        data = chunk.data
-        lines += data['lines']
-        checked += data['checked']
-    return lines, checked
-
-
 def _changes_tool(check):
     return any(e['kind'] == 'tool_change' for e in check['control_effects'] or ())
 
 
-def _cut_records(lines, checked, changes):
+class _Records:
+    """The posted lines and checked records of a stretch of a program, read out of its chunks a few at a time: read
+    whole, half a million blocks are gigabytes. ``places``: the first line of each record that moves."""
+
+    def __init__(self, chunks, numbers, lines, places):
+        self._chunks, self._numbers, self._lines, self.places = chunks, numbers, lines, places
+
+    def parts(self, size=64):
+        """(lines, checked records) in order, ``size`` records at a time with every line up to their last; the last with
+        all that are left."""
+        first, end = self._numbers
+        low, high = self._lines
+        lines, checked, left = [], [], end - first
+        chunks = iter(self._chunks)
+
+        def more():
+            chunk = next(chunks, None)
+            if chunk is None:
+                return False
+            at, chunk = chunk
+            data = chunk.data
+            lines.extend(n for n in data['lines'] if low <= n['number'] < high)
+            checked.extend(data['checked'][max(first - at, 0) : max(end - at, 0)])
+            return True
+
+        while True:
+            while len(checked) < size and more():
+                pass
+            part = checked[:size]
+            del checked[:size]
+            left -= len(part)
+            if left <= 0:
+                while more():
+                    pass
+                yield lines, part
+                return
+            last = max(c['line_interval'][1] for c in part)
+            while (not lines or lines[-1]['number'] < last) and more():
+                pass
+            now, lines[:] = [n for n in lines if n['number'] <= last], [n for n in lines if n['number'] > last]
+            yield now, part
+
+
+def _cut_records(chunks, changes):
     """The records of a setup for each of its stretches: a new one at each of its tool changes numbered in
     ``changes``."""
-    starts, seen = [0], 0
-    for i, check in enumerate(checked):
-        if _changes_tool(check):
-            if seen in changes:
-                starts.append(i)
-            seen += 1
+    starts, firsts, held = [0], [0], []
+    places, movers, seen, count = array('q'), array('q'), 0, 0
+    for chunk in chunks:
+        held.append((count, chunk))
+        for check in chunk.data['checked']:
+            line = check['line_interval'][0]
+            if _changes_tool(check):
+                if seen in changes:
+                    starts.append(count)
+                    firsts.append(line)
+                seen += 1
+            if check['motion'] is not None:
+                places.append(line)
+                movers.append(count)
+            count += 1
     out = []
-    for a, b in zip(starts, [*starts[1:], len(checked)]):
-        first = 0 if a == 0 else checked[a]['line_interval'][0]
-        last = math.inf if b == len(checked) else checked[b]['line_interval'][0]
-        out.append(([n for n in lines if first <= n['number'] < last], checked[a:b]))
+    begins = [at for at, _ in held]
+    for a, b, low, high in zip(starts, [*starts[1:], count], firsts, [*firsts[1:], math.inf]):
+        # From the chunk its first record is in (the first of all: what comes before any record too).
+        start = bisect_right(begins, a) - 1 if a else 0
+        mine = held[start : None if high == math.inf else bisect_right(begins, b)]
+        out.append(_Records(mine, (a, b), (low, high), places[bisect_left(movers, a) : bisect_left(movers, b)]))
     return out
+
+
+def _opening(chunks, changes, most=64):
+    """The first lines and checked records of a program, to its first cut, and no more than ``most`` nor past where its
+    second stretch begins."""
+    lines, checked, seen = [], [], 0
+    for chunk in chunks:
+        data = chunk.data
+        lines += data['lines']
+        for check in data['checked']:
+            if _changes_tool(check):
+                if seen in changes:
+                    break
+                seen += 1
+            checked.append(check)
+            if len(checked) == most or (check['motion'] or {}).get('kind', 'rapid') not in _OVER:
+                break
+        else:
+            continue
+        break
+    last = max((c['line_interval'][1] for c in checked), default=0)
+    return [n for n in lines if n['number'] <= last], checked
 
 
 def _first_avoid(config):
@@ -484,8 +552,8 @@ class _MachineReplay:
         self._motions = 0
         self._stopped = None
 
-    def setup(self, manifest, lines, checked):
-        """The next stretch: the ``manifest`` of its stock run and its records."""
+    def setup(self, manifest, records):
+        """The next stretch: the ``manifest`` of its stock run and its ``_Records``."""
         if self._model is None or self._stopped is not None:
             return
         if self._session is None:
@@ -497,13 +565,10 @@ class _MachineReplay:
                 self._session.keep_off(json.dumps(self._avoid, allow_nan=False))
         else:
             self._run(lambda: self._session.next_setup(manifest))
-        for k in range(0, max(len(checked), 1), 64):
-            part = checked[k : k + 64]
-            end = max((c['line_interval'][1] for c in part), default=0) if k + 64 < len(checked) else math.inf
-            now, lines = [n for n in lines if n['number'] <= end], [n for n in lines if n['number'] > end]
-            data = json.dumps(dict(lines=now, checked=part), allow_nan=False, separators=(',', ':'))
+        for lines, checked in records.parts():
+            data = json.dumps(dict(lines=lines, checked=checked), allow_nan=False, separators=(',', ':'))
             self._run(lambda data=data: self._session.push(data))
-            self._motions += sum(c['motion'] is not None for c in part)
+            self._motions += sum(c['motion'] is not None for c in checked)
 
     def _run(self, step):
         if self._stopped is None:
@@ -534,13 +599,8 @@ def _turn_meets(setup, config, written, executable):
     if not turns_back(ends):
         return 0, 0
     stretches = _stretches(written.setups[0])
-    lines, checked = _cut_records(*_records(written.chunks[0]), {s.first_change for s in stretches[1:]})[0]
-    cut = next(
-        (k for k, c in enumerate(checked) if (c['motion'] or {}).get('kind', 'rapid') not in _OVER), len(checked)
-    )
-    checked = checked[: min(cut + 1, 64)]
-    last = max((c['line_interval'][1] for c in checked), default=0)
-    data = json.dumps(dict(lines=[n for n in lines if n['number'] <= last], checked=checked), allow_nan=False)
+    lines, checked = _opening(written.chunks[0], {s.first_change for s in stretches[1:]})
+    data = json.dumps(dict(lines=lines, checked=checked), allow_nan=False)
     checks = dict(config.get('verification') or dict(scene=None), material=[], solid=None)
     checks['stock_contact'] = checks.get('stock_contact') or _plain(_contact_options())
     options = {k: config[k] for k in ('stock', 'revision', 'sweep', 'indexed')}
@@ -1642,10 +1702,10 @@ class Job:
         results = []
         for (setup, config), posted, chunks in zip(rows, written.setups, written.chunks):
             stretches = _stretches(posted)
-            records = _cut_records(*_records(chunks), {s.first_change for s in stretches[1:]})
+            records = _cut_records(chunks, {s.first_change for s in stretches[1:]})
             # Each operation's last move, by the stretch it is in.
             ends = {move.operation: (n, k) for n, s in enumerate(stretches) for k, move in enumerate(s.moves)}
-            for n, (stretch, (lines, checked)) in enumerate(zip(stretches, records)):
+            for n, (stretch, posted_as) in enumerate(zip(stretches, records)):
                 options = {k: config[k] for k in ('stock', 'revision', 'sweep', 'indexed')}
                 indexed = options['indexed'] = dict(config['indexed'])
                 if results:
@@ -1689,10 +1749,10 @@ class Job:
                     executable=executable,
                     **options,
                 ) as sim:
-                    bodies.setup(sim.manifest_frame.payload.tobytes().decode(), lines, checked)
+                    bodies.setup(sim.manifest_frame.payload.tobytes().decode(), posted_as)
                     updates = _checked(setup.id, sim.run(source), lambda sim=sim: sim.state, setup.rotary)
                     if on_replay is not None:
-                        updates = _shown(updates, setup.id, sim.state, checked, rapid_mm_min, on_replay)
+                        updates = _shown(updates, setup.id, sim.state, posted_as.places, rapid_mm_min, on_replay)
                     results.append(_drained(updates))
         return results, bodies.finish()
 
