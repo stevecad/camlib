@@ -14,7 +14,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from ._buffers import native
-from ._geometry import loads
+from ._geometry import dumps, joined, loads, parted
 from .motion import Motion, Program, RotaryClamp, ToolChange, WorkFrame
 from .playback import RecordedRun
 from .simulation import (
@@ -37,13 +37,11 @@ def _plain(value):
         value = value.to_dict()
     elif is_dataclass(value):
         value = asdict(value)
-    return loads(json.dumps(value, allow_nan=False, separators=(",", ":")))
+    return loads(dumps(value, allow_nan=False, separators=(",", ":")))
 
 
 def _digest(value):
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
-    ).hexdigest()
+    return hashlib.sha256(dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()).hexdigest()
 
 
 def _identifier(value):
@@ -633,7 +631,7 @@ class CompiledSetup:
 
     @property
     def config(self):
-        return loads(self._config_json)
+        return self._read()
 
     @property
     def dependencies(self):
@@ -652,11 +650,19 @@ class CompiledSetup:
         without a rotary machine."""
         return json.loads(self._rotary_json)
 
+    def _read(self):
+        """The configuration, the caller's own but for its meshes' numbers, which stay in its text."""
+        held = self.__dict__.get('_parted')
+        if held is None:
+            held = parted(self._config_json)
+            object.__setattr__(self, '_parted', held)
+        return joined(*held)
+
     def simulation_options(self, cache=None, *, stock_before=None):
         """The ``Simulation`` arguments of this setup. ``stock_before``: what the setup it starts after left
         (``JobRun.results``, or a finished ``DexelStockState`` of it)."""
         # A fresh plain-JSON object: one parse of the compiled configuration.
-        result = loads(self._config_json)
+        result = self._read()
         if cache is not None:
             result['regeneration'] = cache.options(self.dependencies)
         if self.starts_after is None:
@@ -825,7 +831,7 @@ class CompiledSetup:
             )
             cancel = options.get('cancel')
             try:
-                native.check_before_planning(json.dumps(check_manifest, allow_nan=False, separators=(',', ':')), cancel)
+                native.check_before_planning(dumps(check_manifest, allow_nan=False, separators=(',', ':')), cancel)
             except ValueError as error:
                 if cancel is not None and cancel.is_cancelled():
                     # As PostEngine says it of any other batch.
@@ -1329,7 +1335,7 @@ class Job:
             result.append(
                 CompiledSetup(
                     setup.id,
-                    json.dumps(config, allow_nan=False),
+                    dumps(config, allow_nan=False),
                     frame,
                     tuple(dependencies.items()),
                     json.dumps(provenance, allow_nan=False),
