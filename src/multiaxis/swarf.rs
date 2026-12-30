@@ -1058,7 +1058,9 @@ fn within_the_machine(
     let Some(machine) = &op.machine else {
         return Ok(());
     };
-    let Some(bodies) = super::bodies::MachineBodies::new(machine, assembly, cancel)? else {
+    let Some(bodies) =
+        super::bodies::MachineBodies::new(machine, assembly, op.holder_clearance_mm, cancel)?
+    else {
         return Ok(());
     };
     for track in &laid.tracks {

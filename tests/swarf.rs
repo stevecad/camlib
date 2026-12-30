@@ -1217,7 +1217,7 @@ fn a_wall_the_machine_cannot_stand_along_is_refused_as_it_is_planned() {
     let said = planned(1000.).unwrap_err();
     assert!(
         said.contains("along the wall at")
-            && said.contains("head and platter would meet at A")
+            && said.contains("head and platter would meet, or come within 0.5 mm of each other, at A")
             && said.contains("longer tool"),
         "{said}"
     );

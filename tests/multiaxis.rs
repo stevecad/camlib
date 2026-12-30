@@ -753,12 +753,13 @@ fn the_tool_leans_only_as_far_as_the_machines_head_clears_its_platter() {
     let seen = heights(&run(leaned(20., Some(bodies())), &ball(), &stock));
     assert!(!seen.is_empty());
     for (z, tilt) in seen {
-        assert!(z > -50. && z < -49., "{z} at {tilt}");
+        // The clearance is 0.5, kept along every axis at once.
+        assert!(z > -49.5 && z < -48.5, "{z} at {tilt}");
     }
     // Nowhere to lean: the bodies and the angle are named.
     let said = refusal(leaned(0., Some(bodies())), &ball(), &stock);
     assert!(
-        said.contains("head and platter would meet at A") && said.contains("longer tool"),
+        said.contains("head and platter would meet, or come within 0.5 mm of each other, at A") && said.contains("longer tool"),
         "{said}"
     );
     // Bodies of another machine say nothing of this one.

@@ -111,7 +111,8 @@ and gives a steadier motion.
 
 On a setup whose `RotaryMachine` has a `crash_model` the machine's bodies count too:
 the tool is set only where the spindle head, the tool, the table and what holds the
-part are clear of each other, by the rule the finished program is checked with. How
+part are clear of each other by `clearance_mm` (a swarf cut's `holder_clearance_mm`), by
+the rule the finished program is checked with. How
 far the tool may lie over is then found from the tool's length and where the part
 stands. Where no allowed axis is clear the operation says which two bodies would meet
 and at which joint angles; a longer tool or holder, or the part placed elsewhere,

@@ -1363,7 +1363,7 @@ impl MultiaxisPlan {
         let machine = op.machine.as_ref().map(|m| m.prepare()).transpose()?;
         let endless = machine.as_ref().map(TurningRoom::endless).transpose()?;
         let bodies = match &op.machine {
-            Some(m) => MachineBodies::new(m, tool.definition(), cancel)
+            Some(m) => MachineBodies::new(m, tool.definition(), op.clearance_mm, cancel)
                 .map_err(|e| format!("invalid {strategy} parameters: {e}"))?,
             None => None,
         };

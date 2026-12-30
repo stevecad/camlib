@@ -4,8 +4,9 @@
 //! Planning asks this of every place it sets the tool, so that a lean that
 //! would bring the spindle head to the platter is not taken. The question and
 //! its answer are those of the check of the finished program
-//! (`machine::Prepared::check_joint_move`), of a pose instead of a move; that
-//! check still has the last word, over the moves between.
+//! (`machine::Prepared::check_joint_move`), of a pose instead of a move, with
+//! the operation's own clearance round it; that check still has the last word,
+//! over the moves between.
 
 use super::finish::AxisMachine;
 use crate::{
@@ -24,6 +25,9 @@ pub struct MachineBodies {
     /// The machine in the setup's coordinates.
     machine: PreparedKinematics,
     gauge_mm: f64,
+    /// How far the bodies stay from each other: every linear axis may be off
+    /// by so much either way.
+    clearance_mm: f64,
 }
 
 impl MachineBodies {
@@ -31,6 +35,7 @@ impl MachineBodies {
     pub fn new(
         machine: &AxisMachine,
         tool: &ToolAssembly,
+        clearance_mm: f64,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Self>, String> {
         let Some(model) = &machine.model else {
@@ -46,6 +51,7 @@ impl MachineBodies {
             model: model.prepare(cancel)?,
             machine: machine.prepare()?,
             gauge_mm: tool.gauge_length_mm,
+            clearance_mm,
         }))
     }
 
@@ -73,22 +79,22 @@ impl MachineBodies {
                 continue;
             }
             seen.push(at);
-            let joints = Joints {
-                linear_mm: self.machine.linear(tip, &at, self.gauge_mm),
+            let there = self.machine.linear(tip, &at, self.gauge_mm);
+            let [from, to] = [-self.clearance_mm, self.clearance_mm].map(|off| Joints {
+                linear_mm: there.map(|v| v + off),
                 rotary_rad: at,
-            };
-            let report = self.model.check_joint_move(
-                &joints,
-                &joints,
-                self.gauge_mm,
-                tool,
-                None,
-                false,
-                cancel,
-            )?;
+            });
+            // Each axis on its own between the two: all of the box round the
+            // place.
+            let report =
+                self.model
+                    .check_joint_move(&from, &to, self.gauge_mm, tool, None, true, cancel)?;
             let place = angles(self.machine.declared(), &at);
             let here = match (report.contact, report.uncertain) {
-                (Some(c), _) => format!("{} and {} would meet at {place}", c.first, c.second),
+                (Some(c), _) => format!(
+                    "{} and {} would meet, or come within {} mm of each other, at {place}",
+                    c.first, c.second, self.clearance_mm
+                ),
                 (None, Some(unsure)) => unsure,
                 (None, None) => return Ok(None),
             };
