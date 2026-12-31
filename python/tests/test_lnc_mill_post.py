@@ -134,6 +134,8 @@ class LNCMillPostTest(unittest.TestCase):
             # Arc end point off the circle by more than parameter 50048.
             text.replace(arc, arc.replace('I5.', 'I5.01')),
             text.replace('G18\n', ''),
+            # The length offset switched off in the last arc's plane.
+            text.replace('G17\nG1 G49', 'G1 G49'),
             text + 'G1 X0. F100.\n',
         )
         for broken in variants:
@@ -301,6 +303,13 @@ class LNCMillPostTest(unittest.TestCase):
         chunks = list(post_lnc(p, m))
         oracle = self.oracle(p, m, chunks)
         self.assertEqual(oracle.transitions, [(43, 63.0), (49, 63.0), (43, 74.0), (49, 74.0)])
+        # The first tool ends on an arc in YZ: back to G17 before its length goes off and the next one's comes on,
+        # and only then (the second tool ends in G17).
+        text = ''.join(c.text for c in chunks).splitlines()
+        off = [i for i, line in enumerate(text) if line.startswith('G1 G49')]
+        self.assertEqual([text[i - 1] == 'G17' for i in off], [True, False])
+        planes = [line for line in text[: text.index('T3')] if line in ('G17', 'G18', 'G19')]
+        self.assertEqual(planes[-2:], ['G19', 'G17'])
 
         class Corrupt(LNCMillPost):
             bad = True

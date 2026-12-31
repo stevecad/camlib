@@ -21,7 +21,7 @@ machine builder's PLC configuration, and it is not proven on a real machine
 | Arc end-point check | 7 | Alarm 510204 when the radii differ by more than parameter 50048: declared as `arc_radius_tolerance_mm`, with no relative allowance |
 | G04 | 9 | Not written (X is seconds but X is an axis word; P is integer ms). Drilling dwell uses G82/G89 P (declare `dwell_max_s` on `define_machine`; unset by default) |
 | G40/G41/G42 | 27–37 | Starts and cancels compensation in a straight XY block. A bounded wear contour can switch at clearance and use up to eight consecutive axial blocks with compensation active. |
-| G43/G49 | 38 | `G1 G43 H Z F` and `G1 G49 Z F`, the Z stating the tip's declared pose (see [Tool change pose](#tool-change-pose)). H is 1..400 |
+| G43/G49 | 38 | `G1 G43 H Z F` and `G1 G49 Z F`, the Z stating the tip's declared pose (see [Tool change pose](#tool-change-pose)). Always in G17: the post selects it after a G18/G19 arc, and the decoder refuses either in another plane. H is 1..400 |
 | G52 | 48 | `G52 X0. Y0. Z0.` clears the local coordinate system at the start |
 | G53 | 50 | Not written: G53 **cancels the active tool length compensation**. The decoder refuses it |
 | G54–G59 | 51 | The setup's work offset |

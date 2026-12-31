@@ -19,6 +19,8 @@ operation plans; a patch version (0.x.y) does not change the API.
 - A five-axis pass along the sharp edge between two finished faces keeps to one side of it. It took whichever face was nearer at
   every point, so the tool rolled over the edge and back all the way along: right in place, but minutes of needless motion.
 - A torch's or laser head's body starts where its nozzle ends. It was checked a quarter of the nozzle lower.
+- The LNC mill post selects G17 before it switches the tool length on or off, and its decoder refuses either in another plane:
+  after an arc in XZ or YZ they were written with that plane still active.
 
 ## 0.1.0
 

@@ -289,6 +289,10 @@ class LNCMillPost(GCodePost):
 
     def _cancel_length(self):
         if self.active_tool is not None:
+            # G17 before G43 and G49: a control can apply the length along
+            # the axis square to the active plane, and an arc in XZ or YZ
+            # leaves its plane selected (modal). The tool lies along Z.
+            self.cycle_plane()
             z = self.position_mm[2] + self.active_tool.gauge_length_mm
             self.emit('G1 G49', *self.words(('Z', 'F'), (z, self.machine.traverse_feed_mm_min)))
             self.active_tool = None
@@ -433,6 +437,8 @@ class LNCMillDecoder(NativeGCodeDecoder):
                 or values['F'] * self.units > self.machine.max_feed_mm_min
             ):
                 raise ValueError('compensation transition needs stopped spindle/coolant and valid feed')
+            if 'xy' in self.machine.planes and self.plane != 'xy':
+                raise ValueError('the length offset is along Z only in G17: select G17 before G43 or G49')
             if not 1 <= values.get('H', 1) <= 400:
                 raise ValueError('H is 1..400 (p.38)')
             self.validate_initialized()
