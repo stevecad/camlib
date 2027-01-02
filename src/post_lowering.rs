@@ -253,8 +253,8 @@ fn circular(curve: &Curve) -> Option<(f64, f64, Plane, Vec3)> {
 pub const MORE_NATIVE_PIECES: u64 = 3;
 /// Stretches tried for a piece, from the longest down in equal steps.
 const STRETCHES: u32 = 32;
-/// Word searches spent on one curve: a count, so the answer is the same on
-/// every computer.
+/// Failed or backtracked word searches spent per piece count: a fixed count,
+/// so the answer is the same on every computer and monotonic in `most`.
 const WORD_SEARCHES: u32 = 256;
 pub(crate) fn native_arc_segments(sweep_rad: f64, max_sweep_rad: f64) -> Result<u64, String> {
     if !sweep_rad.is_finite() || !max_sweep_rad.is_finite() || max_sweep_rad <= 0. {
@@ -330,6 +330,83 @@ pub(crate) fn native_sub_curve(prepared: &PreparedCurve, range: [f64; 2]) -> Res
 pub fn native_piece(curve: &Curve, range: [f64; 2], tolerance_mm: f64) -> Result<Curve, String> {
     native_sub_curve(&curve.prepare(tolerance_mm)?, range)
 }
+/// Source endpoint gap (`post::endpoint_gap`) for circular word search reserve.
+pub fn curve_endpoint_gap(curve: &Curve) -> f64 {
+    post::endpoint_gap(curve)
+}
+/// Outcome of planning native circular blocks (`plan_native_pieces`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum NativePieces {
+    /// Native blocks ending at these fractions of the sweep (last is 1.0).
+    Cuts(Vec<f64>),
+    /// More native blocks are needed within `max_sweep_rad` (capped at one
+    /// turn) than `most` allows (`lines_machine`).
+    ExceedsSweepLimit,
+    /// Within the sweep limit, no sequence of pieces had exact words within
+    /// the search budget (`lines_precision`).
+    NoExactWords,
+}
+/// Plan native circular block cuts (`longest_pieces`), distinguishing a
+/// machine sweep-limit refusal (`ExceedsSweepLimit`) from a word-precision
+/// fallback (`NoExactWords`) so Rust and Python report the same reason.
+pub fn plan_native_pieces(
+    sweep_rad: f64,
+    max_sweep_rad: f64,
+    most: u64,
+    start: Vec3,
+    mut written: impl FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>,
+) -> Result<NativePieces, String> {
+    if !sweep_rad.is_finite() || !max_sweep_rad.is_finite() || max_sweep_rad <= 0. {
+        return Err("invalid circular sweep or machine max_sweep_rad".into());
+    }
+    let cap = max_sweep_rad.min(TAU);
+    if most == 0 || sweep_rad.abs() / cap > most as f64 {
+        return Ok(NativePieces::ExceedsSweepLimit);
+    }
+    let fewest = native_arc_segments(sweep_rad, max_sweep_rad)?;
+    if fewest > most {
+        return Ok(NativePieces::ExceedsSweepLimit);
+    }
+    let last = most.min(fewest + MORE_NATIVE_PIECES);
+    let mut search = PieceSearch {
+        // The longest stretch the sweep limit allows; the written sweep of a
+        // block is held to the limit by the word search itself.
+        longest: if fewest == 1 {
+            1.
+        } else {
+            (cap / sweep_rad.abs()).max(1. / fewest as f64)
+        },
+        written: &mut written,
+    };
+    // Each piece count gets its own fixed retry budget (independent of `most`,
+    // so raising `max_segments_per_source` can never degrade an earlier count).
+    for pieces in fewest..=last {
+        let mut cuts = Vec::new();
+        let mut left = WORD_SEARCHES;
+        let mut altered = false;
+        if search.cut(start, pieces, true, &mut left, &mut altered, &mut cuts)? {
+            return Ok(NativePieces::Cuts(cuts));
+        }
+        // Run the unmodified pure 32-step search whenever the equal-aware DFS
+        // exhausted its retry budget OR snapped/omitted any pure-32 grid point
+        // (e.g. a 1-ULP snap crossing a decimal rounding boundary).
+        if left == 0 || altered {
+            cuts.clear();
+            let mut pure_left = WORD_SEARCHES;
+            let mut unused = false;
+            if search.cut(start, pieces, false, &mut pure_left, &mut unused, &mut cuts)? {
+                return Ok(NativePieces::Cuts(cuts));
+            }
+        }
+        if left == 0 && pieces > 1 {
+            cuts.clear();
+            if search.equal_split(start, pieces, &mut cuts)? {
+                return Ok(NativePieces::Cuts(cuts));
+            }
+        }
+    }
+    Ok(NativePieces::NoExactWords)
+}
 /// Where to cut a circular curve into native blocks (#890): the end of every
 /// piece as a fraction of the sweep, the last one 1. The fewest pieces that
 /// have exact words, each the longest stretch that has them from where the
@@ -345,73 +422,254 @@ pub fn longest_pieces(
     max_sweep_rad: f64,
     most: u64,
     start: Vec3,
-    mut written: impl FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>,
+    written: impl FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>,
 ) -> Result<Option<Vec<f64>>, String> {
-    let fewest = native_arc_segments(sweep_rad, max_sweep_rad)?;
-    let mut search = PieceSearch {
-        // The longest stretch the sweep limit allows; the written sweep of a
-        // block is held to the limit by the word search itself.
-        longest: if fewest == 1 {
-            1.
-        } else {
-            (max_sweep_rad.min(TAU) / sweep_rad.abs()).max(1. / fewest as f64)
-        },
-        left: WORD_SEARCHES,
-        written: &mut written,
-    };
-    for pieces in fewest..=most.min(fewest + MORE_NATIVE_PIECES) {
-        let mut cuts = Vec::new();
-        if search.cut(0., start, pieces, &mut cuts)? {
-            return Ok(Some(cuts));
-        }
-        if search.left == 0 {
-            break;
-        }
+    match plan_native_pieces(sweep_rad, max_sweep_rad, most, start, written)? {
+        NativePieces::Cuts(cuts) => Ok(Some(cuts)),
+        NativePieces::ExceedsSweepLimit | NativePieces::NoExactWords => Ok(None),
     }
-    Ok(None)
+}
+struct PieceFrame {
+    from: f64,
+    position: Vec3,
+    pieces: u64,
+    /// Exact equal-subdivision series `(origin_from, origin_pieces, steps_taken)`
+    /// so long uniform chains compute `k / pieces` directly without accumulating
+    /// repeated-addition floating-point drift.
+    equal_series: (f64, u64, u64),
+    /// Index in `candidates[..count]` that continues `equal_series`, if present.
+    equal_index: Option<usize>,
+    candidates: [f64; STRETCHES as usize + 1],
+    count: usize,
+    next: usize,
 }
 struct PieceSearch<'a, W> {
     longest: f64,
-    left: u32,
     written: &'a mut W,
 }
 impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch<'_, W> {
-    /// Cut what is left after `from` into at most `pieces` pieces.
-    fn cut(
-        &mut self,
+    const ROUNDING: f64 = 1e-12;
+
+    fn frame(
+        &self,
         from: f64,
         position: Vec3,
         pieces: u64,
-        cuts: &mut Vec<f64>,
-    ) -> Result<bool, String> {
-        const ROUNDING: f64 = 1e-12;
+        equal_series: (f64, u64, u64),
+        include_equal: bool,
+        altered: &mut bool,
+    ) -> PieceFrame {
         let rest = 1. - from;
-        let all = rest <= self.longest + ROUNDING;
+        let all = rest <= self.longest + Self::ROUNDING;
         let top = if all { rest } else { self.longest };
+        let max_left = (pieces - 1) as f64 * (self.longest + Self::ROUNDING);
+        let mut candidates = [0.; STRETCHES as usize + 1];
+        let mut count = 0usize;
+        if !include_equal {
+            for step in 0..STRETCHES {
+                let to = if all && step == 0 {
+                    1.
+                } else {
+                    from + top * (1. - f64::from(step) / f64::from(STRETCHES))
+                };
+                // Shorter stretches leave more than the other pieces can take.
+                if 1. - to > max_left {
+                    break;
+                }
+                candidates[count] = to;
+                count += 1;
+            }
+            return PieceFrame {
+                from,
+                position,
+                pieces,
+                equal_series,
+                equal_index: None,
+                candidates,
+                count,
+                next: 0,
+            };
+        }
+        // Include the equal subdivision of the remaining sweep in descending
+        // (longest-first) order so both uniform splits and equal tails after
+        // unequal pieces are tried without weakening longest-first preference.
+        let equal = (pieces > 1).then(|| {
+            let (orig_from, orig_pieces, taken) = equal_series;
+            if orig_from == 0. {
+                (taken + 1) as f64 / orig_pieces as f64
+            } else {
+                orig_from + (1. - orig_from) * ((taken + 1) as f64 / orig_pieces as f64)
+            }
+        });
+        let mut equal_done = equal.is_none();
+        let mut equal_index = None;
+        let push = |candidates: &mut [f64; STRETCHES as usize + 1],
+                    count: &mut usize,
+                    to: f64|
+         -> Option<usize> {
+            let valid = if to == 1. {
+                to > from
+            } else {
+                to > from + Self::ROUNDING && to < 1. - Self::ROUNDING
+            };
+            if valid
+                && 1. - to <= max_left
+                && (*count == 0 || (candidates[*count - 1] - to).abs() > Self::ROUNDING)
+            {
+                let idx = *count;
+                candidates[idx] = to;
+                *count += 1;
+                Some(idx)
+            } else {
+                None
+            }
+        };
         for step in 0..STRETCHES {
             let to = if all && step == 0 {
                 1.
             } else {
                 from + top * (1. - f64::from(step) / f64::from(STRETCHES))
             };
+            if let Some(eq) = equal
+                && !equal_done
+                && eq >= to - Self::ROUNDING
+            {
+                if eq <= from + top + Self::ROUNDING {
+                    // Use exact `eq` (snapping any grid sample within ROUNDING
+                    // to `eq`) so long uniform chains do not drift.
+                    if let Some(idx) = push(&mut candidates, &mut count, eq) {
+                        equal_index = Some(idx);
+                    }
+                }
+                equal_done = true;
+                if (eq - to).abs() <= Self::ROUNDING {
+                    if 1. - to > max_left {
+                        break;
+                    }
+                    if equal_index.is_none() || eq != to {
+                        *altered = true;
+                    }
+                    continue;
+                }
+            }
             // Shorter stretches leave more than the other pieces can take.
-            if 1. - to > (pieces - 1) as f64 * (self.longest + ROUNDING) {
-                return Ok(false);
+            if 1. - to > max_left {
+                break;
             }
-            if self.left == 0 {
-                return Ok(false);
+            if push(&mut candidates, &mut count, to).is_none() {
+                *altered = true;
             }
-            self.left -= 1;
-            let Some(end) = (self.written)([from, to], position, to == 1. && from > 0.)? else {
+        }
+        if let Some(eq) = equal
+            && !equal_done
+            && eq <= from + top + Self::ROUNDING
+            && let Some(idx) = push(&mut candidates, &mut count, eq)
+        {
+            equal_index = Some(idx);
+        }
+        PieceFrame {
+            from,
+            position,
+            pieces,
+            equal_series,
+            equal_index,
+            candidates,
+            count,
+            next: 0,
+        }
+    }
+
+    /// Iteratively cut the curve from `0.` into at most `pieces` pieces.
+    /// First-time forward progress to a new piece depth does not consume `left`,
+    /// so long helices complete while failed or thrashing searches stay bounded.
+    fn cut(
+        &mut self,
+        start: Vec3,
+        pieces: u64,
+        include_equal: bool,
+        left: &mut u32,
+        altered: &mut bool,
+        cuts: &mut Vec<f64>,
+    ) -> Result<bool, String> {
+        let mut stack =
+            vec![self.frame(0., start, pieces, (0., pieces, 0), include_equal, altered)];
+        let mut reached = 0usize;
+        while let Some(frame) = stack.last_mut() {
+            if frame.next >= frame.count {
+                stack.pop();
+                cuts.pop();
                 continue;
-            };
-            cuts.push(to);
-            if to == 1. || self.cut(to, end, pieces - 1, cuts)? {
-                return Ok(true);
             }
-            cuts.pop();
+            let cand_idx = frame.next;
+            let to = frame.candidates[cand_idx];
+            frame.next += 1;
+            let from = frame.from;
+            let position = frame.position;
+            let rem_pieces = frame.pieces;
+            let next_equal = if frame.equal_index == Some(cand_idx) {
+                (
+                    frame.equal_series.0,
+                    frame.equal_series.1,
+                    frame.equal_series.2 + 1,
+                )
+            } else {
+                (to, rem_pieces - 1, 0)
+            };
+            if *left == 0 {
+                return Ok(false);
+            }
+            let depth = cuts.len();
+            match (self.written)([from, to], position, to == 1. && from > 0.)? {
+                Some(end) => {
+                    if depth == reached {
+                        reached += 1;
+                    } else {
+                        *left -= 1;
+                    }
+                    cuts.push(to);
+                    if to == 1. {
+                        return Ok(true);
+                    }
+                    stack.push(self.frame(
+                        to,
+                        end,
+                        rem_pieces - 1,
+                        next_equal,
+                        include_equal,
+                        altered,
+                    ));
+                }
+                None => {
+                    *left -= 1;
+                }
+            }
         }
         Ok(false)
+    }
+
+    /// Straight-line check of the exact equal subdivision `[1/pieces, ..., 1.0]`.
+    fn equal_split(
+        &mut self,
+        start: Vec3,
+        pieces: u64,
+        cuts: &mut Vec<f64>,
+    ) -> Result<bool, String> {
+        let mut from = 0.;
+        let mut position = start;
+        for k in 1..=pieces {
+            let to = if k == pieces {
+                1.
+            } else {
+                k as f64 / pieces as f64
+            };
+            let Some(end) = (self.written)([from, to], position, k == pieces && from > 0.)? else {
+                return Ok(false);
+            };
+            cuts.push(to);
+            from = to;
+            position = end;
+        }
+        Ok(true)
     }
 }
 /// The sweeps of these cuts keep the limit, in no more pieces than
@@ -611,4 +869,278 @@ pub(crate) fn check_closure(curve: &Curve, start: Vec3, end: Vec3) -> Result<(),
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    #[test]
+    fn equal_subdivision_is_tried_between_stretch_samples() {
+        // Semicircle with 150-degree machine limit: longest = 5/6, so the 32
+        // equal stretch steps skip 0.5 (90 degrees). The equal subdivision
+        // must still be tried while preserving longest-first preference.
+        let max_sweep = 150_f64.to_radians();
+        let mut asked = Vec::new();
+        let planned = plan_native_pieces(PI, max_sweep, 100, [0., 0., 0.], |[a, b], _, _| {
+            asked.push((a, b));
+            Ok(
+                ((a == 0. && (b - 0.5).abs() < 1e-12) || ((a - 0.5).abs() < 1e-12 && b == 1.))
+                    .then_some([b, 0., 0.]),
+            )
+        })
+        .unwrap();
+        assert_eq!(planned, NativePieces::Cuts(vec![0.5, 1.]));
+        // Longest stretch is still attempted first.
+        assert!((asked[0].1 - 5. / 6.).abs() < 1e-12);
+
+        // When the longest stretch itself succeeds, equal subdivision does not
+        // preempt it.
+        let longest_first = plan_native_pieces(PI, max_sweep, 100, [0., 0., 0.], |[_, b], _, _| {
+            Ok(Some([b, 0., 0.]))
+        })
+        .unwrap();
+        let NativePieces::Cuts(cuts) = longest_first else {
+            panic!("expected Cuts, got {longest_first:?}");
+        };
+        assert_eq!(cuts.len(), 2);
+        assert!((cuts[0] - 5. / 6.).abs() < 1e-12);
+        assert_eq!(cuts[1], 1.);
+
+        // Near-boundary case where step=1 is geometrically infeasible (90.1 deg
+        // limit on a semicircle) must still try equal=0.5.
+        let tight = plan_native_pieces(
+            PI,
+            90.1_f64.to_radians(),
+            100,
+            [0., 0., 0.],
+            |[a, b], _, _| {
+                Ok(
+                    ((a == 0. && (b - 0.5).abs() < 1e-12) || ((a - 0.5).abs() < 1e-12 && b == 1.))
+                        .then_some([b, 0., 0.]),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(tight, NativePieces::Cuts(vec![0.5, 1.]));
+
+        // Even when DFS backtracking on early angles exhausts the DFS retry
+        // budget (110-deg full circle, fewest=4), the reserved equal-split
+        // fallback must still find the four equal 90-degree pieces.
+        let max_110 = 110_f64.to_radians();
+        let equal_four = plan_native_pieces(TAU, max_110, 4, [0., 0., 0.], |[a, b], _, _| {
+            let on_quarters = (a * 4. - (a * 4.).round()).abs() < 1e-12
+                && (b * 4. - (b * 4.).round()).abs() < 1e-12;
+            Ok((b < 1. || on_quarters).then_some([b, 0., 0.]))
+        })
+        .unwrap();
+        assert_eq!(equal_four, NativePieces::Cuts(vec![0.25, 0.5, 0.75, 1.]));
+
+        // Even if DFS and equal_split(4) both fail after exhausting DFS, the
+        // reserved slot for equal_split(5) still runs and succeeds.
+        let equal_five = plan_native_pieces(TAU, max_110, 10, [0., 0., 0.], |[a, b], _, _| {
+            let on_fifths = (a * 5. - (a * 5.).round()).abs() < 1e-12
+                && (b * 5. - (b * 5.).round()).abs() < 1e-12;
+            Ok((b < 1. || on_fifths).then_some([b, 0., 0.]))
+        })
+        .unwrap();
+        assert_eq!(equal_five, NativePieces::Cuts(vec![0.2, 0.4, 0.6, 0.8, 1.]));
+
+        // Conversely, an equal-angle branch that traps DFS and exhausts its
+        // retries must not starve a valid pure 32-step split at a shorter angle.
+        // For sweep=TAU, max_sweep=110 deg (longest=110/360), pieces=4:
+        // equal=0.25 sits above step=7 (110/360 * 25/32 ≈ 0.2387). Trap the
+        // 0.25 branch with dead-end subtrees while allowing the pure-32 step=7
+        // branch to succeed cleanly.
+        let step7 = (110. / 360.) * (25. / 32.);
+        let pure32 = plan_native_pieces(TAU, max_110, 4, [0., 0., 0.], |[a, b], pos, _| {
+            if a == 0. && (b - 0.25).abs() < 1e-12 {
+                return Ok(Some([b, 1., 0.]));
+            }
+            if a == 0. && (b - step7).abs() < 1e-12 {
+                return Ok(Some([b, 2., 0.]));
+            }
+            if pos[1] == 1. {
+                // Trapped equal branch: expands until retries exhaust, never closes.
+                return Ok((b < 1.).then_some([b, 1., 0.]));
+            }
+            if pos[1] == 2. {
+                // Valid pure-32 branch succeeds cleanly.
+                return Ok(Some([b, 2., 0.]));
+            }
+            Ok(None)
+        })
+        .unwrap();
+        let NativePieces::Cuts(cuts) = pure32 else {
+            panic!("expected pure-32 fallback to succeed, got {pure32:?}");
+        };
+        assert_eq!(cuts.len(), 4);
+        assert!((cuts[0] - step7).abs() < 1e-12, "cuts={cuts:?}");
+
+        // Even when retries remain (left > 0), snapping a 1-ULP grid point to
+        // `eq` (0.6000000000000001 -> 0.6 on a 5-piece split) must still trigger
+        // the unmodified pure 32-step fallback when the snapped value fails.
+        let snapped_fallback = plan_native_pieces(5. * PI, PI, 5, [0., 0., 0.], |[_, b], _, _| {
+            Ok((b != 0.6).then_some([b, 0., 0.]))
+        })
+        .unwrap();
+        let NativePieces::Cuts(cuts) = snapped_fallback else {
+            panic!("expected pure-32 fallback on snapped ULP tie, got {snapped_fallback:?}");
+        };
+        assert_eq!(cuts.len(), 5);
+        assert_ne!(cuts[2], 0.6);
+    }
+
+    #[test]
+    fn long_helix_does_not_exhaust_search_budget() {
+        // 256-turn helix at 180-degree machine limit requires 512 pieces,
+        // exceeding WORD_SEARCHES (256). Forward construction must succeed.
+        let sweep = 256. * TAU;
+        let planned = plan_native_pieces(sweep, PI, 600, [0., 0., 0.], |[_, b], _, _| {
+            Ok(Some([b, 0., 0.]))
+        })
+        .unwrap();
+        let NativePieces::Cuts(cuts) = planned else {
+            panic!("expected 512-piece Cuts, got {planned:?}");
+        };
+        assert_eq!(cuts.len(), 512);
+        assert_eq!(cuts.last(), Some(&1.));
+        check_cuts(sweep, PI, &cuts).unwrap();
+
+        // If 512 fails only on its closing piece, unwinding 511 zero-slack
+        // pieces must not burn the retry budget so 513 still succeeds.
+        let recovered = plan_native_pieces(sweep, PI, 600, [0., 0., 0.], |[a, b], _, _| {
+            if b == 1. && (a - 511. / 512.).abs() < 1e-12 {
+                Ok(None)
+            } else {
+                Ok(Some([b, 0., 0.]))
+            }
+        })
+        .unwrap();
+        let NativePieces::Cuts(cuts) = recovered else {
+            panic!("expected 513-piece recovery, got {recovered:?}");
+        };
+        assert_eq!(cuts.len(), 513);
+        check_cuts(sweep, PI, &cuts).unwrap();
+
+        // All-failing search remains bounded by WORD_SEARCHES.
+        let mut calls = 0u32;
+        let failed = plan_native_pieces(TAU, PI, 100, [0., 0., 0.], |_, _, _| {
+            calls += 1;
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(failed, NativePieces::NoExactWords);
+        assert!(calls <= WORD_SEARCHES, "calls={calls}");
+
+        // Backtracking bomb on a 512-piece curve stays bounded by the per-count
+        // forward pass + WORD_SEARCHES retries + optional equal_split pass.
+        let mut bomb_calls = 0usize;
+        let bomb = plan_native_pieces(sweep, PI, 600, [0., 0., 0.], |[_, b], _, _| {
+            bomb_calls += 1;
+            Ok((b < 1.).then_some([b, 0., 0.]))
+        })
+        .unwrap();
+        assert_eq!(bomb, NativePieces::NoExactWords);
+        // pieces=512 (zero slack): 512 calls; pieces=513..=515: at most
+        // (equal-aware DFS + pure-32 DFS + straight-line equal_split) each.
+        assert!(
+            bomb_calls <= 512 + 3 * (3 * 515 + 2 * WORD_SEARCHES as usize),
+            "bomb_calls={bomb_calls}"
+        );
+
+        // 1,000-turn helix (2,000 pieces, non-power-of-two step 1/2000) must
+        // produce bit-exact k / 2000 boundaries with zero accumulation drift.
+        let sweep_1000 = 1000. * TAU;
+        let planned_2000 =
+            plan_native_pieces(sweep_1000, PI, 2000, [0., 0., 0.], |[_, b], _, _| {
+                Ok(Some([b, 0., 0.]))
+            })
+            .unwrap();
+        let NativePieces::Cuts(cuts_2000) = planned_2000 else {
+            panic!("expected 2000-piece Cuts, got {planned_2000:?}");
+        };
+        assert_eq!(cuts_2000.len(), 2000);
+        for (i, &c) in cuts_2000.iter().enumerate() {
+            let expected = if i + 1 == 2000 {
+                1.
+            } else {
+                (i + 1) as f64 / 2000.
+            };
+            assert_eq!(c, expected, "piece {}", i + 1);
+        }
+    }
+
+    #[test]
+    fn exceeds_sweep_limit_is_distinguished_from_no_exact_words() {
+        let mut calls = 0u32;
+        let limited = plan_native_pieces(0.05, 0.03, 1, [0., 0., 0.], |_, _, _| {
+            calls += 1;
+            Ok(Some([1., 0., 0.]))
+        })
+        .unwrap();
+        assert_eq!(limited, NativePieces::ExceedsSweepLimit);
+        assert_eq!(calls, 0);
+
+        // max_sweep_rad above TAU is capped at one full turn (TAU).
+        let capped = plan_native_pieces(3. * PI, 10., 1, [0., 0., 0.], |_, _, _| {
+            calls += 1;
+            Ok(Some([1., 0., 0.]))
+        })
+        .unwrap();
+        assert_eq!(capped, NativePieces::ExceedsSweepLimit);
+        assert_eq!(calls, 0);
+
+        let precision = plan_native_pieces(0.05, 0.05, 1, [0., 0., 0.], |_, _, _| {
+            calls += 1;
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(precision, NativePieces::NoExactWords);
+        assert!(calls > 0);
+    }
+
+    #[test]
+    fn circular_words_with_reserve_accepts_minimum_tolerance_with_fp_endpoint_gap() {
+        let semi = Curve::Arc {
+            start: [5., 0., 3.],
+            end: [-5., 0., 3.],
+            center: [0., 0., 3.],
+            plane: Plane::Xy,
+            sweep_rad: PI,
+        };
+        let gap = curve_endpoint_gap(&semi);
+        assert!(gap > 0. && gap < 1e-14, "gap={gap}");
+        let piece1 = native_piece(&semi, [0., 0.5], 1e-6).unwrap();
+        let (end1, _) = crate::post_rounding::circular_words_with_reserve(
+            &piece1,
+            [5., 0., 3.],
+            1.0,
+            9,
+            1e-6,
+            1e-9,
+            crate::post_rounding::RadiusTolerance::default(),
+            PI / 2.,
+            None,
+            gap,
+        )
+        .unwrap();
+        assert_eq!(end1, [0., 5., 3.]);
+
+        // Reserve strictly above output_tolerance is refused immediately.
+        let refused = crate::post_rounding::circular_words_with_reserve(
+            &piece1,
+            [5., 0., 3.],
+            1.0,
+            9,
+            1e-6,
+            1e-9,
+            crate::post_rounding::RadiusTolerance::default(),
+            PI / 2.,
+            None,
+            2e-9,
+        );
+        assert!(refused.is_err());
+    }
 }

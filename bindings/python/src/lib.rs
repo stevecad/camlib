@@ -2844,7 +2844,7 @@ fn probe_legs(
 }
 
 #[pyfunction]
-#[pyo3(signature = (curve_json, start, unit, decimals, geometry_tolerance, output_tolerance, radius_tolerance, radius_relative_tolerance=0.0, max_sweep_rad=f64::INFINITY, arc_word_mismatch=0.0, close_to=None))]
+#[pyo3(signature = (curve_json, start, unit, decimals, geometry_tolerance, output_tolerance, radius_tolerance, radius_relative_tolerance=0.0, max_sweep_rad=f64::INFINITY, arc_word_mismatch=0.0, close_to=None, error_reserve=0.0))]
 #[allow(clippy::too_many_arguments)]
 fn round_circular_words(
     curve_json: &str,
@@ -2858,6 +2858,7 @@ fn round_circular_words(
     max_sweep_rad: f64,
     arc_word_mismatch: f64,
     close_to: Option<(f64, f64, f64)>,
+    error_reserve: f64,
 ) -> PyResult<(Vec<f64>, Vec<f64>)> {
     if curve_json.len() > 4096 {
         return Err(PyValueError::new_err(
@@ -2866,7 +2867,7 @@ fn round_circular_words(
     }
     let curve =
         serde_json::from_str(curve_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let (end, offsets) = camlib::post_rounding::circular_words_closing(
+    let (end, offsets) = camlib::post_rounding::circular_words_with_reserve(
         &curve,
         [start.0, start.1, start.2],
         unit,
@@ -2880,6 +2881,7 @@ fn round_circular_words(
         },
         max_sweep_rad,
         close_to.map(|p| [p.0, p.1, p.2]),
+        error_reserve,
     )
     .map_err(PyValueError::new_err)?;
     Ok((end.to_vec(), offsets.to_vec()))
@@ -2897,6 +2899,18 @@ fn native_piece(curve_json: &str, range: [f64; 2], tolerance_mm: f64) -> PyResul
     let piece = camlib::post_lowering::native_piece(&curve, range, tolerance_mm)
         .map_err(PyValueError::new_err)?;
     serde_json::to_string(&piece).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+/// Source endpoint gap (`camlib::post_lowering::curve_endpoint_gap`), in mm.
+#[pyfunction]
+fn curve_endpoint_gap(curve_json: &str) -> PyResult<f64> {
+    if curve_json.len() > 4096 {
+        return Err(PyValueError::new_err(
+            "circular piece input exceeds 4096 bytes",
+        ));
+    }
+    let curve =
+        serde_json::from_str(curve_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(camlib::post_lowering::curve_endpoint_gap(&curve))
 }
 /// Where to cut a circular curve into native blocks
 /// (`camlib::post_lowering::longest_pieces`). `written(from, to, position,
@@ -2929,6 +2943,42 @@ fn longest_pieces(
     match raised {
         Some(e) => Err(e),
         None => cuts.map_err(PyValueError::new_err),
+    }
+}
+/// Plan native circular block cuts (`camlib::post_lowering::plan_native_pieces`),
+/// returning `(reason, cuts)` where `reason` is `"native"`, `"lines_machine"`,
+/// or `"lines_precision"`.
+#[pyfunction]
+fn plan_native_pieces(
+    sweep_rad: f64,
+    max_sweep_rad: f64,
+    most: u64,
+    start: [f64; 3],
+    written: &Bound<'_, PyAny>,
+) -> PyResult<(&'static str, Option<Vec<f64>>)> {
+    let mut raised = None;
+    let planned = camlib::post_lowering::plan_native_pieces(
+        sweep_rad,
+        max_sweep_rad,
+        most,
+        start,
+        |[from, to], position, closing| {
+            written
+                .call1((from, to, (position[0], position[1], position[2]), closing))
+                .and_then(|end| end.extract::<Option<[f64; 3]>>())
+                .map_err(|e| {
+                    raised = Some(e);
+                    String::new()
+                })
+        },
+    );
+    if let Some(e) = raised {
+        return Err(e);
+    }
+    match planned.map_err(PyValueError::new_err)? {
+        camlib::post_lowering::NativePieces::Cuts(cuts) => Ok(("native", Some(cuts))),
+        camlib::post_lowering::NativePieces::ExceedsSweepLimit => Ok(("lines_machine", None)),
+        camlib::post_lowering::NativePieces::NoExactWords => Ok(("lines_precision", None)),
     }
 }
 /// The controller's offset of a written compensated stretch (the entry
@@ -4044,7 +4094,9 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(format_post_words, module)?)?;
     module.add_function(wrap_pyfunction!(round_circular_words, module)?)?;
     module.add_function(wrap_pyfunction!(native_piece, module)?)?;
+    module.add_function(wrap_pyfunction!(curve_endpoint_gap, module)?)?;
     module.add_function(wrap_pyfunction!(longest_pieces, module)?)?;
+    module.add_function(wrap_pyfunction!(plan_native_pieces, module)?)?;
     module.add_function(wrap_pyfunction!(replay_controller_offset, module)?)?;
     module.add_function(wrap_pyfunction!(wrap_target, module)?)?;
     module.add_function(wrap_pyfunction!(kinematics_check, module)?)?;
